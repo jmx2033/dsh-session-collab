@@ -1,10 +1,19 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ACTIVE_TASK_STATES, TaskStore, defaultStateFile } from './store.js'
 import { normalizeWriteAccess } from './write-safety.js'
 import { withTargetSessionLease } from './archive.js'
 import { PLUGIN_VERSION } from './version.js'
+
+function currentPluginVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || PLUGIN_VERSION
+  } catch {
+    return PLUGIN_VERSION
+  }
+}
 
 const MAX_TEXT = 24_000
 const PRIMARY_SESSION_PREFIX = 'session-'
@@ -47,6 +56,7 @@ function requiresManualAutoResume(task) {
 }
 
 const LEGACY_REVIEW_PRESET_MISMATCH = /is not physically mounted with dsh-stack/
+const IRREVERSIBLE_TARGET_ERROR = /cannot append outside a SessionStore/i
 
 async function resolveRepository(candidate, exec, allowPlain = false) {
   let requested = candidate
@@ -233,9 +243,9 @@ export function createCollaborationService(ctx, config = {}) {
     for (const task of tasks) {
       if (!task || typeof task.id !== 'string') continue
       const completeReviewRoute = hasCompleteReviewRoute(task.review)
-      const readOnlyUnknown = task.status === 'delivery-unknown'
+      const readOnlyUnknown = task.status === 'delivery-unknown' && task.autoRecoverable !== false
         && (task.accessMode === 'read' || (task.accessMode === undefined && completeReviewRoute))
-      const preDeliveryFailure = task.status === 'failed' && (task.failureStage === 'resume' || task.failureStage === 'write-safety')
+      const preDeliveryFailure = task.status === 'failed' && (task.failureStage === 'resume' || task.failureStage === 'write-safety') && task.autoRecoverable !== false
       if (!readOnlyUnknown && !preDeliveryFailure) continue
       if (task.autoResume === false || (readOnlyUnknown && requiresManualAutoResume(task))) {
         ctx.logger?.warn?.(`session-collab: task ${task.id} requires manual handling; not auto-resuming`)
@@ -342,9 +352,11 @@ export function createCollaborationService(ctx, config = {}) {
       `访问模式：${task.accessMode === 'write' ? '范围内可写' : '只读'}`,
       `写入范围：${task.accessMode === 'write' ? task.writeScopes.join('、') : '无'}`,
       '',
-      '这是来源会话已规划、用户已授权的委派任务，不是新的人类项目规划。直接按任务范围执行，自行判断步骤，可用内部轻量待办；不要询问是否使用 TODO 板、是否开始或重复确认本任务权限，不写入或派发用户跨会话 TODO 板，也不要递归委派审查者。遵守本任务的只读及其他限制，不扩大授权范围。',
+      '这是来源会话已规划、用户已授权的委派任务，不是新的人类项目规划。直接按任务范围执行，自行判断步骤，可用内部轻量待办；不要询问是否使用 TODO 板、是否开始或重复确认本任务权限，不写入或派发用户跨会话 TODO 板，也不要递归委派审查者。遵守本任务的访问范围及其他限制，不扩大授权范围。',
       '缺少影响结论的信息时，先完成可独立执行的部分；必要时用 collab_progress 的 blocked 阶段记录，并在 collab_finish 的 openIssues 中回传来源会话。',
-      '只读审查任务只能检查并报告，不得修改文件；但允许使用 grep/glob（或 ops_grep/ops_glob）搜索，以及运行脚本/测试（pwsh/bash/shell、ops_bash 或 run_code）做实测。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。修改任务只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。只读任务的 write/edit 直写工具与写任务的路径边界由主会话执行守卫校验；但只读任务放行的 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。不要尝试绕过。',
+      task.accessMode === 'write'
+        ? '本任务允许修改文件：只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。write/edit 由主会话执行守卫按写入范围校验；写任务中的 shell 仍被拒绝。不要尝试绕过。'
+        : '这是只读委派：只能检查并报告，不得修改文件；如需按某种工作方式执行，可用 skill 只读加载相应技能说明（技能只提供文字方法，不会改变本任务的只读权限）。允许使用 grep/glob（或 ops_grep/ops_glob）搜索，以及运行脚本/测试（pwsh/bash/shell、ops_bash 或 run_code）做实测。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。只读任务的 write/edit 直写工具由主会话执行守卫校验；但只读任务放行的 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。不要尝试绕过。',
       '开始工作前，用 working_directory 将当前执行目录切到上面指定的代码仓库；代码仓库路径不改变会话的工作区归属。',
       '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，只修改完成任务所需的文件。完成后运行合适的检查。',
       '',
@@ -503,10 +515,15 @@ export function createCollaborationService(ctx, config = {}) {
           target = await acquireAgent(task.targetSessionId, task.requesterId)
         }
       } catch (error) {
+        const text = error instanceof Error ? error.message : String(error)
+        const irreversible = IRREVERSIBLE_TARGET_ERROR.test(text)
         await store.update(taskId, {
           status: 'failed',
-          failureStage: 'resume',
-          deliveryError: error instanceof Error ? error.message : String(error),
+          failureStage: irreversible ? 'target-unavailable' : 'resume',
+          deliveryError: irreversible
+            ? `${text}；目标会话已脱离宿主会话存储，无法在原会话恢复，请来源会话重新发起审查。`
+            : text,
+          autoRecoverable: !irreversible,
         })
         return
       }
@@ -535,9 +552,19 @@ export function createCollaborationService(ctx, config = {}) {
       } catch (error) {
         stopFallback?.()
         fallbackHandles.delete(taskId)
+        const text = error instanceof Error ? error.message : String(error)
+        if (IRREVERSIBLE_TARGET_ERROR.test(text)) {
+          await store.transition(taskId, ['dispatching'], {
+            status: 'failed',
+            failureStage: 'target-unavailable',
+            deliveryError: `${text}；目标会话已脱离宿主会话存储，无法在原会话恢复，请来源会话重新发起审查。`,
+            autoRecoverable: false,
+          })
+          return
+        }
         await store.transition(taskId, ['dispatching'], {
           status: 'delivery-unknown',
-          deliveryError: error instanceof Error ? error.message : String(error),
+          deliveryError: text,
         })
       }
     })
@@ -720,7 +747,7 @@ export function createCollaborationService(ctx, config = {}) {
         ...(task.notificationError && { notificationError: task.notificationError }),
       }
     })
-    return JSON.parse(JSON.stringify({ version: PLUGIN_VERSION, tasks: items, truncated: selected.length > items.length }))
+    return JSON.parse(JSON.stringify({ version: currentPluginVersion(), tasks: items, truncated: selected.length > items.length }))
   }
 
   async function progress(args, exec) {
@@ -814,6 +841,7 @@ export function createCollaborationService(ctx, config = {}) {
         status: 'queued',
         failureStage: undefined,
         deliveryError: undefined,
+        autoRecoverable: undefined,
         recoveredAt: new Date().toISOString(),
       })
       if (!retried.changed) throw new Error(`task ${taskId} was already recovered`)

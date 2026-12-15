@@ -8,6 +8,7 @@ const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
 const READ_EXEC_TOOLS = new Set([
   'bash', 'pwsh', 'shell', 'ops_bash', 'ops_shell', 'run_code',
   'ops_discover_tools', 'ops_inspect_local_file',
+  'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate',
 ])
 const MUTATION_TOOLS = new Set(['write', 'edit'])
 const CONFIG_FILES = new Set([
@@ -17,6 +18,20 @@ const CONFIG_FILES = new Set([
 ])
 const CONFIG_DIRECTORIES = new Set(['.dsh', '.github', '.husky', '.vscode'])
 const ALL_AGENT_INSTALLATIONS = new WeakMap()
+const DISPOSE_IDLE_TIMEOUT_MS = 30_000
+
+async function waitForIdle(agent, timeoutMs) {
+  let timer
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) })
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => agent.whenIdle()).then(() => true, () => false),
+      timeout,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 function pathIsAbsolute(value) {
   return path.isAbsolute(value) || path.win32.isAbsolute(value)
@@ -231,7 +246,6 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   if (typeof ctx?.on !== 'function' || !ctx.tools) throw new TypeError('Host context must provide event and tools services')
 
   const previous = ALL_AGENT_INSTALLATIONS.get(ctx)
-  if (previous) throw new Error('write safety is already installed for this Host context')
 
   const knownTargets = new Set()
   const installations = new Map()
@@ -240,6 +254,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   const boundTasks = new WeakMap()
   const pathLeases = new Map()
   let disposed = false
+  let draining = false
 
   async function readTasks() {
     const tasks = await listTasks()
@@ -321,6 +336,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (installation && (!agent || installation.agent === agent)) {
       installations.delete(agent.id)
       void Promise.resolve(installation.disposeGuard?.()).catch(() => {})
+      if (draining && installations.size === 0) void cleanupAll()
     }
   }, { global: true })
   const disposePreExecute = ctx.on('tools/pre-execute', async (exec, next) => {
@@ -445,34 +461,65 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     disposeExecute?.()
     for (const remove of disposeIntents) remove?.()
     for (const installation of installations.values()) installation.disposeGuard?.()
-    ALL_AGENT_INSTALLATIONS.delete(ctx)
     throw error
+  }
+  if (previous) {
+    await previous.forceCleanup?.()
   }
 
   let disposePromise
+  const cleanupAll = async () => {
+    if (disposed) return
+    disposed = true
+    disposeCreated?.()
+    disposeRemoved?.()
+    disposePreExecute?.()
+    disposeExecute?.()
+    for (const remove of disposeIntents) remove?.()
+    await Promise.allSettled([...installations.values()].map(({ disposeGuard }) => disposeGuard?.()))
+    installations.clear()
+    pathLeases.clear()
+    if (ALL_AGENT_INSTALLATIONS.get(ctx) === dispose) ALL_AGENT_INSTALLATIONS.delete(ctx)
+  }
+
   const dispose = async () => {
     if (disposed) return
     if (disposePromise) return disposePromise
+    draining = true
     disposePromise = (async () => {
-      for (const [agentId, installation] of installations) {
+      const stalled = new Set()
+      for (const [agentId, installation] of [...installations]) {
         const policy = await freshPolicy(agentId)
         if (!policyIsRelevant(policy)) continue
         const agent = installation.agent
-        if (typeof agent?.whenIdle === 'function') await agent.whenIdle()
-        else if (agent?.status === 'running') {
+        if (typeof agent?.whenIdle === 'function') {
+          if (!await waitForIdle(agent, DISPOSE_IDLE_TIMEOUT_MS)) stalled.add(agentId)
+        } else if (agent?.status === 'running') {
           throw new Error('session-collab write safety: cannot dispose while an active target agent is still running')
         }
       }
-      disposed = true
-      disposeCreated?.()
-      disposeRemoved?.()
-      disposePreExecute?.()
-      disposeExecute?.()
-      for (const remove of disposeIntents) remove?.()
-      await Promise.allSettled([...installations.values()].map(({ disposeGuard }) => disposeGuard?.()))
-      installations.clear()
-      pathLeases.clear()
-      ALL_AGENT_INSTALLATIONS.delete(ctx)
+      if (stalled.size === 0) {
+        await cleanupAll()
+        return
+      }
+      for (const [agentId, installation] of [...installations]) {
+        if (stalled.has(agentId)) continue
+        await installation.disposeGuard?.()
+        installations.delete(agentId)
+      }
+      ctx.logger?.warn?.(`session-collab write safety: target(s) ${[...stalled].join(', ')} did not become idle within ${DISPOSE_IDLE_TIMEOUT_MS}ms; keeping their guards until they stop`)
+      for (const agentId of stalled) {
+        const installation = installations.get(agentId)
+        const agent = installation?.agent
+        const wait = typeof agent?.whenIdle === 'function' ? Promise.resolve().then(() => agent.whenIdle()) : Promise.resolve()
+        wait.then(async () => {
+          const current = installations.get(agentId)
+          if (!current) return
+          await current.disposeGuard?.()
+          installations.delete(agentId)
+          if (installations.size === 0) await cleanupAll()
+        }, () => {})
+      }
     })()
     try {
       await disposePromise
@@ -481,6 +528,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
       throw error
     }
   }
+  dispose.forceCleanup = cleanupAll
   dispose.ensureAgent = ensureAgent
   ALL_AGENT_INSTALLATIONS.set(ctx, dispose)
   return dispose

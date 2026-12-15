@@ -1,7 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
 import { resolveReviewWorkspace } from './workspace.js'
 import { PLUGIN_VERSION } from './version.js'
+
+function currentPluginVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || PLUGIN_VERSION
+  } catch {
+    return PLUGIN_VERSION
+  }
+}
 
 export { loadSettings }
 
@@ -19,6 +28,7 @@ const FALLBACK_ROUTE_CANDIDATES = [
   ['openminds-me', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['jarvisai', MAIN_MODEL],
 ]
 const EFFORT_PRIORITY = ['max', 'xhigh']
+const FLOATING_SESSION_APPEND = /cannot append outside a SessionStore/i
 const requestLocks = new Map()
 
 function hostService(ctx, key) {
@@ -257,7 +267,15 @@ async function assertLiveReviewAgent(ctx, id, review, agent) {
     if (assigned || agent.session?.header?.cwd !== review.workspace) throw new Error(`review session ${id} no longer has its verified unassigned workspace identity`)
   } else {
     const workspace = typeof review.workspaceId === 'string' ? registry.get(review.workspaceId) : await registry.resolveByPath(review.workspace)
-    if (!workspace || workspace.path !== review.workspace || !Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(id)) {
+    const workspaces = typeof registry.list === 'function' ? registry.list() : []
+    const conflicting = workspaces.find(other => other && other.id !== workspace?.id && Array.isArray(other.sessionIds) && other.sessionIds.includes(id))
+    const memberOfWorkspace = workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(id)
+    let cwdMatchesWorkspace = false
+    if (!memberOfWorkspace && !conflicting && workspace && agent.session?.header?.cwd) {
+      const cwdWorkspace = await registry.resolveByPath(agent.session.header.cwd)
+      cwdMatchesWorkspace = !!cwdWorkspace && cwdWorkspace.id === workspace.id && workspace.path === review.workspace
+    }
+    if (!workspace || workspace.path !== review.workspace || conflicting || (!memberOfWorkspace && !cwdMatchesWorkspace)) {
       throw new Error(`review session ${id} is not attached to workspace ${review.workspace}`)
     }
   }
@@ -312,7 +330,15 @@ export async function acquireReviewAgent(ctx, id, review) {
   const current = agent.model?.current?.()
   if (current?.provider !== route.provider || current?.model !== route.model
     || current?.reasoningEffort !== route.reasoningEffort) {
-    await applyModelSelection(ctx, agent, route)
+    try {
+      await applyModelSelection(ctx, agent, route)
+    } catch (error) {
+      const after = agent.model?.current?.()
+      const afterMatches = after?.provider === route.provider && after?.model === route.model
+        && after?.reasoningEffort === route.reasoningEffort
+      if (!FLOATING_SESSION_APPEND.test(String(error?.message || error)) || !afterMatches) throw error
+      ctx.logger?.warn?.(`review session ${id} could not persist its model selection (${error.message}); using its live route ${after.provider}/${after.model}`)
+    }
   }
   return agent
 }
@@ -333,12 +359,12 @@ function requestRecord(state, requesterId, requestId) {
 export function createReviewService(ctx, config = {}, service, archiver) {
   async function getSettings() {
     const [settings, providers] = await Promise.all([loadSettings(config), providerCatalog(ctx)])
-    return { settings, providers, version: PLUGIN_VERSION }
+    return { settings, providers, version: currentPluginVersion() }
   }
 
   async function updateSettings(patch) {
     const [settings, providers] = await Promise.all([saveSettings(config, patch), providerCatalog(ctx)])
-    return { settings, providers, version: PLUGIN_VERSION }
+    return { settings, providers, version: currentPluginVersion() }
   }
 
   async function create(args, exec) {

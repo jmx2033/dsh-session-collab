@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.0.1] - 2026-12-15
+
+- 只读审查任务放行 `skill`/`load_skill`/`use_skill`/`vision_toolkit_activate`（写任务与未知工具仍拒绝），任务提示说明可只读加载技能说明。
+- 审查目标工作区成员登记丢失但 cwd 能解析到同一工作区时接受其身份，修复误报 `is not attached to workspace`。
+- 恢复游离会话时模型选择无法持久化，仅当 agent 实际路由（provider/model/推理深度）与记录完全一致时继续，其它情况仍严格失败。
+- 目标会话脱离宿主 SessionStore 时（resume 或投递阶段）标记为 `failed/target-unavailable/autoRecoverable=false`，不再循环重排并提示重新发起审查。
+- 写守卫卸载等待目标静默加 30 秒上限，超时记录警告后继续卸载，避免 HMR 永久卡在 `unloading`。
+
 ## [1.0.0] - 2026-12-15
 
 首个正式发布版本。

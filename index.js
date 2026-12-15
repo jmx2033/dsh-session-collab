@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
 import { createCollaborationService } from './runtime.js'
 import { createReviewService, loadSettings, acquireReviewAgent } from './review.js'
 import { attachFallback } from './fallback.js'
@@ -9,8 +10,16 @@ import { installWriteSafetyGuard } from './write-safety.js'
 import { listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
 import { PLUGIN_VERSION } from './version.js'
 
+function currentPluginVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || PLUGIN_VERSION
+  } catch {
+    return PLUGIN_VERSION
+  }
+}
+
 export const name = 'session-collab'
-export const version = PLUGIN_VERSION
+export const version = currentPluginVersion()
 export const inject = ['tools', 'connection']
 
 const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true }
@@ -56,7 +65,7 @@ export function apply(ctx, config = {}) {
     onTaskNotificationConsumed: (sessionId, taskId) => archiver.onTaskNotificationConsumed(sessionId, taskId),
   })
   service.reviews = reviews
-  service.version = PLUGIN_VERSION
+  service.version = currentPluginVersion()
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
   service.ready = (async () => {
     await service.initialize()

@@ -69,7 +69,7 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
   await scopedFiber.await()
   const scope = createScope(scopedFiber.ctx, agent)
   agent.ctx = scope.ctx
-  for (const name of ['read', 'read_image', 'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'collab_status', 'collab_progress', 'collab_finish', 'working_directory', 'todo_write']) {
+  for (const name of ['read', 'read_image', 'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate', 'collab_status', 'collab_progress', 'collab_finish', 'working_directory', 'todo_write']) {
     root.tools.register(hostTool(name, async args => {
       calls.push({ name, args })
       return onCall ? onCall({ name, args }) : { ok: true }
@@ -153,7 +153,7 @@ test('official ToolsService pipeline allows only scoped reads and scoped writes'
 test('official ToolsService pipeline allows read-only scripts/search but rejects writes and unknown tools', async t => {
   const readOnly = activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })
   const worker = await setup(t, [readOnly])
-  for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob']) {
+  for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate']) {
     const prepared = await worker.prepare(name, { command: 'echo safe', pattern: 'x', path: '.' })
     assert.equal(prepared.kind, 'dispatch', `${name} should be allowed for read-only empirical checks`)
   }
@@ -335,6 +335,80 @@ test('dispose waits for an active target turn before removing its scoped write g
   await disposing
   assert.equal(finished, true)
   const unguarded = await worker.prepare('write', { file_path: 'src/after-dispose.js', content: 'x' })
+  assert.equal(unguarded.kind, 'dispatch')
+})
+
+test('dispose keeps the guard for a target that never became idle within the timeout, then cleans up when it stops', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  let releaseIdle
+  const idle = new Promise(resolve => { releaseIdle = resolve })
+  worker.agent.status = 'running'
+  worker.agent.whenIdle = () => idle
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const disposing = worker.dispose()
+  for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
+  t.mock.timers.tick(30_000)
+  await disposing
+  const guarded = await worker.prepare('write', { file_path: 'src/still-guarded.js', content: 'x' })
+  assert.equal(guarded.kind, 'post-result')
+  assert.equal(guarded.result.isError, true)
+  worker.agent.status = 'idle'
+  releaseIdle()
+  for (let i = 0; i < 20; i += 1) await new Promise(setImmediate)
+  const unguarded = await worker.prepare('write', { file_path: 'src/after-timeout.js', content: 'x' })
+  assert.equal(unguarded.kind, 'dispatch')
+})
+
+test('dispose keeps the guard when the idle wait rejects', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  worker.agent.status = 'running'
+  worker.agent.whenIdle = () => Promise.reject(new Error('idle check failed'))
+  await worker.dispose()
+  const guarded = await worker.prepare('write', { file_path: 'src/still-guarded.js', content: 'x' })
+  assert.equal(guarded.kind, 'post-result')
+  assert.equal(guarded.result.isError, true)
+})
+
+test('a failed successor install keeps the previous registration so a later retry can take over', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  await assert.rejects(() => writeSafety.installWriteSafetyGuard(worker.root, { listTasks: async () => { throw new Error('temporary list failure') } }), /temporary list failure/)
+  const successor = await writeSafety.installWriteSafetyGuard(worker.root, { listTasks: async () => [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })] })
+  t.after(() => successor())
+  await worker.dispose()
+  const write = await worker.prepare('write', { file_path: 'src/after-takeover.js', content: 'x' })
+  assert.equal(write.kind, 'post-result')
+})
+
+test('an agent disposed before dispose starts does not touch the draining flag', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  worker.agent.whenIdle = () => new Promise(() => {})
+  let error
+  try {
+    worker.root.emit('agent/disposed', { agent: worker.agent })
+    for (let i = 0; i < 20; i += 1) await new Promise(setImmediate)
+  } catch (caught) { error = caught }
+  assert.equal(error, undefined)
+})
+
+test('removing the last stalled target during dispose finishes cleanup', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  let releaseIdle
+  const idle = new Promise(resolve => { releaseIdle = resolve })
+  worker.agent.status = 'running'
+  worker.agent.whenIdle = () => idle
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const disposing = worker.dispose()
+  for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
+  t.mock.timers.tick(30_000)
+  await disposing
+  worker.root.emit('agent/disposed', { agent: worker.agent })
+  for (let i = 0; i < 20; i += 1) await new Promise(setImmediate)
+  const unguarded = await worker.prepare('write', { file_path: 'src/after-exit.js', content: 'x' })
   assert.equal(unguarded.kind, 'dispatch')
 })
 

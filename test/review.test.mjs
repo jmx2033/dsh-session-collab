@@ -521,6 +521,75 @@ test('review recovery restores the persisted model route when the live selection
   })
 })
 
+test('review accepts a target whose workspace membership was dropped but whose cwd resolves to the verified workspace', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({ task: 'Membership drift', acceptance: 'cwd identity is sufficient', requestId: 'membership-drift' }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const index = sourceWorkspace.sessionIds.indexOf(id)
+  assert.ok(index >= 0)
+  sourceWorkspace.sessionIds.splice(index, 1)
+  assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), f.sessionMap.get(id))
+})
+
+test('review rejects a cwd fallback when the target is explicitly assigned to another workspace', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({ task: 'Conflicting workspace', acceptance: 'conflict rejected', requestId: 'conflict' }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const otherDir = path.join(f.root, 'other-workspace')
+  await mkdir(otherDir)
+  const otherWorkspace = await f.registry.create(otherDir)
+  sourceWorkspace.sessionIds.splice(sourceWorkspace.sessionIds.indexOf(id), 1)
+  otherWorkspace.sessionIds.push(id)
+  await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /is not attached to workspace/)
+})
+
+test('review surfaces a workspace lookup error instead of reporting the target as detached', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({ task: 'Lookup error', acceptance: 'original error preserved', requestId: 'lookup-error' }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  sourceWorkspace.sessionIds.splice(sourceWorkspace.sessionIds.indexOf(id), 1)
+  f.registry.resolveByPath = async () => { throw new Error('workspace registry temporarily unavailable') }
+  await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /workspace registry temporarily unavailable/)
+})
+
+test('review recovers a floating session whose model selection cannot be persisted after switching to the recorded route', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({ task: 'Floating session', acceptance: 'recover with live model', requestId: 'floating-session' }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const agent = f.sessionMap.get(id)
+  let selection = { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }
+  agent.model.current = () => selection && { ...selection }
+  agent.model.select = (value) => { selection = { ...value }; throw new Error(`session "${id}" cannot append outside a SessionStore`) }
+  assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
+  assert.deepEqual(agent.model.current(), { provider: receipt.review.provider, model: receipt.review.model, reasoningEffort: receipt.review.reasoningEffort })
+})
+
+test('review rejects a floating session whose live model does not match the recorded route', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({ task: 'Floating mismatch', acceptance: 'reject mismatched route', requestId: 'floating-mismatch' }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const agent = f.sessionMap.get(id)
+  let selection = { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }
+  agent.model.current = () => selection && { ...selection }
+  agent.model.select = () => { selection = { provider: 'openminds', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }; throw new Error(`session "${id}" cannot append outside a SessionStore`) }
+  await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /cannot append outside a SessionStore/)
+})
+
 test('review rejects a sessionController resolveAgent error result', async t => {
   const f = await fixture()
   t.after(f.dispose)

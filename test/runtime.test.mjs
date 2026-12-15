@@ -631,6 +631,31 @@ test('new delegated tasks persist an explicit taskKind', async t => {
   assert.equal((await service.getTask(delegated.taskId)).taskKind, 'delegate')
 })
 
+test('a target detached from the host SessionStore fails permanently instead of looping', async t => {
+  const { service, messages, repo, requesterExec } = await setup(t)
+  service.setReviewAcquirer(async () => { throw new Error('review session session-worker cannot append outside a SessionStore') })
+  const review = {
+    workspace: repo, workspaceReason: 'default', preset: 'dsh-stack',
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  }
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'detached target', acceptance: 'mark as unrecoverable', accessMode: 'read', writeScopes: [], review,
+  })
+  await service.pump()
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await service.getTask(created.task.id)
+    if (task?.status === 'failed') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'failed')
+  assert.equal(task.failureStage, 'target-unavailable')
+  assert.equal(task.autoRecoverable, false)
+  assert.match(task.deliveryError, /重新发起审查/)
+  assert.equal(messages.get('session-worker')?.length || 0, 0)
+})
+
 test('restart does not auto-redeliver a read-only unknown task while its target is still running', async t => {
   const { service, messages, live, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
   await service.ready
@@ -1121,6 +1146,61 @@ test('a delivery error after insertion is never reported as successful or retrie
   assert.equal(attempts, 1)
 })
 
+test('a target detached from the host SessionStore fails permanently at delivery instead of looping', async (t) => {
+  const { service, live, repo, requesterExec } = await setup(t)
+  let attempts = 0
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup() { attempts++; throw new Error('session "session-worker" cannot append outside a SessionStore') },
+  })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  assert.equal(receipt.status, 'failed')
+  const row = (await service.store.list()).find(x => x.id === receipt.taskId)
+  assert.equal(row.status, 'failed')
+  assert.equal(row.failureStage, 'target-unavailable')
+  assert.equal(row.autoRecoverable, false)
+  assert.match(row.deliveryError, /重新发起审查/)
+  await service.pump()
+  assert.equal(attempts, 1)
+})
+
+test('manual retry clears the unrecoverable marker', async (t) => {
+  const { service, live, repo, requesterExec } = await setup(t)
+  let attempts = 0
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup() { attempts++; throw new Error('session "session-worker" cannot append outside a SessionStore') },
+  })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  const before = (await service.store.list()).find(x => x.id === receipt.taskId)
+  assert.equal(before.autoRecoverable, false)
+  live.get('session-worker').followup = () => { attempts++ }
+  await service.tools.recover({ taskId: receipt.taskId, action: 'retry', confirmedSafe: true }, requesterExec)
+  const after = (await service.store.list()).find(x => x.id === receipt.taskId)
+  assert.notEqual(after.autoRecoverable, false)
+})
+
+test('restart does not auto-requeue a read-only delivery-unknown task marked unrecoverable', async t => {
+  const { service, repo, ctx, stateFile } = await setup(t, 1)
+  await service.ready
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'unrecoverable interrupted work', acceptance: 'do not loop',
+    accessMode: 'read', writeScopes: [],
+  })
+  await service.store.update(created.task.id, { status: 'delivery-unknown', deliveryError: 'cannot append outside a SessionStore', autoRecoverable: false })
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  t.after(() => restarted.dispose())
+  for (let attempt = 0; attempt < 100; attempt += 1) await new Promise(setImmediate)
+  const task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.autoRecoverable, false)
+})
+
 test('ambiguous completion notice is not replayed by subsequent pump runs', async (t) => {
   const { service, live, repo, requesterExec, targetExec } = await setup(t)
   const { taskId } = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
@@ -1179,9 +1259,19 @@ test('review metadata permits a non-Git workspace only through the verified revi
   assert.match(prompt, /已规划.*已授权.*委派/)
   assert.match(prompt, /不要询问.*TODO.*是否开始/)
   assert.match(prompt, /collab_progress.*blocked/)
-  assert.match(prompt, /只读审查任务只能检查并报告，不得修改文件/)
-  assert.match(prompt, /修改任务只能改任务或验收标准明确列出的路径/)
+  assert.match(prompt, /这是只读委派：只能检查并报告，不得修改文件/)
+  assert.doesNotMatch(prompt, /本任务允许修改文件/)
   assert.ok(prompt.includes(directory))
+})
+
+test('write task prompt states the write scope and omits the read-only declaration', async (t) => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const result = await service.tools.delegate({ ...delegateArgs(repo, 'edit scoped source'), accessMode: 'write', writeScopes: ['src'] }, requesterExec)
+  assert.equal(result.status, 'dispatched')
+  const prompt = messages.get('session-worker')[0].content[0].text
+  assert.match(prompt, /本任务允许修改文件/)
+  assert.match(prompt, /只能改任务或验收标准明确列出的路径/)
+  assert.doesNotMatch(prompt, /只读委派|不得修改文件/)
 })
 
 test('individually valid task and acceptance survive the combined delivery prompt', async (t) => {
