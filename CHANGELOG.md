@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.0.5] - 2026-12-16
+
+- 写安全守卫监听器改挂在宿主 root 上下文（而非会被 HMR 卸载释放的插件 ctx），并在守卫中缓存每个目标最近策略：插件卸载等待目标静默的 30 秒窗口里旧守卫仍能正常工作，不再出现旧监听器被移除、所有工具以 `task state is unknown; execution is denied` 被拒的问题。
+- 守卫安装注册表键改为稳定的 host root：HMR 每次产生新插件 ctx，新实例无需依赖旧 ctx 即可找到并强制清理旧实例守卫与监听器。
+- 账号并发限制 `gateway_concurrency_limit: Concurrency limit exceeded for account, please retry later` 也纳入自动重试：无 HTTP 状态码也同路由重试一次，两次失败后切下一备用路由。
+
 ## [1.0.4] - 2026-12-16
 
 - 上游暂不可用类错误（`upstream_error: Upstream service temporarily unavailable`、`upstream_error: Upstream request failed`、`upstream_error: 站点出错了...`、`Upstream HTTP/2 stream failed` 等无 HTTP 状态码/非 AUTH 的 PI_AI_ERROR）纳入自动续跑：同一路由重试两次（第 1 次失败后同路由 attempt 2），两次仍失败则切换到下一备用路由。

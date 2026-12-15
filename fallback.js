@@ -36,7 +36,7 @@ function sameRoute(left, right) {
 }
 
 const AUTH_MESSAGE = /invalid[\s_-]*api[\s_-]*key|invalid_api_key|incorrect api key|api[\s_-]?key[^.\n]{0,20}(?:invalid|expired|revoked|无效|失效)|密钥(?:无效|失效|错误)|unauthorized|authentication (?:failed|required|invalid)/i
-const UPSTREAM_MESSAGE = /^\s*upstream_error\b|upstream service temporarily unavailable|upstream (?:http\/\d+\s+stream|request)\s+failed/i
+const UPSTREAM_MESSAGE = /^\s*upstream_error\b|upstream service temporarily unavailable|upstream (?:http\/\d+\s+stream|request)\s+failed|^\s*gateway_concurrency_limit\b|concurrency limit exceeded/i
 
 function apiFailure(value, provider) {
   const failure = value?.failure || value

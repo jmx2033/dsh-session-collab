@@ -454,6 +454,61 @@ test('a successor module instance force-cleans a stalled guard left by the previ
   await disposeSecond()
 })
 
+test('successor with a new plugin context sharing the host root takes over the previous guard', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  let guardDisposed = false
+  const agent = {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => { guardDisposed = true } } } },
+  }
+  const eventRoot = {
+    on() { return () => {} },
+  }
+  const makeCtx = () => ({
+    tools: {},
+    root: eventRoot,
+    on() { return () => {} },
+    get(name) { return name === 'agents' ? { list: () => [agent] } : undefined },
+  })
+  const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
+  const disposeA = await writeSafety.installWriteSafetyGuard(makeCtx(), { listTasks: async () => tasks })
+  const disposeB = await writeSafety.installWriteSafetyGuard(makeCtx(), { listTasks: async () => tasks })
+  assert.equal(guardDisposed, true)
+  await disposeB()
+  await disposeA()
+})
+
+test('write-safety listeners bind to the host root context so plugin unload keeps guard policy working', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const agent = {
+    id: 'session-worker',
+    session: { header: { cwd: repoPath } },
+    ctx: { tools: { guard() { return () => {} } } },
+  }
+  const rootEvents = new Map()
+  const eventRoot = {
+    on(name) {
+      const set = rootEvents.get(name) || new Set()
+      rootEvents.set(name, set)
+      const listener = () => {}
+      set.add(listener)
+      return () => set.delete(listener)
+    },
+  }
+  const ctx = {
+    tools: {},
+    root: eventRoot,
+    on() { throw new Error('write safety must not bind listeners to the unloadable plugin context') },
+    get(name) { return name === 'agents' ? { list: () => [agent] } : undefined },
+  }
+  const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
+  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  t.after(() => dispose())
+  assert.ok(rootEvents.has('tools/pre-execute'))
+  assert.ok(rootEvents.has('tools/execute'))
+  assert.ok(rootEvents.has('agent/created'))
+})
+
 test('a late agent/created callback cannot reinstall its guard after dispose', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let block = false

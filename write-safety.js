@@ -245,7 +245,12 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   if (typeof listTasks !== 'function') throw new TypeError('listTasks must be a function')
   if (typeof ctx?.on !== 'function' || !ctx.tools) throw new TypeError('Host context must provide event and tools services')
 
-  const previous = ALL_AGENT_INSTALLATIONS.get(ctx)
+  const eventCtx = typeof ctx.root?.on === 'function' ? ctx.root : ctx
+  const registryKey = eventCtx
+  const previous = ALL_AGENT_INSTALLATIONS.get(registryKey)
+  // 监听器挂在宿主 root 上，使旧实例在 HMR 卸载等待期间仍能计算策略；
+  // 否则插件 fiber 释放会先移除监听器，旧守卫对一切工具报 task state is unknown。
+  // 注册表也以 root 为键：HMR 每次产生新的插件 ctx，只有 root 稳定可跨实例找到旧守卫。
 
   const knownTargets = new Set()
   const installations = new Map()
@@ -276,13 +281,14 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (!agent.ctx?.tools || typeof agent.ctx.tools.guard !== 'function') {
       throw new Error(`Agent ${agentId} has no scoped tools.guard context`)
     }
-    const disposeGuard = agent.ctx.tools.guard(exec => {
+    const installation = { agent, disposeGuard: undefined, lastPolicy: undefined }
+    installation.disposeGuard = agent.ctx.tools.guard(exec => {
       if (exec.agent?.id !== agentId) return undefined
-      const policy = policiesByExecution.get(exec)
+      const policy = policiesByExecution.get(exec) ?? installation.lastPolicy
       if (!policy) return denial('task state is unknown; execution is denied')
       return decideTool(exec, policy, resolvedPathsByExecution.get(exec))
     })
-    installations.set(agentId, { agent, disposeGuard })
+    installations.set(agentId, installation)
   }
 
   async function freshPolicy(agentId) {
@@ -325,13 +331,13 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     }
   }
 
-  const disposeCreated = ctx.on('agent/created', async ({ agent }) => {
+  const disposeCreated = eventCtx.on('agent/created', async ({ agent }) => {
     if (disposed) return
     const policy = await freshPolicy(agent?.id)
     if (disposed) return
     if (policyIsRelevant(policy)) installAgent(agent)
   }, { global: true })
-  const disposeRemoved = ctx.on('agent/disposed', ({ agent }) => {
+  const disposeRemoved = eventCtx.on('agent/disposed', ({ agent }) => {
     const installation = installations.get(agent?.id)
     if (installation && (!agent || installation.agent === agent)) {
       installations.delete(agent.id)
@@ -339,7 +345,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
       if (draining && installations.size === 0) void cleanupAll()
     }
   }, { global: true })
-  const disposePreExecute = ctx.on('tools/pre-execute', async (exec, next) => {
+  const disposePreExecute = eventCtx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec?.agent
     if (typeof agent?.id !== 'string') return next()
     const policy = await freshPolicy(agent.id)
@@ -347,6 +353,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (policyIsRelevant(policy)) installAgent(agent)
     if (installations.has(agent.id)) {
       policiesByExecution.set(exec, policy)
+      installations.get(agent.id).lastPolicy = policy
       if (policy.kind === 'active') boundTasks.set(exec, policy.task.id)
       else boundTasks.delete(exec)
     } else {
@@ -372,7 +379,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     return next()
   }, { global: true })
 
-  const disposeExecute = ctx.on('tools/execute', async (exec, next) => {
+  const disposeExecute = eventCtx.on('tools/execute', async (exec, next) => {
     const boundTaskId = boundTasks.get(exec)
     if (boundTaskId === undefined) return next()
     const agentId = exec?.agent?.id
@@ -382,6 +389,8 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
       throw new Error('session-collab write safety: task authorization ended before execution')
     }
     policiesByExecution.set(exec, policy)
+    const executing = installations.get(agentId)
+    if (executing) executing.lastPolicy = policy
     if (READ_TOOLS.has(exec.name) || MUTATION_TOOLS.has(exec.name) || SEARCH_TOOLS.has(exec.name)) {
       resolvedPathsByExecution.set(exec, await resolveTaskPath(
         ctx,
@@ -440,9 +449,9 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   }
 
   const disposeIntents = [
-    ctx.on('fs/write-intent', checkFilesystemIntent, { global: true }),
-    ctx.on('fs/edit-intent', checkFilesystemIntent, { global: true }),
-    ctx.on('fs/delete-intent', checkFilesystemIntent, { global: true }),
+    eventCtx.on('fs/write-intent', checkFilesystemIntent, { global: true }),
+    eventCtx.on('fs/edit-intent', checkFilesystemIntent, { global: true }),
+    eventCtx.on('fs/delete-intent', checkFilesystemIntent, { global: true }),
   ]
 
   try {
@@ -452,6 +461,8 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
       for (const agent of agents) {
         const policy = await freshPolicy(agent?.id)
         if (policyIsRelevant(policy)) installAgent(agent)
+        const installation = installations.get(agent?.id)
+        if (installation) installation.lastPolicy = policy
       }
     }
   } catch (error) {
@@ -479,7 +490,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     await Promise.allSettled([...installations.values()].map(({ disposeGuard }) => disposeGuard?.()))
     installations.clear()
     pathLeases.clear()
-    if (ALL_AGENT_INSTALLATIONS.get(ctx) === dispose) ALL_AGENT_INSTALLATIONS.delete(ctx)
+    if (ALL_AGENT_INSTALLATIONS.get(registryKey) === dispose) ALL_AGENT_INSTALLATIONS.delete(registryKey)
   }
 
   const dispose = async () => {
@@ -530,6 +541,6 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   }
   dispose.forceCleanup = cleanupAll
   dispose.ensureAgent = ensureAgent
-  ALL_AGENT_INSTALLATIONS.set(ctx, dispose)
+  ALL_AGENT_INSTALLATIONS.set(registryKey, dispose)
   return dispose
 }

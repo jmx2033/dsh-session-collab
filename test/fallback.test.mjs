@@ -858,6 +858,28 @@ test('upstream_error without an HTTP status retries the same route twice and the
   h.handle.dispose()
 })
 
+test('gateway concurrency limit without an HTTP status retries the same route twice and then switches', async t => {
+  const h = harness()
+  h.emitClaim()
+  h.handle.dispatched()
+  const error = { code: 'PI_AI_ERROR', message: 'gateway_concurrency_limit: Concurrency limit exceeded for account, please retry later' }
+  h.ctx.emit('agent/error', { agent: h.agent, turn: 1, step: 1, error })
+  h.emitSession('turn/end', { turn: 1, reason: { kind: 'error', error } })
+  await h.flush()
+  assert.equal(h.calls.length, 1)
+  assert.match(h.task.review.retryFailureReason, /上游错误/)
+
+  h.emitClaim(h.calls[0], 2)
+  const second = { code: 'PI_AI_ERROR', message: 'gateway_concurrency_limit: Concurrency limit exceeded for account, please retry later' }
+  h.ctx.emit('agent/error', { agent: h.agent, turn: 2, step: 1, error: second })
+  h.emitSession('turn/end', { turn: 2, reason: { kind: 'error', error: second } })
+  await h.flush()
+  assert.equal(h.calls.length, 2)
+  assert.deepEqual(h.agent.model.current(), alternateAstra)
+  assert.equal(h.task.review.fallbackProvider, alternateAstra.provider)
+  h.handle.dispose()
+})
+
 test('AUTH and API key errors without an HTTP status still retry and switch routes', async t => {
   const h = harness()
   h.emitClaim()
