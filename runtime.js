@@ -494,6 +494,7 @@ export function createCollaborationService(ctx, config = {}) {
           ctx.logger?.warn?.(`session-collab: review fallback routes could not be refreshed for ${taskId}: ${error?.message || error}`)
         }
       }
+      const reviewSnapshot = task.review ? JSON.stringify(task.review) : ''
       try {
         if (task.review?.existingSession) {
           target = await acquireAgent(task.targetSessionId)
@@ -526,6 +527,9 @@ export function createCollaborationService(ctx, config = {}) {
           autoRecoverable: !irreversible,
         })
         return
+      }
+      if (task.review && JSON.stringify(task.review) !== reviewSnapshot) {
+        await store.update(taskId, { review: task.review })
       }
       const message = makeUserMessage(buildTaskPrompt(task), task.requesterId)
       try {

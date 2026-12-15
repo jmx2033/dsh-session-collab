@@ -136,6 +136,17 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
   }
 }
 
+test('review session title falls back to repo name for prompt-like source titles', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  f.titles.set('session-source', '（你的上下文非常宝贵，因此')
+  const args = { sourceSessionId: f.exec.agent.id, task: 't', acceptance: 'a', requestId: 'prompt-title' }
+  await f.createService().create(args, f.exec)
+  assert.equal(f.renames[0].title, `审查：${path.basename(f.repository)}`)
+})
+
 test('settings persist in the plugin state file and return the live model catalog', async t => {
   const f = await fixture()
   t.after(f.dispose)
@@ -494,7 +505,7 @@ test('review retry reuses the reserved Session and recovers the delegated receip
   assert.equal(f.delegateCalls[0].args.requestId, args.requestId)
 })
 
-test('review recovery restores the persisted model route when the live selection drifted', async t => {
+test('review recovery adopts a valid live model selection instead of forcing the persisted primary', async t => {
   const f = await fixture()
   t.after(f.dispose)
   const sourceWorkspace = await f.registry.create(f.repository)
@@ -502,7 +513,7 @@ test('review recovery restores the persisted model route when the live selection
   const receipt = await f.createService().create({
     sourceSessionId: f.exec.agent.id,
     task: '验证模型路由恢复',
-    acceptance: '恢复时自动重选并验证持久化路由',
+    acceptance: '恢复时采用当前可用模型并同步记录',
     requestId: 'req-review-route-heal',
   }, f.exec)
   const id = f.delegateCalls[0].args.targetSessionId
@@ -513,6 +524,30 @@ test('review recovery restores the persisted model route when the live selection
     model: receipt.review.model,
     reasoningEffort: receipt.review.reasoningEffort,
   })
+  assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
+  assert.deepEqual(agent.model.current(), {
+    provider: 'openminds-me',
+    model: 'gpt-6.3-astra',
+    reasoningEffort: 'max',
+  })
+  assert.equal(receipt.review.provider, 'openminds-me')
+  assert.equal(receipt.review.model, 'gpt-6.3-astra')
+})
+
+test('review recovery restores the persisted model route when the live selection is unavailable', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id,
+    task: '验证失效模型恢复',
+    acceptance: '当前模型不可用时恢复持久化路由',
+    requestId: 'req-review-route-unavailable',
+  }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const agent = f.sessionMap.get(id)
+  agent.model.select({ provider: 'unavailable-provider', model: 'missing-model', reasoningEffort: 'max' })
   assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
   assert.deepEqual(agent.model.current(), {
     provider: receipt.review.provider,
@@ -569,7 +604,7 @@ test('review recovers a floating session whose model selection cannot be persist
   const receipt = await f.createService().create({ task: 'Floating session', acceptance: 'recover with live model', requestId: 'floating-session' }, f.exec)
   const id = f.delegateCalls[0].args.targetSessionId
   const agent = f.sessionMap.get(id)
-  let selection = { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }
+  let selection = { provider: 'unavailable-provider', model: 'missing-model', reasoningEffort: 'max' }
   agent.model.current = () => selection && { ...selection }
   agent.model.select = (value) => { selection = { ...value }; throw new Error(`session "${id}" cannot append outside a SessionStore`) }
   assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
@@ -584,7 +619,7 @@ test('review rejects a floating session whose live model does not match the reco
   const receipt = await f.createService().create({ task: 'Floating mismatch', acceptance: 'reject mismatched route', requestId: 'floating-mismatch' }, f.exec)
   const id = f.delegateCalls[0].args.targetSessionId
   const agent = f.sessionMap.get(id)
-  let selection = { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }
+  let selection = { provider: 'unavailable-provider', model: 'missing-model', reasoningEffort: 'max' }
   agent.model.current = () => selection && { ...selection }
   agent.model.select = () => { selection = { provider: 'openminds', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }; throw new Error(`session "${id}" cannot append outside a SessionStore`) }
   await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /cannot append outside a SessionStore/)

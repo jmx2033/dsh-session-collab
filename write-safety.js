@@ -17,7 +17,7 @@ const CONFIG_FILES = new Set([
   'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'turbo.json', 'tsconfig.json', 'yarn.lock',
 ])
 const CONFIG_DIRECTORIES = new Set(['.dsh', '.github', '.husky', '.vscode'])
-const ALL_AGENT_INSTALLATIONS = new WeakMap()
+const ALL_AGENT_INSTALLATIONS = (globalThis[Symbol.for('dsh-session-collab.write-safety.installations')] ??= new WeakMap())
 const DISPOSE_IDLE_TIMEOUT_MS = 30_000
 
 async function waitForIdle(agent, timeoutMs) {

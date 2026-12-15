@@ -412,6 +412,48 @@ test('removing the last stalled target during dispose finishes cleanup', async t
   assert.equal(unguarded.kind, 'dispatch')
 })
 
+test('a successor module instance force-cleans a stalled guard left by the previous plugin load', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
+  let guardDisposed = false
+  let guardCount = 0
+  const agent = {
+    id: 'session-worker',
+    session: { header: { cwd: repoPath } },
+    ctx: { tools: { guard() { guardCount += 1; return () => { guardDisposed = true } } } },
+    status: 'running',
+    whenIdle: () => new Promise(() => {}),
+  }
+  const listeners = new Map()
+  const ctx = {
+    tools: {},
+    on(name, listener) {
+      const set = listeners.get(name) || new Set()
+      listeners.set(name, set)
+      set.add(listener)
+      return () => set.delete(listener)
+    },
+    get(name) { return name === 'agents' ? { list: () => [agent] } : undefined },
+    logger: { warn() {} },
+  }
+  const first = await import('../write-safety.js?stalled-loader=1')
+  const disposeFirst = await first.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const disposing = disposeFirst()
+  for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
+  t.mock.timers.tick(30_000)
+  await disposing
+  assert.equal(guardDisposed, false, 'stalled target keeps its guard while the turn is active')
+
+  const second = await import('../write-safety.js?stalled-loader=2')
+  const disposeSecond = await second.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  assert.equal(guardDisposed, true, 'the successor must dispose the stale guard from the previous module instance')
+  assert.equal(guardCount, 2)
+  agent.status = 'idle'
+  agent.whenIdle = () => Promise.resolve()
+  await disposeSecond()
+})
+
 test('a late agent/created callback cannot reinstall its guard after dispose', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let block = false

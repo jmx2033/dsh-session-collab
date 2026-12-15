@@ -35,6 +35,8 @@ function sameRoute(left, right) {
     && left.reasoningEffort === right.reasoningEffort)
 }
 
+const AUTH_MESSAGE = /invalid[\s_-]*api[\s_-]*key|invalid_api_key|incorrect api key|api[\s_-]?key[^.\n]{0,20}(?:invalid|expired|revoked|无效|失效)|密钥(?:无效|失效|错误)|unauthorized|authentication (?:failed|required|invalid)/i
+
 function apiFailure(value, provider) {
   const failure = value?.failure || value
   let status = failure?.status
@@ -45,9 +47,13 @@ function apiFailure(value, provider) {
       if (match) status = Number(match[1])
     }
   }
-  return Number.isInteger(status) && status >= 400 && status <= 599
-    ? { status, code: typeof failure.code === 'string' ? failure.code : 'HTTP' }
-    : undefined
+  if (Number.isInteger(status) && status >= 400 && status <= 599) {
+    return { status, code: typeof failure.code === 'string' ? failure.code : 'HTTP' }
+  }
+  const message = typeof failure === 'string' ? failure : (typeof failure?.message === 'string' ? failure.message : '')
+  const code = typeof failure?.code === 'string' ? failure.code : undefined
+  if (code === 'AUTH' || AUTH_MESSAGE.test(message)) return { status: undefined, code: code || 'AUTH' }
+  return undefined
 }
 
 function userMessage(message) {
@@ -413,7 +419,8 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     }
     const next = nextAttemptFor(attempt, failureStreak)
     if (!next) return persistTerminalFailure(attempt, api, streakRecord)
-    const reasonText = `${routeName(attempt.route)} 连续第 ${failureStreak} 次请求明确返回 HTTP ${api.status}；${routeName(next.route)} 将进行本失败序列第 ${next.routeAttempt}/2 次尝试。`
+    const statusText = Number.isInteger(api.status) ? `HTTP ${api.status}` : `认证错误（${api.code}）`
+    const reasonText = `${routeName(attempt.route)} 连续第 ${failureStreak} 次请求明确返回 ${statusText}；${routeName(next.route)} 将进行本失败序列第 ${next.routeAttempt}/2 次尝试。`
     const historyUpdates = [
       { attempt, patch: { status: 'failed', httpStatus: api.status, failureCode: api.code, finishedAt: new Date().toISOString() } },
       { attempt: next, patch: { status: 'selecting', startedAt: new Date().toISOString() } },

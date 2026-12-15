@@ -814,13 +814,13 @@ test('uses explicit provider API HTTP evidence and rejects unrelated message num
 
   for (const [name, error] of [
     ['unknown error', { code: 'UNKNOWN', message: 'unknown provider error' }],
-    ['arbitrary status-like number', { code: 'AUTH', message: 'please retry after 403' }],
+    ['arbitrary status-like number', { code: 'UNKNOWN', message: 'please retry after 403' }],
     ['network timeout', { code: 'ETIMEDOUT', message: 'request timed out after 403 milliseconds' }],
     ['unstructured string', 'openminds-me API error (403): insufficient balance'],
-    ['quoted API error', { code: 'AUTH', message: 'user said: openminds-me API error (403): insufficient balance' }],
-    ['another provider', { code: 'AUTH', message: 'xingchiapi-me API error (403): insufficient balance' }],
-    ['invalid HTTP status', { code: 'AUTH', message: 'openminds-me API error (600): unavailable' }],
-    ['extra status digit', { code: 'AUTH', message: 'openminds-me API error (4030): unavailable' }],
+    ['quoted API error', { code: 'UNKNOWN', message: 'user said: openminds-me API error (403): insufficient balance' }],
+    ['another provider', { code: 'UNKNOWN', message: 'xingchiapi-me API error (403): insufficient balance' }],
+    ['invalid HTTP status', { code: 'UNKNOWN', message: 'openminds-me API error (600): unavailable' }],
+    ['extra status digit', { code: 'UNKNOWN', message: 'openminds-me API error (4030): unavailable' }],
   ]) {
     await t.test(name, async () => {
       const h = harness()
@@ -834,4 +834,26 @@ test('uses explicit provider API HTTP evidence and rejects unrelated message num
       h.handle.dispose()
     })
   }
+})
+
+test('AUTH and API key errors without an HTTP status still retry and switch routes', async t => {
+  const h = harness()
+  h.emitClaim()
+  h.handle.dispatched()
+  const error = { code: 'AUTH', message: 'API 密钥无效' }
+  h.ctx.emit('agent/error', { agent: h.agent, turn: 1, step: 1, error })
+  h.emitSession('turn/end', { turn: 1, reason: { kind: 'error', error } })
+  await h.flush()
+  assert.equal(h.calls.length, 1)
+  assert.match(h.task.review.retryFailureReason, /认证错误/)
+
+  h.emitClaim(h.calls[0], 2)
+  const second = { code: 'INVALID_API_KEY', message: 'API 密钥无效' }
+  h.ctx.emit('agent/error', { agent: h.agent, turn: 2, step: 1, error: second })
+  h.emitSession('turn/end', { turn: 2, reason: { kind: 'error', error: second } })
+  await h.flush()
+  assert.equal(h.calls.length, 2)
+  assert.deepEqual(h.agent.model.current(), alternateAstra)
+  assert.equal(h.task.review.fallbackProvider, alternateAstra.provider)
+  h.handle.dispose()
 })

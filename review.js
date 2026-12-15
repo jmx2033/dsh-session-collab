@@ -63,7 +63,11 @@ function reviewSessionTitle(sourceTitle, sourceSessionId, fallbackPath = '') {
   const repoName = typeof fallbackPath === 'string'
     ? fallbackPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop().trim()
     : ''
-  const base = clean && clean !== sourceSessionId ? clean : (repoName || sourceSessionId)
+  // 宿主偶发把会话首句提示词当成标题（如"（你的上下文非常宝贵，因此"），
+  // 这类标题既不可辨识又会截断成乱码；识别后降级为仓库名或会话 ID。
+  const promptLike = /^[（(【\[]|(你的上下文|上下文非常宝贵|请注意|你是一个|你是|system|instruction)/i.test(clean)
+  const usable = clean && clean !== sourceSessionId && !promptLike ? clean : ''
+  const base = usable || repoName || sourceSessionId
   const chars = [...`审查：${base}`]
   return chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('')
 }
@@ -314,13 +318,43 @@ async function applyModelSelection(ctx, agent, route) {
   }
 }
 
+function sameSelection(left, right) {
+  return Boolean(left && right && left.provider === right.provider && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort)
+}
+
+async function availableLiveRoute(llm, selection) {
+  if (!selection?.provider || !selection?.model || !EFFORT_PRIORITY.includes(selection.reasoningEffort)) return undefined
+  const candidate = { provider: selection.provider, model: selection.model, reasoningEffort: selection.reasoningEffort }
+  try {
+    const resolved = await llm.resolveCallConfig(candidate)
+    const exact = modelIdentity(resolved)
+    if (!exact || exact.provider !== candidate.provider || exact.model !== candidate.model
+      || resolved.reasoningEffort !== candidate.reasoningEffort) return undefined
+    return candidate
+  } catch {
+    return undefined
+  }
+}
+
 export async function acquireReviewAgent(ctx, id, review) {
   const agent = await verifyReviewSession(ctx, id, review)
-  const route = { provider: review?.provider, model: review?.model, reasoningEffort: review?.reasoningEffort }
+  let route = { provider: review?.provider, model: review?.model, reasoningEffort: review?.reasoningEffort }
   if (!route.provider || !route.model || !EFFORT_PRIORITY.includes(route.reasoningEffort)) {
     throw new Error('review record has no verified provider, model, and supported reasoning depth')
   }
   const llm = hostService(ctx, 'llm')
+  // 后续唤醒时如果会话已有可用且完整的模型选择（例如用户手动切到可用路由），
+  // 沿用该选择并同步回任务记录，不再强行切回已失效的旧主路由。
+  const live = await availableLiveRoute(llm, agent.model?.current?.())
+  if (live && !sameSelection(live, route)) {
+    route = live
+    if (review && typeof review === 'object') {
+      review.provider = live.provider
+      review.model = live.model
+      review.reasoningEffort = live.reasoningEffort
+    }
+  }
   const resolved = await llm.resolveCallConfig(route)
   const exact = modelIdentity(resolved)
   if (!exact || exact.provider !== route.provider || exact.model !== route.model
@@ -328,15 +362,12 @@ export async function acquireReviewAgent(ctx, id, review) {
     throw new Error('persisted review model route is no longer available')
   }
   const current = agent.model?.current?.()
-  if (current?.provider !== route.provider || current?.model !== route.model
-    || current?.reasoningEffort !== route.reasoningEffort) {
+  if (!sameSelection(current, route)) {
     try {
       await applyModelSelection(ctx, agent, route)
     } catch (error) {
       const after = agent.model?.current?.()
-      const afterMatches = after?.provider === route.provider && after?.model === route.model
-        && after?.reasoningEffort === route.reasoningEffort
-      if (!FLOATING_SESSION_APPEND.test(String(error?.message || error)) || !afterMatches) throw error
+      if (!FLOATING_SESSION_APPEND.test(String(error?.message || error)) || !sameSelection(after, route)) throw error
       ctx.logger?.warn?.(`review session ${id} could not persist its model selection (${error.message}); using its live route ${after.provider}/${after.model}`)
     }
   }
