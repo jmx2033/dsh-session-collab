@@ -1,0 +1,58 @@
+{
+  "name": "@local/dsh-session-collab",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "同砚：本机跨对话协作、独立审查、过程追踪与模型工作区设置",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "version.js",
+    "runtime.js",
+    "fallback.js",
+    "store.js",
+    "review.js",
+    "settings.js",
+    "workspace.js",
+    "archive.js",
+    "host-archive.js",
+    "write-safety.js",
+    "collaboration.js",
+    "rpc.js",
+    "client.js",
+    "client.css",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "version:check": "node scripts/check-version.mjs",
+    "prepack": "node scripts/check-version.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings-general",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

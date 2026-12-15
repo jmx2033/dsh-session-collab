@@ -1,0 +1,823 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { registerRpc } from '../rpc.js'
+import { createCollaborationService } from '../runtime.js'
+import { loadSettings, saveSettings } from '../settings.js'
+
+const source = 'session-origin'
+const target = 'session-review'
+const request = { sourceSessionId: source, task: 'Review the change', acceptance: 'Run tests', requestId: 'once' }
+
+async function setup(t, ready) {
+  const root = await mkdtemp(path.join(tmpdir(), 'collab-rpc-'))
+  const stateFile = path.join(root, 'tasks.json')
+  const otherPath = path.join(root, 'other')
+  await mkdir(otherPath)
+  const items = [
+    { sessionId: source, running: true, agentAvailable: true, cwd: root, projections: { values: { title: '发起方', other: 'private' } } },
+    { sessionId: target, running: false, agentAvailable: false },
+    { sessionId: 'session-unrelated', cwd: otherPath },
+    { sessionId: 'session-selected-source', cwd: root, projections: { values: { title: '选中来源' } } },
+    { sessionId: 'session-child', origin: 'subagent', parentSessionId: source, cwd: root },
+    { sessionId: 'session-existing-review', cwd: otherPath, running: false, agentAvailable: false },
+    { sessionId: 'session-archived', cwd: root },
+    { sessionId: 'session-migrating', cwd: root, formatStatus: 'migration-required' },
+  ]
+  const workspaces = [
+    { id: 'workspace-main', path: root, title: '主工作区', sessionIds: [source, target, 'session-selected-source', 'session-child', 'session-archived', 'session-migrating'] },
+    { id: 'workspace-other', path: otherPath, title: '另一个工作区', sessionIds: ['session-unrelated', 'session-existing-review'] },
+    { id: 'workspace-empty', path: path.join(root, 'empty'), title: '空工作区', sessionIds: [] },
+  ]
+  const archivedSessionIds = ['session-archived']
+  const agents = new Map()
+  const resumes = []
+  const followups = []
+  const agentsApi = {
+    get(id) { return agents.get(id) },
+    async resume(options) {
+      resumes.push(options)
+      const id = options.resumeSessionId
+      const row = items.find(item => item.sessionId === id)
+      const agent = {
+        id,
+        session: { id, header: { id, cwd: row?.cwd } },
+        model: { current() { return { provider: 'test-provider', model: `model-${id}` } }, select() { throw new Error('must not change an existing model') } },
+        followup(message) { followups.push({ id, message }) },
+      }
+      agents.set(id, agent)
+      return { agent, async dispose() {} }
+    },
+  }
+  const sessionQuery = {
+    async readSession(id) { return { events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] } },
+  }
+  const liveWorkingDirectories = new Map()
+  const workingDirectory = { get(session) { return liveWorkingDirectories.get(session.id) } }
+  const calls = []
+  const createdReviewSessionIds = []
+  const restoreCalls = []
+  const restoreQueuedChecks = []
+  const reviewStateFile = path.join(root, 'reviews.json')
+  const reviewConfig = { reviewStateFile }
+  await saveSettings(reviewConfig, { defaultWorkspace: root, maxConcurrent: 2 })
+  const state = { settings: await loadSettings(reviewConfig), providers: [{ id: 'provider' }] }
+  const reviews = {
+    async getSettings() { calls.push('get'); state.settings = await loadSettings(reviewConfig); return state },
+    async updateSettings(patch) { calls.push('update'); state.settings = await saveSettings(reviewConfig, patch); return state },
+    async create(args, exec) { calls.push({ args, exec }); return { taskId: 'review-1', status: 'queued' } },
+    async listCreatedReviewSessionIds() { return [...createdReviewSessionIds] },
+    async restoreReviewTarget(sessionId, afterRestore) {
+      restoreCalls.push(sessionId)
+      const index = archivedSessionIds.indexOf(sessionId)
+      if (index >= 0) archivedSessionIds.splice(index, 1)
+      if (typeof afterRestore === 'function') {
+        await afterRestore()
+        restoreQueuedChecks.push((await service.store.list()).some(row => row.targetSessionId === sessionId && row.status === 'queued'))
+      }
+      return { sessionId, restored: true }
+    },
+  }
+  const sessionController = { async list(_request, signal) { signal?.throwIfAborted(); return { items } } }
+  const workspaceRegistry = { list() { return workspaces }, get archivedSessionIds() { return archivedSessionIds } }
+  const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : undefined } }
+  const service = createCollaborationService(runtimeCtx, { stateFile })
+  t.after(async () => {
+    await service.dispose()
+    assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()))
+    assert.match(path.basename(root), /^collab-rpc-[\w-]+$/)
+    await rm(root, { recursive: true, force: true })
+  })
+  await service.initialize()
+  const testWriteSafety = async () => {}
+  testWriteSafety.ensureAgent = async () => {}
+  service.setWriteSafetyInstaller(testWriteSafety)
+  let routes
+  const scoped = {
+    get(name) { return { agents: agentsApi, sessionController, workspaceRegistry, workingDirectory }[name] },
+    connection: { fetch: { register(route) {
+      routes ??= new Map()
+      assert.equal(route.methods.join(','), 'POST')
+      assert.equal(route.requestBody, 'buffered')
+      routes.set(route.path, route)
+      return async () => { routes.delete(route.path) }
+    } } },
+  }
+  registerRpc(scoped, service, reviews, ready)
+  const post = async (name, envelope, { contentType = 'application/json', signal } = {}) => {
+    const route = routes.get(`/api/session-collab/${name}`)
+    assert.ok(route, `missing exact route for ${name}`)
+    const response = await route.fetch(new Request(`http://127.0.0.1/api/session-collab/${name}`, {
+      method: 'POST', headers: { 'content-type': contentType }, body: JSON.stringify(envelope), ...(signal ? { signal } : {}),
+    }))
+    const text = await response.text()
+    let body
+    try { body = JSON.parse(text) } catch {}
+    return { status: response.status, body, text }
+  }
+  const call = async (name, body, signal) => {
+    const requestBody = {
+      type: 'client-request', rpcId: `test-${name.replaceAll('/', '-')}`, method: `session-collab/${name}`, payload: body,
+    }
+    const response = await post(name, requestBody, { signal })
+    assert.equal(response.status, 200)
+    assert.equal(response.body.type, 'server-response')
+    assert.equal(response.body.rpcId, requestBody.rpcId)
+    return response.body.result
+  }
+  const createTask = async (extra = {}) => (await service.store.create({
+    requesterId: source, targetSessionId: target, task: '业务变更', acceptance: '验证', repoPath: root, ...extra,
+  })).task
+  return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories }
+}
+
+test('registers exact routes and dispatch waits for readiness', async t => {
+  let release
+  const ready = new Promise(resolve => { release = resolve })
+  const { call, calls, routes } = await setup(t, ready)
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'task/action', 'relationship/action']
+    .map(endpoint => `/api/session-collab/${endpoint}`).sort()
+  assert.deepEqual([...routes.keys()].sort(), paths)
+  for (const route of routes.values()) {
+    assert.deepEqual(route.methods, ['POST'])
+    assert.equal(route.requestBody, 'buffered')
+  }
+  const reading = call('settings/get', null)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [])
+  release()
+  assert.equal((await reading).value.settings.maxConcurrent, 2)
+  assert.deepEqual(calls, ['get'])
+})
+
+test('session catalog lists every workspace and primary session using metadata only', async t => {
+  const { call, root, items } = await setup(t)
+  const { value } = await call('session/catalog', null)
+  assert.deepEqual(value.workspaces, [
+    { id: 'workspace-main', path: root, title: '主工作区' },
+    { id: 'workspace-other', path: path.join(root, 'other'), title: '另一个工作区' },
+    { id: 'workspace-empty', path: path.join(root, 'empty'), title: '空工作区' },
+  ])
+  const sessions = new Map(value.sessions.map(row => [row.id, row]))
+  assert.equal(sessions.size, items.length)
+  assert.deepEqual(sessions.get(source), {
+    id: source, title: '发起方', workspaceId: 'workspace-main', cwd: root, status: 'running', selectable: true,
+  })
+  assert.equal(sessions.get('session-existing-review').workspaceId, 'workspace-other')
+  assert.equal(sessions.get('session-existing-review').selectable, true)
+  assert.equal(sessions.get('session-child').selectable, false)
+  assert.match(sessions.get('session-child').unavailableReason, /子会话/)
+  assert.equal(sessions.get('session-archived').selectable, false)
+  assert.match(sessions.get('session-archived').unavailableReason, /归档/)
+  assert.equal(sessions.get('session-migrating').selectable, false)
+  assert.match(sessions.get('session-migrating').unavailableReason, /迁移/)
+  assert.equal(value.truncated, false)
+  assert.doesNotMatch(JSON.stringify(value), /private|projections|events|thinking|credential/i)
+})
+
+test('catalog membership is authoritative and cwd is the live effective directory', async t => {
+  const { call, root, items, agents, liveWorkingDirectories } = await setup(t)
+  const unassignedId = 'session-unassigned'
+  const otherPath = path.join(root, 'other')
+  items.push({ sessionId: unassignedId, cwd: root, projections: { values: { title: '未归属会话', workingDirectory: otherPath } } })
+  agents.set(source, { id: source, session: { id: source, header: { id: source, cwd: root } } })
+  liveWorkingDirectories.set(source, path.join(root, 'live-cwd'))
+
+  const { value } = await call('session/catalog', null)
+  assert.deepEqual(value.workspaces.at(-1), {
+    id: '__unassigned__', title: '未分配工作区', path: '', kind: 'unassigned',
+  })
+  const sessions = new Map(value.sessions.map(row => [row.id, row]))
+  assert.equal(sessions.get(source).workspaceId, 'workspace-main')
+  assert.equal(sessions.get(source).cwd, path.join(root, 'live-cwd'))
+  assert.deepEqual(sessions.get(unassignedId), {
+    id: unassignedId, title: '未归属会话', workspaceId: '__unassigned__', cwd: otherPath,
+    status: 'inactive', selectable: true, workspaceKind: 'unassigned',
+  })
+})
+
+test('session catalog reports clipping when its metadata safety budget is reached', async t => {
+  const { call, workspaces } = await setup(t)
+  workspaces[0].title = 'x'.repeat(500000)
+  const { value } = await call('session/catalog', null)
+  assert.equal(value.truncated, true)
+  assert.ok(JSON.stringify(value).length <= 400000)
+  assert.ok(value.workspaces[0].title.length < 500000)
+})
+
+test('snapshot retains the task timeline and only projects associated session summaries', async t => {
+  const { call, createTask, root } = await setup(t)
+  const task = await createTask({ review: { preset: 'dsh-stack' }, participants: [{ sessionId: source, role: 'requester' }] })
+  const { value } = await call('snapshot', { sessionId: source })
+  const [projectedTask] = value.tasks
+  const { relationshipKey, isPinned, isHistory, needsAttention, ...taskFields } = projectedTask
+  const { requestFingerprint: _requestFingerprint, ...publicTask } = task
+  assert.deepEqual(taskFields, publicTask)
+  assert.equal(projectedTask.accessMode, 'read')
+  assert.deepEqual(projectedTask.writeScopes, [])
+  assert.equal(relationshipKey, '["session-origin","session-review"]')
+  assert.equal(isPinned, false)
+  assert.equal(isHistory, false)
+  assert.equal(needsAttention, false)
+  assert.equal(value.tasks[0].events[0].type, 'created')
+  assert.deepEqual(value.sessions, [
+    { id: source, title: '发起方', workspace: root, status: 'running' },
+    { id: target, title: target, status: 'inactive' },
+  ])
+  assert.deepEqual(value.capabilities, { createReview: true, taskActions: true, relationshipActions: true })
+  assert.equal(value.settings.maxConcurrent, 2)
+  assert.equal(value.settings.schedulingPolicy, 'target-session')
+  assert.equal(value.stats.total, 1)
+  assert.equal(value.stats.relationships, 1)
+  assert.doesNotMatch(JSON.stringify(value), /private|session-unrelated/)
+  assert.equal((await call('snapshot', { sessionId: 'session-unrelated' })).value.tasks[0].id, task.id)
+})
+
+test('snapshot projects canonical write access scopes without internal fingerprints', async t => {
+  const { call, createTask } = await setup(t)
+  const task = await createTask({
+    requestId: 'write-scope', accessMode: 'write', writeScopes: ['src/z.js', 'src/a.js'],
+  })
+  const { value } = await call('snapshot', { sessionId: source })
+  const projected = value.tasks.find(row => row.id === task.id)
+  assert.equal(projected.accessMode, 'write')
+  assert.deepEqual(projected.writeScopes, ['src/a.js', 'src/z.js'])
+  assert.equal(Object.hasOwn(projected, 'requestFingerprint'), false)
+})
+
+test('snapshot projects history, attention, relationship and global statistics without hiding participants', async t => {
+  const { call, createTask, service, items } = await setup(t)
+  const completedAt = new Date().toISOString()
+  const cases = [
+    ['queued', 'queued', 'none'],
+    ['dispatched', 'dispatched', 'none'],
+    ['pending', 'completed', 'pending'],
+    ['unknown-notice', 'completed', 'unknown'],
+    ['failed-notice', 'completed', 'failed'],
+    ['done', 'completed', 'consumed'],
+    ['failed', 'failed', 'none'],
+    ['delivery-unknown', 'delivery-unknown', 'none'],
+  ]
+  for (const [requestId, status, notificationStatus] of cases) {
+    const created = await createTask({ requestId })
+    await service.store.update(created.id, {
+      status,
+      notificationStatus,
+      ...(status === 'completed' ? { completedAt } : {}),
+    })
+  }
+  const { value } = await call('snapshot', { sessionId: 'session-unrelated' })
+  const rows = new Map(value.tasks.map(row => [row.requestId, row]))
+  assert.equal(rows.get('queued').needsAttention, false)
+  assert.equal(rows.get('queued').isHistory, false)
+  assert.equal(rows.get('dispatched').needsAttention, false)
+  assert.equal(rows.get('pending').needsAttention, true)
+  assert.equal(rows.get('pending').isHistory, false)
+  assert.equal(rows.get('unknown-notice').isHistory, false)
+  assert.equal(rows.get('failed-notice').isHistory, false)
+  assert.equal(rows.get('done').isHistory, true)
+  assert.equal(rows.get('failed').needsAttention, true)
+  assert.equal(rows.get('delivery-unknown').isHistory, false)
+  assert.equal(rows.get('done').relationshipKey, '["session-origin","session-review"]')
+  assert.equal(rows.get('done').isPinned, false)
+  assert.deepEqual(value.stats, {
+    total: 8, relationships: 1, pinned: 0, current: 7, history: 1, needsAttention: 5,
+    completed: 4, completedToday: 4, cancelled: 0, failed: 1,
+  })
+  assert.deepEqual(new Set(value.sessions.map(row => row.id)), new Set([source, target]))
+  assert.equal(items.some(row => row.sessionId === source), true)
+})
+
+ test('snapshot returns global tasks in stable append pages for any session context', async t => {
+  const { call, service } = await setup(t)
+  service.store.list = async () => Array.from({ length: 201 }, (_, i) => ({
+    id: `row-${i}`, sequence: i, updatedAt: new Date(i).toISOString(), createdAt: new Date(i).toISOString(),
+    requesterId: `session-requester-${i}`, targetSessionId: `session-target-${i}`, repoPath: '/repo', task: `task-${i}`,
+    acceptance: 'acceptance', status: 'completed', requestId: `request-${i}`,
+    participants: i === 200 ? [{ sessionId: 'session-editor', role: 'editor', privateMetadata: 'private-task-probe' }] : [],
+    secretStoreField: 'private-task-probe',
+    events: [{ id: `event-${i}`, at: new Date(i).toISOString(), type: 'result', title: `row-${i}`, text: `result-${i}`, privateMetadata: 'private-task-probe' }],
+  }))
+  const first = (await call('snapshot', { sessionId: 'session-editor' })).value
+  assert.equal(first.tasks.length, 100)
+  assert.equal(first.tasks[0].id, 'row-0')
+  assert.equal(first.nextOffset, 100)
+  assert.equal(first.truncated, true)
+  assert.doesNotMatch(JSON.stringify(first), /private-task-probe|secretStoreField/)
+  assert.deepEqual(first.tasks[0].participants, [])
+  assert.deepEqual(first.tasks[0].events[0], {
+    id: 'event-0', at: new Date(0).toISOString(), type: 'result', title: 'row-0', text: 'result-0',
+  })
+
+  const ids = [...first.tasks.map(row => row.id)]
+  const pages = [first]
+  let page = first
+  while (page.nextOffset !== null) {
+    page = (await call('snapshot', { sessionId: 'session-editor', offset: page.nextOffset })).value
+    pages.push(page)
+    ids.push(...page.tasks.map(row => row.id))
+  }
+  assert.equal(page.truncated, false)
+  assert.equal(page.nextOffset, null)
+  assert.equal(ids.length, 201)
+  assert.equal(new Set(ids).size, 201)
+  assert.deepEqual(ids, Array.from({ length: 201 }, (_, index) => `row-${index}`))
+  assert.deepEqual(pages.at(-1).tasks[0].participants, [{ sessionId: 'session-editor', role: 'editor' }])
+  assert.doesNotMatch(JSON.stringify(pages), /private-task-probe|secretStoreField/)
+
+  const unrelated = (await call('snapshot', { sessionId: 'session-unrelated' })).value
+  assert.equal(unrelated.tasks.length, 100)
+  assert.equal(unrelated.tasks[0].id, 'row-0')
+  assert.equal(unrelated.nextOffset, 100)
+})
+
+test('snapshot offsets stay on append order when an earlier task updates and a task is appended', async t => {
+  const { call, service } = await setup(t)
+  const rows = Array.from({ length: 201 }, (_, i) => ({
+    id: `stable-${i}`, updatedAt: '2026-12-14T09:00:00.000Z', createdAt: '2026-12-14T09:00:00.000Z',
+    requesterId: `session-requester-${i}`, targetSessionId: `session-target-${i}`, task: `task-${i}`, status: 'completed',
+  }))
+  service.store.list = async () => rows
+  const first = (await call('snapshot', { sessionId: 'session-observer' })).value
+  assert.deepEqual(first.tasks.map(row => row.id), Array.from({ length: 100 }, (_, i) => `stable-${i}`))
+  assert.equal(first.nextOffset, 100)
+
+  rows[100].updatedAt = '2099-01-01T00:00:00.000Z'
+  rows.push({
+    id: 'stable-201', updatedAt: '2026-12-14T09:00:00.000Z', createdAt: '2026-12-14T09:00:00.000Z',
+    requesterId: 'session-requester-new', targetSessionId: 'session-target-new', task: 'new task', status: 'queued',
+  })
+  const second = (await call('snapshot', { sessionId: 'session-observer', offset: first.nextOffset })).value
+  const third = (await call('snapshot', { sessionId: 'session-observer', offset: second.nextOffset })).value
+  const ids = [...first.tasks, ...second.tasks, ...third.tasks].map(row => row.id)
+  assert.deepEqual(ids, Array.from({ length: 201 }, (_, i) => `stable-${i}`).concat('stable-201'))
+  assert.equal(second.nextOffset, 200)
+  assert.equal(third.nextOffset, null)
+})
+
+test('snapshot projects only public nested evidence and notification receipt metadata', async t => {
+  const { call, createTask, service } = await setup(t)
+  const hidden = 'private-internal-marker'
+  const task = await createTask({
+    notificationMessageId: 'message-public', notificationTarget: 'next-step',
+    review: { existingSession: true, preset: 'my-preset', workspace: '/visible', provider: 'public-provider', privateToken: hidden },
+    result: { summary: 'public result', changedFiles: ['visible.js'], openIssues: ['visible issue'], privateMessages: hidden },
+    privateState: hidden,
+  })
+  await service.store.update(task.id, {
+    status: 'completed', notificationStatus: 'consumed', notificationConsumedAt: '2026-12-14T09:00:00.000Z', notificationTurn: 8,
+  })
+  await service.store.update(task.id, {
+    events: [{
+      id: 'evidence-public', at: '2026-12-14T09:00:00.000Z', type: 'check', title: 'public evidence', text: 'checked',
+      changedFiles: ['visible.js'],
+      checks: [{ command: 'node --test', exitCode: 0, status: 'passed', output: 'ok', privateCommandContext: hidden }],
+      privateEventData: hidden,
+    }, { type: 'thinking', title: hidden, text: hidden }],
+  })
+  const value = (await call('snapshot', {})).value
+  const projected = value.tasks[0]
+  assert.equal(projected.notificationMessageId, 'message-public')
+  assert.equal(projected.notificationTarget, 'next-step')
+  assert.equal(projected.notificationStatus, 'consumed')
+  assert.equal(projected.notificationConsumedAt, '2026-12-14T09:00:00.000Z')
+  assert.equal(projected.notificationTurn, 8)
+  assert.deepEqual(projected.result, { summary: 'public result', changedFiles: ['visible.js'], openIssues: ['visible issue'] })
+  assert.deepEqual(projected.review, { existingSession: true, preset: 'my-preset', workspace: '/visible', provider: 'public-provider' })
+  assert.equal(projected.events.length, 1)
+  assert.deepEqual(projected.events[0].checks, [{ command: 'node --test', status: 'passed', output: 'ok', exitCode: 0 }])
+  assert.doesNotMatch(JSON.stringify(value), new RegExp(hidden))
+})
+
+test('snapshot rejects invalid pagination offsets', async t => {
+  const { call } = await setup(t)
+  for (const offset of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1']) {
+    assert.equal((await call('snapshot', { offset })).error.code, 'invalid-input')
+  }
+})
+
+test('snapshot paginates again when the 400000-character budget shortens a page', async t => {
+  const { call, service } = await setup(t)
+  service.store.list = async () => Array.from({ length: 3 }, (_, i) => ({
+    id: `large-${i}`, sequence: i, updatedAt: new Date(i).toISOString(), createdAt: new Date(i).toISOString(),
+    requesterId: `session-requester-${i}`, targetSessionId: `session-target-${i}`, repoPath: '/repo', task: `task-${i}`,
+    acceptance: 'acceptance', status: 'completed',
+    events: Array.from({ length: 50 }, (_, event) => ({
+      id: `large-${i}-${event}`, at: new Date(i).toISOString(), type: 'check', title: `check-${event}`, text: 'x'.repeat(8000),
+    })),
+  }))
+  const first = (await call('snapshot', {})).value
+  assert.ok(JSON.stringify(first).length <= 400000)
+  assert.ok(first.nextOffset > 0 && first.nextOffset < 3)
+  assert.equal(first.truncated, true)
+  const second = (await call('snapshot', { offset: first.nextOffset })).value
+  assert.equal(second.tasks[0].id, `large-${first.nextOffset}`)
+  assert.equal(second.nextOffset, first.nextOffset + second.tasks.length)
+})
+
+test('snapshot preserves task participant summaries ahead of near-budget events', async t => {
+  const { call, createTask, items, service } = await setup(t)
+  const longTitle = 'title'.repeat(300)
+  const longCwd = 'cwd'.repeat(1800)
+  for (const id of [source, target]) {
+    const row = items.find(item => item.sessionId === id)
+    row.cwd = longCwd
+    row.projections ??= { values: {} }
+    row.projections.values ??= {}
+    row.projections.values.title = longTitle
+  }
+  const task = await createTask()
+  const events = Array.from({ length: 24 }, (_, i) => ({
+    id: `large-event-${i}`, at: new Date(i).toISOString(), type: 'check', title: `check-${i}`,
+    text: '"'.repeat(i === 0 ? 4000 : 8000), checks: ['c'.repeat(512)],
+  }))
+  await service.store.update(task.id, { events })
+
+  const pages = []
+  let offset = 0
+  while (true) {
+    const page = (await call('snapshot', { offset })).value
+    pages.push(page)
+    if (page.nextOffset === null) break
+    assert.ok(page.nextOffset > offset)
+    offset = page.nextOffset
+  }
+  assert.ok(pages.every(page => JSON.stringify(page).length <= 400000))
+  assert.equal(pages.flatMap(page => page.tasks).some(row => row.id === task.id), true)
+  const sessionIds = new Set(pages.flatMap(page => page.sessions.map(row => row.id)))
+  assert.equal(sessionIds.has(source), true)
+  assert.equal(sessionIds.has(target), true)
+  assert.equal(pages.some(page => page.truncated), true)
+})
+
+test('snapshot clips a single oversized public task while advancing the root offset', async t => {
+  const { call, service } = await setup(t)
+  const control = '\u0001'.repeat(8000)
+  service.store.list = async () => [
+    {
+      id: 'oversized-task', requesterId: source, targetSessionId: target, status: 'completed',
+      task: control, acceptance: control,
+      result: {
+        summary: '核心结果应保留',
+        changedFiles: Array.from({ length: 100 }, () => '\u0001'.repeat(256)),
+        openIssues: Array.from({ length: 50 }, () => '\u0001'.repeat(512)),
+      },
+      events: [],
+    },
+    ...Array.from({ length: 100 }, (_, i) => ({
+      id: `after-${i}`, requesterId: source, targetSessionId: target, status: 'queued', task: 'next', events: [],
+    })),
+  ]
+  const first = (await call('snapshot', {})).value
+  assert.ok(JSON.stringify(first).length <= 400000)
+  assert.equal(first.tasks[0].id, 'oversized-task')
+  assert.equal(first.tasks[0].requesterId, source)
+  assert.equal(first.tasks[0].targetSessionId, target)
+  assert.equal(first.tasks[0].status, 'completed')
+  assert.equal(first.tasks[0].result.summary, '核心结果应保留')
+  assert.equal(first.truncated, true)
+  assert.ok(first.nextOffset > 0 && first.nextOffset <= 100)
+  assert.equal(first.nextOffset, first.tasks.length)
+
+  const second = (await call('snapshot', { offset: first.nextOffset })).value
+  assert.equal(second.tasks[0].id, `after-${first.nextOffset - 1}`)
+  assert.equal(second.nextOffset, null)
+})
+
+test('snapshot caps event count and text while retaining latest entries under a global character budget', async t => {
+  const { call, service, createTask } = await setup(t)
+  const task = await createTask({ task: '文'.repeat(9000) })
+  const events = Array.from({ length: 60 }, (_, i) => ({ type: 'review', title: `row-${i}`, text: '短' }))
+  await service.store.update(task.id, { events })
+  const small = (await call('snapshot', {})).value
+  assert.equal(small.truncated, true)
+  assert.equal(small.tasks[0].task.length, 8000)
+  assert.equal(small.tasks[0].events.length, 50)
+  assert.equal(small.tasks[0].events[0].title, 'row-10')
+  assert.equal((await service.store.list())[0].events.length, 60)
+  await service.store.update(task.id, { events: events.map(row => ({ ...row, text: '"'.repeat(10000) })) })
+  const big = (await call('snapshot', {})).value
+  assert.equal(big.truncated, true)
+  assert.ok(JSON.stringify(big).length <= 400000)
+  assert.equal(big.tasks[0].events.at(-1).text.length, 8000)
+  assert.equal(big.tasks[0].events.at(-1).title, 'row-59')
+})
+
+test('review source comes from live agent or cold summary without resuming it', async t => {
+  const { call, calls, agents, root } = await setup(t)
+  const cold = await call('review/create', request)
+  assert.deepEqual(cold.value, { taskId: 'review-1', status: 'queued' })
+  assert.deepEqual(calls[0].args, request)
+  assert.equal(calls[0].exec.agent.id, source)
+  assert.equal(calls[0].exec.agent.session.header.cwd, root)
+  const agent = { id: source, session: { id: source, header: { id: source, cwd: root } } }
+  agents.set(source, agent)
+  await call('review/create', { ...request, repoPath: root })
+  assert.equal(calls[1].exec.agent, agent)
+  assert.equal(calls[1].args.repoPath, root)
+  agents.set(source, { ...agent, id: target })
+  for (const sourceSessionId of [source, 'session-missing', 'session-child']) {
+    assert.equal((await call('review/create', { ...request, sourceSessionId })).error.code, 'source-unavailable')
+  }
+  assert.equal(calls.length, 2)
+})
+
+test('manual review uses the selected source, queues to an existing cross-workspace target, and is idempotent', async t => {
+  const { call, service, resumes, followups, calls, agents, root } = await setup(t)
+  const explicitPath = path.join(root, 'explicit')
+  await mkdir(explicitPath)
+  const selectedSource = 'session-selected-source'
+  const existingTarget = 'session-existing-review'
+  const payload = { ...request, sourceSessionId: selectedSource, targetSessionId: existingTarget, requestId: 'manual-review' }
+  const first = await call('review/create', payload)
+  assert.equal(first.ok, true, JSON.stringify(first))
+  assert.equal(first.value.status, 'dispatched')
+  assert.equal(first.value.repoPath, root)
+  const [saved] = await service.store.list()
+  assert.equal(saved.requesterId, selectedSource)
+  assert.equal(saved.targetSessionId, existingTarget)
+  assert.equal(saved.repoPath, root)
+  assert.equal(saved.review.existingSession, true)
+  assert.equal(saved.review.workspace, path.join(root, 'other'))
+  assert.match(saved.review.workspaceReason, /手动选择已有审查对话/)
+  assert.deepEqual(saved.participants, [
+    { sessionId: selectedSource, role: 'requester' },
+    { sessionId: existingTarget, role: 'reviewer' },
+  ])
+  assert.deepEqual(resumes, [{ resumeSessionId: existingTarget, agentOptions: { provider: 'test-provider', model: `model-${existingTarget}` } }])
+  assert.equal(followups.length, 1)
+  assert.equal(followups[0].id, existingTarget)
+  assert.ok(followups[0].message.content[0].text.includes(`仓库：${root}`))
+  assert.ok(!followups[0].message.content[0].text.includes(`仓库：${path.join(root, 'other')}`))
+  assert.equal(agents.get(selectedSource), undefined)
+  assert.deepEqual(calls, [])
+
+  const repeated = await call('review/create', payload)
+  assert.equal(repeated.value.taskId, first.value.taskId)
+  assert.equal(repeated.value.duplicateRequest, true)
+  assert.equal(followups.length, 1)
+  assert.equal((await call('review/create', { ...payload, task: 'different task' })).error.code, 'conflict')
+
+  const explicit = await call('review/create', { ...payload, requestId: 'manual-explicit', repoPath: explicitPath })
+  assert.equal(explicit.value.status, 'queued')
+  const tasks = await service.store.list()
+  const explicitTask = tasks.find(row => row.id === explicit.value.taskId)
+  assert.equal(explicitTask.repoPath, explicitPath)
+  assert.equal(explicitTask.review.workspace, path.join(root, 'other'))
+
+  for (const invalid of [
+    { ...payload, targetSessionId: selectedSource, requestId: 'manual-same' },
+    { ...payload, targetSessionId: 'session-missing', requestId: 'manual-missing-target' },
+    { ...payload, targetSessionId: 'session-child', requestId: 'manual-child-target' },
+    { ...payload, targetSessionId: 'session-archived', requestId: 'manual-archived-target' },
+    { ...payload, sourceSessionId: 'session-missing', requestId: 'manual-missing-source' },
+  ]) {
+    assert.equal((await call('review/create', invalid)).ok, false)
+  }
+  assert.equal((await service.store.list()).length, 2)
+})
+
+test('a new request can restore an archived plugin-created review target before delegation', async t => {
+  const f = await setup(t)
+  f.createdReviewSessionIds.push('session-archived')
+  const catalog = await f.call('session/catalog', null)
+  assert.equal(catalog.ok, true)
+  const archivedTarget = catalog.value.sessions.find(row => row.id === 'session-archived')
+  assert.equal(archivedTarget.archived, true)
+  assert.equal(archivedTarget.selectable, true)
+  const receipt = await f.call('review/create', {
+    sourceSessionId: source, targetSessionId: 'session-archived', task: '恢复归档审查并复核', acceptance: '恢复后仅派发一次', requestId: 'manual-restore-1',
+  })
+  assert.equal(receipt.ok, true, JSON.stringify(receipt))
+  assert.deepEqual(f.restoreCalls, ['session-archived'])
+  assert.deepEqual(f.restoreQueuedChecks, [true])
+  assert.equal(f.archivedSessionIds.includes('session-archived'), false)
+  const saved = (await f.service.store.list()).find(row => row.requestId === 'manual-restore-1')
+  assert.equal(saved.targetSessionId, 'session-archived')
+  assert.equal(saved.review.existingSession, true)
+  assert.equal(saved.review.preset, 'dsh-stack')
+  assert.equal(f.followups.length, 1)
+  assert.equal(f.followups[0].id, 'session-archived')
+
+  f.archivedSessionIds.push('session-unrelated')
+  const denied = await f.call('review/create', {
+    sourceSessionId: source, targetSessionId: 'session-unrelated', task: '外部归档目标', acceptance: '必须拒绝', requestId: 'manual-restore-external',
+  })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.error.code, 'target-unavailable')
+  assert.deepEqual(f.restoreCalls, ['session-archived'])
+})
+
+test('manual review uses current source and target cwd without inferring workspace membership', async t => {
+  const { call, service, items, workspaces, root } = await setup(t)
+  const otherPath = path.join(root, 'other')
+  items.find(row => row.sessionId === 'session-selected-source').projections.values.workingDirectory = otherPath
+  items.push({
+    sessionId: 'session-unassigned-target', cwd: otherPath, running: false, agentAvailable: false,
+    projections: { values: { title: '未分配目标', workingDirectory: root } },
+  })
+  const catalog = await call('session/catalog', null)
+  assert.equal(catalog.value.sessions.find(row => row.id === 'session-unassigned-target').workspaceId, '__unassigned__')
+  const receipt = await call('review/create', {
+    ...request,
+    sourceSessionId: 'session-selected-source',
+    targetSessionId: 'session-unassigned-target',
+    requestId: 'unassigned-manual-target',
+  })
+  assert.equal(receipt.ok, true, JSON.stringify(receipt))
+  const [saved] = await service.store.list()
+  assert.equal(saved.repoPath, otherPath)
+  assert.equal(saved.review.workspace, root)
+  assert.equal(saved.targetSessionId, 'session-unassigned-target')
+  assert.equal(workspaces.every(workspace => !workspace.sessionIds.includes('session-unassigned-target')), true)
+})
+
+test('a manual review rechecks target busy state after the earlier catalog read', async t => {
+  const { call, service, followups, items } = await setup(t)
+  const targetId = 'session-existing-review'
+  const payload = { ...request, sourceSessionId: 'session-selected-source', targetSessionId: targetId, requestId: 'target-became-busy' }
+  const catalog = await call('session/catalog', null)
+  assert.equal(catalog.value.sessions.find(row => row.id === targetId).status, 'inactive')
+  items.find(row => row.sessionId === targetId).running = true
+  const result = await call('review/create', payload)
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'target-busy')
+  assert.equal((await service.store.list()).length, 0)
+  assert.equal(followups.length, 0)
+})
+
+test('same request ID returns the stored task before rejecting a now-busy target', async t => {
+  const { call, service, followups, items } = await setup(t)
+  const targetId = 'session-existing-review'
+  const payload = { ...request, sourceSessionId: 'session-selected-source', targetSessionId: targetId, requestId: 'lost-review-receipt' }
+  const first = await call('review/create', payload)
+  assert.equal(first.ok, true)
+  assert.equal(first.value.status, 'dispatched')
+  items.find(row => row.sessionId === targetId).running = true
+  const duplicate = await call('review/create', payload)
+  assert.equal(duplicate.ok, true)
+  assert.equal(duplicate.value.taskId, first.value.taskId)
+  assert.equal(duplicate.value.duplicateRequest, true)
+  assert.equal((await call('review/create', { ...payload, task: 'different request payload' })).error.code, 'conflict')
+  assert.equal((await service.store.list()).length, 1)
+  assert.equal(followups.length, 1)
+})
+
+test('a lost response after accepted delivery can be retried with the original ID without a second followup', async t => {
+  const { call, service, agentsApi, followups, items } = await setup(t)
+  const payload = { ...request, sourceSessionId: 'session-selected-source', targetSessionId: 'session-existing-review', requestId: 'accepted-response-lost' }
+  const abort = new AbortController()
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const resume = agentsApi.resume.bind(agentsApi)
+  agentsApi.resume = async options => { entered.resolve(); await release.promise; return resume(options) }
+  const pending = call('review/create', payload, abort.signal)
+  await entered.promise
+  abort.abort()
+  release.resolve()
+  await pending
+  const [stored] = await service.store.list()
+  assert.equal(stored.status, 'dispatched')
+  assert.equal(followups.length, 1)
+  items.find(row => row.sessionId === payload.targetSessionId).running = true
+  const recovered = await call('review/create', JSON.parse(JSON.stringify(payload)))
+  assert.equal(recovered.ok, true)
+  assert.equal(recovered.value.taskId, stored.id)
+  assert.equal(recovered.value.duplicateRequest, true)
+  assert.equal((await service.store.list()).length, 1)
+  assert.equal(followups.length, 1)
+})
+
+test('only requester can cancel queued work and cancellation persists to disk', async t => {
+  const { call, createTask, stateFile } = await setup(t)
+  const task = await createTask()
+  const action = { taskId: task.id, sourceSessionId: source, action: 'cancel' }
+  assert.equal((await call('task/action', { ...action, sourceSessionId: target })).error.code, 'forbidden')
+  assert.equal((await call('task/action', { ...action, action: 'retry', confirmedSafe: true })).error.code, 'conflict')
+  assert.deepEqual((await call('task/action', action)).value, { taskId: task.id, status: 'cancelled' })
+  assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).tasks[0].status, 'cancelled')
+  assert.equal((await call('task/action', action)).error.code, 'conflict')
+})
+
+test('only the requester can persist a relationship pin or unpin', async t => {
+  const { call, createTask, reviewStateFile } = await setup(t)
+  const task = await createTask()
+  const key = '["session-origin","session-review"]'
+  const action = { taskId: task.id, sourceSessionId: source, action: 'pin' }
+  const denied = await call('relationship/action', { ...action, sourceSessionId: target })
+  assert.equal(denied.error.code, 'forbidden')
+  assert.deepEqual(JSON.parse(await readFile(reviewStateFile, 'utf8')).settings.pinnedCollaborations, [])
+
+  const pinned = await call('relationship/action', action)
+  assert.deepEqual(pinned.value, {
+    taskId: task.id, relationshipKey: key, pinned: true, pinnedCollaborations: [key],
+  })
+  assert.deepEqual(JSON.parse(await readFile(reviewStateFile, 'utf8')).settings.pinnedCollaborations, [key])
+  const repeated = await call('relationship/action', action)
+  assert.equal(repeated.value.pinned, true)
+  assert.deepEqual(repeated.value.pinnedCollaborations, [key])
+
+  const unpinned = await call('relationship/action', { ...action, action: 'unpin' })
+  assert.deepEqual(unpinned.value, {
+    taskId: task.id, relationshipKey: key, pinned: false, pinnedCollaborations: [],
+  })
+  assert.deepEqual(JSON.parse(await readFile(reviewStateFile, 'utf8')).settings.pinnedCollaborations, [])
+})
+
+test('uncertain delivery needs confirmation before recover and cannot be cancelled', async t => {
+  const { call, createTask, service } = await setup(t)
+  const task = await createTask()
+  await service.store.update(task.id, { status: 'delivery-unknown' })
+  const action = { taskId: task.id, sourceSessionId: source, action: 'abandon' }
+  assert.equal((await call('task/action', { ...action, action: 'cancel' })).error.code, 'conflict')
+  for (const kind of ['abandon', 'retry']) {
+    assert.equal((await call('task/action', { ...action, action: kind })).error.code, 'invalid-input')
+  }
+  assert.equal((await call('task/action', { ...action, confirmedSafe: true })).value.status, 'cancelled')
+  await service.store.update(task.id, { status: 'failed' })
+  const retried = await call('task/action', { ...action, action: 'retry', confirmedSafe: true })
+  assert.equal(retried.value.taskId, task.id)
+  assert.equal((await service.store.list())[0].events.at(-3).title, '重新排队')
+})
+
+test('settings reject legacy dispatch-limit edits and invalid product values', async t => {
+  const { call, calls, service } = await setup(t)
+  service.pump = async () => { calls.push('pump') }
+  for (const patch of [
+    {}, { reviewPreset: 'other' }, { maxConcurrent: 4 }, { pollIntervalMs: 1 }, { unknown: 0 },
+    { smartWorkspace: 'yes' }, { pinnedCollaborations: ['relation'] }, { defaultView: 'other' },
+    { showStats: 'false' }, { archiveConcurrency: -1 }, { temporaryArchiveMinutes: -1 },
+    { historyRetentionDays: 0.5 }, { schedulingPolicy: 'global' },
+  ]) {
+    assert.equal((await call('settings/update', { patch })).error.code, 'invalid-input')
+  }
+  const result = await call('settings/update', { patch: { archiveConcurrency: 4, reviewPreset: 'dsh-stack' } })
+  assert.equal(result.value.settings.maxConcurrent, 2)
+  assert.equal(result.value.settings.archiveConcurrency, 4)
+  assert.equal(result.value.settings.schedulingPolicy, 'target-session')
+  assert.deepEqual(result.value.providers, [{ id: 'provider' }])
+  assert.deepEqual(calls, ['update', 'pump'])
+})
+
+test('archiveConcurrency accepts 0 and safe values without changing dispatch compatibility', async t => {
+  const { call, calls, service } = await setup(t)
+  service.pump = async () => { calls.push('pump') }
+  for (const value of [0, 9, Number.MAX_SAFE_INTEGER]) {
+    const result = await call('settings/update', { patch: { archiveConcurrency: value } })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.value.settings.archiveConcurrency, value)
+    assert.equal(result.value.settings.maxConcurrent, 2)
+    assert.equal(result.value.settings.schedulingPolicy, 'target-session')
+  }
+  assert.deepEqual(calls, ['update', 'pump', 'update', 'pump', 'update', 'pump'])
+})
+
+test('fixed local stylesheet, bounded input, cancellation and sanitized failures', async t => {
+  const { call, calls, reviews } = await setup(t)
+  assert.equal((await call('styles', null)).value, await readFile(new URL('../client.css', import.meta.url), 'utf8'))
+  assert.equal((await call('styles', { path: 'elsewhere' })).error.code, 'invalid-input')
+  for (const patch of [{ task: ' ' }, { acceptance: 'a'.repeat(24001) }, { requestId: 'x'.repeat(161) }, { agent: {} }]) {
+    assert.equal((await call('review/create', { ...request, ...patch })).error.code, 'invalid-input')
+  }
+  assert.deepEqual(calls, [])
+  reviews.getSettings = async () => { throw new Error('internal diagnostics') }
+  const error = (await call('settings/get', null)).error
+  assert.equal(error.code, 'operation-failed')
+  assert.deepEqual(error.details, {})
+  assert.doesNotMatch(error.message, /internal diagnostics/)
+})
+
+test('rejects malformed envelopes and non-JSON requests before review side effects', async t => {
+  const { post, calls } = await setup(t)
+  const base = { type: 'client-request', rpcId: 'bad-envelope', method: 'session-collab/review/create', payload: request }
+  const invalid = [
+    { ...base, type: 'server-response' },
+    { ...base, rpcId: '' },
+    { ...base, method: 'session-collab/task/action' },
+    { type: 'client-request', rpcId: 'missing-payload', method: 'session-collab/review/create' },
+  ]
+  for (const body of invalid) {
+    const response = await post('review/create', body)
+    assert.equal(response.status, 200)
+    assert.equal(response.body.result.ok, false)
+    assert.equal(response.body.result.error.code, 'gateway/bad-request')
+    if (!body.rpcId) assert.equal(response.body.rpcId, 'invalid-request')
+  }
+  assert.equal((await post('review/create', base, { contentType: 'text/plain' })).status, 415)
+  assert.deepEqual(calls, [])
+})
+
+test('aborted requests fail after readiness and before review side effects', async t => {
+  let release
+  const ready = new Promise(resolve => { release = resolve })
+  const { call, calls } = await setup(t, ready)
+  const abort = new AbortController()
+  const pending = call('review/create', request, abort.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  abort.abort()
+  release()
+  assert.equal((await pending).ok, false)
+  assert.deepEqual(calls, [])
+})

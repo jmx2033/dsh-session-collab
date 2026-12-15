@@ -1,0 +1,581 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { spawn } from 'node:child_process'
+
+const pluginDir = fileURLToPath(new URL('..', import.meta.url))
+const artifacts = path.join(pluginDir, 'test/ui-product-artifacts')
+const assets = process.env.DSH_UI_ASSETS || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-web-frontend/dist/assets'
+const edge = process.env.DSH_UI_EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+await fs.mkdir(artifacts, { recursive: true })
+const files = await fs.readdir(assets)
+const entryName = files.find(name => /^index-.*\.js$/.test(name))
+assert.ok(entryName, 'installed host frontend entry exists')
+const entry = await fs.readFile(path.join(assets, entryName), 'utf8')
+// Retain the host's compiled React modules verbatim, without running its application bootstrap.
+const helperStart = entry.indexOf('function Qu(')
+const helperEnd = entry.indexOf('(function(){', helperStart)
+const reactStart = entry.indexOf('function qa(')
+const reactEnd = entry.indexOf('function gS(', reactStart)
+assert.ok(helperStart >= 0 && helperEnd > helperStart && reactStart > 0 && reactEnd > reactStart, 'host React module boundaries are unchanged')
+const runtime = `${entry.slice(helperStart, helperEnd)}\n${entry.slice(reactStart, reactEnd)}\nwindow.__UI_REACT__=x;window.__UI_REACT_DOM__=M9;`
+const client = await fs.readFile(path.join(pluginDir, 'client.js'), 'utf8')
+const css = await fs.readFile(path.join(pluginDir, 'client.css'), 'utf8')
+const script = text => text.replaceAll('</script', '<\\/script')
+const bootstrap = `
+const React=window.__UI_REACT__, ReactDOM=window.__UI_REACT_DOM__;
+const h=React.createElement;
+const settings={reviewProvider:'sample-local',reviewModel:'sample-review',routePool:[],defaultWorkspace:'D:\\\\code_review',smartWorkspace:true,maxConcurrent:0,archiveConcurrency:1,pollIntervalMs:5000,reviewPreset:'dsh-stack',defaultView:'tasks',showStats:true,moveCompletedToHistory:false,moveCancelledToHistory:false,autoArchiveEnabled:true,temporaryArchiveMinutes:30,reusedArchiveHours:24,pinnedCollaborations:[],historyRetentionDays:0};
+const providers=[{id:'sample-local',name:'样本供应商 A',models:[{id:'sample-review',name:'样本审查模型'}]},{id:'sample-second',name:'样本供应商 B',models:[{id:'sample-other',name:'样本模型 B'}]}];
+const sessions=[{id:'sample-author',title:'样本 · 主开发',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\main',status:'running',selectable:true},{id:'sample-unassigned-source',title:'样本 · 未登记来源',workspaceId:'__unassigned__',workspaceKind:'unassigned',cwd:'D:\\\\sample\\\\unassigned-session-cwd',status:'idle',selectable:true},{id:'sample-other-source',title:'样本 · 跨目录来源（长名称触达与换行验收）',workspaceId:'sample-workspace-alt',cwd:'D:\\\\sample\\\\alternate',status:'idle',selectable:true},{id:'sample-reviewer',title:'样本 · 审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\review',status:'idle',selectable:true},{id:'sample-reviewer-b',title:'样本 · 忙碌审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\busy-review',status:'running',selectable:true},{id:'sample-global-author',title:'样本 · 全局发起会话',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\global-author-cwd',status:'idle',selectable:true},{id:'sample-global-reviewer',title:'样本 · 全局审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\global-reviewer-cwd',status:'idle',selectable:true},{id:'sample-archived',title:'样本 · 已归档对话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\archive',status:'inactive',selectable:false,unavailableReason:'样本：已归档，无法恢复'}];
+const workspaces=[{id:'sample-workspace-main',title:'样本 · 主工作区',path:'D:\\\\sample\\\\workspace-main'},{id:'sample-workspace-alt',title:'样本 · 其他工作区',path:'D:\\\\sample\\\\workspace-alt'},{id:'sample-workspace-review',title:'样本 · 审查工作区',path:'D:\\\\sample\\\\workspace-review'},{id:'__unassigned__',title:'未分配工作区',path:'',kind:'unassigned'},{id:'sample-workspace-empty',title:'样本 · 空工作区',path:'D:\\\\sample\\\\empty'}];
+const catalog={workspaces,sessions,truncated:false};
+let reviewSequence=0;
+const tasks=[{id:'sample-review-1',title:'样本 · 客户端协作审查',requesterId:'sample-author',targetSessionId:'sample-reviewer',status:'reviewing',phase:'awaiting-result',task:'样本任务：审查客户端的字段展示与验证证据。',acceptance:'样本标准：实际值可见；保留验证命令与退出码。',repoPath:'D:\\\\dsh-plugins\\\\dsh-session-collab',review:{workspace:'D:\\\\code_review',workspaceReason:'样本：未指定来源仓库，使用默认工作区',provider:'sample-local',model:'sample-review',preset:'dsh-stack',reasoningEffort:'xhigh',fallbackReason:'样本：主模型请求失败，已采用回退模型'},createdAt:'2026-12-14T07:40:00+08:00',updatedAt:'2026-12-14T07:55:00+08:00',events:[{type:'review',title:'样本 · 审查意见',text:'样本记录：右栏需要显示已选择的工作区与原因。',at:'2026-12-14T07:45:00+08:00',sessionId:'sample-reviewer'},{type:'modification',title:'样本 · 字段展示调整',text:'样本记录：补充审查参数与当前阶段。',at:'2026-12-14T07:50:00+08:00',sessionId:'sample-author',changedFiles:['client.js','client.css']},{type:'check',title:'样本 · 验证记录',text:'这里的命令与退出码均为样本输入，不是本次测试结果。',at:'2026-12-14T07:55:00+08:00',sessionId:'sample-author',changedFiles:['test/client.test.mjs'],checks:[{command:'node --test test/client.test.mjs',exitCode:0,output:'样本输出：13 项测试通过。'},{command:'node --check client.js',status:'样本：已运行'}]}]},{id:'sample-unknown-2',title:'样本 · 未知状态任务',requesterId:'sample-author',targetSessionId:'sample-reviewer-b',status:'future-state',createdAt:'2026-12-14T07:30:00+08:00',updatedAt:'2026-12-14T07:35:00+08:00',events:[{type:'blocked',title:'样本 · 等待资料',text:'样本输入：未提供审查配置，按未记录展示。',at:'2026-12-14T07:35:00+08:00'}]}];
+for(let i=1;i<=13;i++)tasks.push({id:'sample-global-'+i,title:'样本 · 全局无关委托 '+i+' · 这是一个较长的标题，用于确认列表会截断而不是挤在一起',requesterId:'sample-global-author',targetSessionId:'sample-global-reviewer',status:'completed',task:'全局公开协作样本',createdAt:'2026-12-14T07:10:00+08:00',updatedAt:'2026-12-14T07:20:00+08:00',events:[]});
+const persistedServer=(()=>{try{const value=JSON.parse(window.name||'{}');return value.fixtureTag==='session-collab-server'?value:{}}catch{return {}}})();
+if(persistedServer.settings)Object.assign(settings,persistedServer.settings);
+if(Array.isArray(persistedServer.tasks))tasks.splice(0,tasks.length,...persistedServer.tasks);
+if(Array.isArray(persistedServer.sessions))for(const saved of persistedServer.sessions){const row=sessions.find(item=>item.id===saved.id);if(row)Object.assign(row,saved)}
+reviewSequence=persistedServer.reviewSequence||0;
+const calls=[], navigation=[];
+const control={hold:false,pending:[],errors:{},loseNextReviewResponse:false,reviewLedger:persistedServer.reviewLedger||{},reviewFollowups:persistedServer.reviewFollowups||0,followupsAtLoss:persistedServer.followupsAtLoss||null,lostPayload:persistedServer.lostPayload||null,updatedFirstAfterPage:false,badCursor:false,pendingReadFailure:false};
+function persistServer(){window.name=JSON.stringify({fixtureTag:'session-collab-server',settings,tasks,reviewSequence,reviewLedger:control.reviewLedger,reviewFollowups:control.reviewFollowups,followupsAtLoss:control.followupsAtLoss,lostPayload:control.lostPayload,sessions})}
+const nativeStorageGet=Storage.prototype.getItem;
+Storage.prototype.getItem=function(key){if(key==='session-collab-pending-review'&&control.pendingReadFailure)throw new Error('样本：sessionStorage首次读取失败');return nativeStorageGet.call(this,key)};
+const clone=value=>JSON.parse(JSON.stringify(value));
+async function call(channel,endpoint,payload){
+ calls.push({channel,endpoint:endpoint.slice('session-collab/'.length),payload:clone(payload)});
+ if(channel!=='/api'||!endpoint.startsWith('session-collab/'))throw Error('Unexpected RPC target');
+ endpoint=endpoint.slice('session-collab/'.length);
+ if(control.errors[endpoint])return {ok:false,error:{message:control.errors[endpoint]}};
+ if(endpoint==='styles')return {ok:true,value:${JSON.stringify(css)}};
+ if(endpoint==='session/catalog')return {ok:true,value:clone(catalog)};
+  if(endpoint==='snapshot'){
+  if(control.hold||(Number.isSafeInteger(control.holdOffset)&&control.holdOffset===payload?.offset))await new Promise(resolve=>control.pending.push(resolve));
+     const offset=Number.isSafeInteger(payload?.offset)&&payload.offset>=0?payload.offset:0;if(offset===0)control.updatedFirstAfterPage=false;else if(!control.updatedFirstAfterPage){tasks[0].updatedAt='2026-12-14T16:55:00+08:00';control.updatedFirstAfterPage=true}const page=tasks.slice(offset,offset+2).map(task=>({...task,relationshipKey:JSON.stringify([task.requesterId,task.targetSessionId||task.id]),isHistory:((task.status==='completed'&&settings.moveCompletedToHistory)||(task.status==='cancelled'&&settings.moveCancelledToHistory))&&!['pending','sending','unknown','failed'].includes(task.notificationStatus),needsAttention:['failed','delivery-unknown','future-state','waiting'].includes(task.status)||['pending','sending','unknown','failed'].includes(task.notificationStatus)}));const participantIds=new Set(page.flatMap(task=>[task.requesterId,task.targetSessionId,...(task.participants||[]).map(row=>row.sessionId)].filter(Boolean)));const pageSessions=sessions.filter(row=>participantIds.has(row.id));const nextOffset=offset+page.length<tasks.length?offset+page.length:null;if(control.badCursor&&offset===0)return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset:offset,truncated:true,capabilities:{createReview:true,taskActions:true}})};return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset,truncated:nextOffset!==null,capabilities:{createReview:true,taskActions:true}})};
+
+ }
+ if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task||task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);const pinned=payload.action==='pin';settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
+ if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,version:'1.0.0'})};
+ if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,version:'1.0.0'})}};
+ if(endpoint==='review/create'){
+   const prior=control.reviewLedger[payload.requestId];if(prior){if(JSON.stringify(prior.payload)!==JSON.stringify(payload))return {ok:false,error:{message:'样本：同一requestId载荷不一致'}};return {ok:true,value:clone(prior.receipt)}};
+    const created={id:'sample-created-'+(++reviewSequence),title:'样本 · 跨工作区新建委托 '+reviewSequence,requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:'queued',task:payload.task,acceptance:payload.acceptance,repoPath:payload.repoPath,createdAt:'2026-12-14T14:10:00+08:00',updatedAt:'2026-12-14T14:10:00+08:00'};
+   const receipt={taskId:created.id,status:created.status};control.reviewLedger[payload.requestId]={payload:clone(payload),receipt};control.reviewFollowups++;tasks.push(created);persistServer();if(control.loseNextReviewResponse){control.loseNextReviewResponse=false;control.lostPayload=clone(payload);persistServer();return {ok:false,error:{message:'样本：服务端已保存并followup，响应丢失'}}}
+   return {ok:true,value:clone(receipt)};
+  }
+ if(endpoint==='task/action')return {ok:true,value:{taskId:payload.taskId,status:'cancelled'}};
+ throw Error('Unexpected endpoint '+endpoint);
+}
+const slots=new Map();
+window.__ModuleLoader__={load(definition){window.__UI_PLUGIN__=definition.factory(name=>{if(name!=='react')throw Error(name);return React})}};
+${client}
+window.__UI_PLUGIN__.apply({get(name){return name==='connection'?{rpc:{call}}:name==='uiWorkspace'?{openSession:id=>navigation.push(id)}:undefined},slots:{inject(name,callback){callback()},register(meta,component){slots.set(meta.name,component)}}});
+const root=ReactDOM.createRoot(document.getElementById('root'));
+let revision=0;
+function mount(view='conversation.view',currentSessionId='sample-author'){root.render(h(slots.get(view),{key:++revision,sessionId:currentSessionId}))}
+window.fixture={calls,navigation,settings,control,mount,persistServer,replaceTasks(rows){tasks.splice(0,tasks.length,...clone(rows));persistServer()},updateTask(id,patch){Object.assign(tasks.find(row=>row.id===id),patch);persistServer()},setSession(id,patch){Object.assign(sessions.find(row=>row.id===id),patch);persistServer()},setSessionState(id,status){Object.assign(sessions.find(row=>row.id===id),{status});persistServer()},seedReview(payload,receipt){control.reviewLedger[payload.requestId]={payload:clone(payload),receipt:clone(receipt)};control.reviewFollowups++;tasks.push({id:receipt.taskId,title:'样本 · 预存待核查任务',requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:receipt.status,task:payload.task,acceptance:payload.acceptance,createdAt:'2026-12-14T13:00:00+08:00',updatedAt:'2026-12-14T13:00:00+08:00'});persistServer()},get tasks(){return clone(tasks)},release(){control.hold=false;control.pending.splice(0).forEach(resolve=>resolve())},get registration(){return [...slots.keys()]},get version(){return React.version}};
+document.querySelector('[data-view=conversation]').onclick=()=>mount();
+document.querySelector('[data-view=settings]').onclick=()=>mount('settings.section');
+mount();
+if(document.documentElement.dataset.autoselect==='true')setTimeout(()=>document.querySelector('.ty-task')?.click(),600);
+`
+const html = auto => `<!doctype html><html lang="zh-CN" data-autoselect="${auto}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>同砚 · 离线样本验收</title><style>html,body{margin:0;min-width:0;background:#14232b;--dsw-alias-bg-base:transparent;--dsw-alias-bg-layer-1:#16244444;--dsw-alias-label-primary:#000}body{font-family:'Segoe UI','Microsoft YaHei',sans-serif}#sample-banner{padding:12px 16px;background:#fff4d6;color:#59401a;border-bottom:1px solid #c9b887;font-size:14px;line-height:1.6;overflow-wrap:anywhere}#sample-banner strong{font-weight:700}#sample-controls{display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid #cbd4cc}#sample-controls button{min-height:44px;padding:8px 12px;background:#f8f8f5;border:1px solid #52645e;border-radius:8px;color:#243331}</style></head><body><div id="sample-banner"><strong>样本验收 · 模拟 RPC · 非真实宿主</strong><br>运行真实客户端组件与宿主 React DOM；任务、模型、过程及命令输出为标注样本。</div><nav id="sample-controls" aria-label="样本夹具切换"><button data-view="conversation">协作组件样本</button><button data-view="settings">设置组件样本</button></nav><div id="root"></div><script>${script(runtime)}</script><script>${script(bootstrap)}</script></body></html>`
+await fs.writeFile(path.join(artifacts, 'fixture.html'), html(false))
+await fs.writeFile(path.join(artifacts, 'screenshot.html'), html(true))
+
+const profile = path.join(artifacts, `edge-profile-${process.pid}`)
+const browser = spawn(edge, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions', '--allow-file-access-from-files', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
+let ws
+const errors = []
+const measurements = []
+try {
+ let port
+ for(let n=0;n<150;n++){try{port=Number((await fs.readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]);break}catch{await pause(50)}}
+ assert.ok(port, 'Edge opened its local DevTools channel')
+ const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+ const target = targets.find(row=>row.type==='page')
+ assert.ok(target)
+ ws = new WebSocket(target.webSocketDebuggerUrl)
+ await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject})
+ let seq=0
+ const pending=new Map()
+ ws.onmessage=event=>{const msg=JSON.parse(event.data);if(msg.id){const request=pending.get(msg.id);pending.delete(msg.id);if(msg.error)request.reject(Error(msg.error.message));else request.resolve(msg.result)}else if(msg.method==='Runtime.exceptionThrown')errors.push(msg.params.exceptionDetails.exception?.description||msg.params.exceptionDetails.text)}
+ const cdp=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}))})
+ const evaluate=async expression=>{const result=await cdp('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description||result.exceptionDetails.text);return result.result.value}
+ const wait=async expression=>{for(let n=0;n<150;n++){if(await evaluate(expression))return;await pause(25)}throw Error('Timed out: '+expression+'; '+JSON.stringify(await evaluate('document.body.innerText.slice(0,1500)')))}
+ const check=async(label,expression)=>{const actual=await evaluate(expression);if(actual!==true)console.error(JSON.stringify(await evaluate(`({label:${JSON.stringify(label)},innerWidth,clientWidth:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth,wide:[...document.querySelectorAll('body *')].filter(n=>n.getBoundingClientRect().right>innerWidth).slice(0,8).map(n=>({tag:n.tagName,cls:n.className,right:n.getBoundingClientRect().right}))})`)));assert.equal(actual,true,label);measurements.push({check:label,passed:true})}
+ const click=async text=>{await evaluate(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b)throw Error('Button absent');b.click()})()`)}
+ const capture=async name=>{const {cssContentSize}=await cdp('Page.getLayoutMetrics');const width=await evaluate('innerWidth');const image=await cdp('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:{x:0,y:0,width,height:cssContentSize.height,scale:1}});const bytes=Buffer.from(image.data,'base64');assert.equal(bytes.readUInt32BE(16),width,'screenshot has the requested viewport width');await fs.writeFile(path.join(artifacts,name),bytes)}
+ await cdp('Runtime.enable')
+ await cdp('Page.enable')
+ await cdp('Network.enable')
+ await cdp('Network.setBlockedURLs',{urls:['http://*','https://*']})
+ await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+ await cdp('Page.navigate',{url:pathToFileURL(path.join(artifacts,'fixture.html')).href})
+ await wait('!!window.fixture && !!document.querySelector(".ty-task")')
+ await check('host React 18.3.1 and actual slots are mounted',`fixture.version==='18.3.1'&&fixture.registration.includes('conversation.view')&&fixture.registration.includes('settings.section')&&fixture.registration.includes('settings.section.icon')`)
+ await check('sample banner prominently labels synthetic RPC and data',`document.querySelector('#sample-banner').innerText.includes('非真实宿主')`)
+ await check('plugin background stays opaque under transparent host theme variables',`[['.ty-root','rgb(20, 35, 43)'],['.ty-top','rgb(17, 32, 39)'],['.ty-rail','rgb(16, 32, 39)'],['.ty-inspector','rgb(23, 42, 50)']].every(([selector,color])=>getComputedStyle(document.querySelector(selector)).backgroundColor===color)`)
+ await check('header offers the current theme and one switch button',`document.querySelector('[aria-label="切换同砚主题"]')?.innerText.includes('墨蓝书房')===true`)
+ for(const [name,color] of [['宣纸青墨','rgb(243, 239, 228)'],['烟青磨砂','rgb(220, 230, 227)']]){
+  await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+  await wait(`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('${name}')`)
+  await check(name+' uses its own opaque background',`getComputedStyle(document.querySelector('.ty-root')).backgroundColor==='${color}'`)
+ }
+ await evaluate('fixture.mount()')
+ await wait(`!!document.querySelector('.ty-task')`)
+ await check('reopening the pane restores the selected theme',`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('烟青磨砂')&&getComputedStyle(document.querySelector('.ty-root')).backgroundColor==='rgb(220, 230, 227)'`)
+ await evaluate('location.reload()')
+ await wait(`!!window.fixture&&!!document.querySelector('.ty-task')`)
+ await check('page reload restores the selected theme',`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('烟青磨砂')&&getComputedStyle(document.querySelector('.ty-root')).backgroundColor==='rgb(220, 230, 227)'`)
+ await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+ await wait(`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('墨蓝书房')`)
+ await check('the third switch cycles back to the default theme',`getComputedStyle(document.querySelector('.ty-root')).backgroundColor==='rgb(20, 35, 43)'`)
+ await evaluate('fixture.control.hold=true;fixture.mount()')
+ await wait(`document.body.innerText.includes('正在读取协作关系')`)
+ await check('loading disables create review',`[...document.querySelectorAll('.ty-top button')].find(b=>b.textContent.includes('发起审查')).disabled`)
+ await capture('desktop-loading-1440.png')
+ await evaluate('fixture.release()')
+ await wait(`document.querySelectorAll('.ty-task').length===15`)
+   await check('global paging keeps 15 roots, same source hint, participant metadata and append IDs despite updatedAt change',`(()=>{const pages=fixture.calls.filter(c=>c.endpoint==='snapshot').slice(-8);return document.querySelectorAll('.ty-task').length===15&&pages.length===8&&pages.every(c=>c.payload.sessionId==='sample-author')&&pages.map(c=>c.payload.offset||0).join(',')==='0,2,4,6,8,10,12,14'&&document.querySelectorAll('.ty-task-relation')[2].innerText.includes('全局发起会话')&&fixture.tasks[0].updatedAt==='2026-12-14T16:55:00+08:00'})()`)
+  await check('desktop task cards keep nonshrinking height and separate title relation and meta lines',`(()=>{const rows=[...document.querySelectorAll('.ty-task')];return rows.length===15&&rows.every((item,i)=>{const title=item.querySelector('.ty-task-title'),rel=item.querySelector('.ty-task-relation'),meta=item.querySelector('.ty-task-meta'),status=meta.querySelector('.ty-status'),time=meta.querySelector('time'),box=item.getBoundingClientRect(),a=title.getBoundingClientRect(),b=rel.getBoundingClientRect(),c=meta.getBoundingClientRect(),s=status.getBoundingClientRect(),t=time.getBoundingClientRect();return getComputedStyle(item).flexShrink==='0'&&getComputedStyle(title).webkitLineClamp==='2'&&getComputedStyle(rel).textOverflow==='ellipsis'&&box.height>=90&&b.top>=a.bottom+6&&c.top>=b.bottom+6&&s.right+4<=t.left&&(!i||box.top>=rows[i-1].getBoundingClientRect().bottom+7)})})()`)
+  await capture('desktop-global-taskrail-1440.png')
+  await evaluate(`fixture.mount('conversation.view','sample-unassigned-source')`)
+  await wait(`document.querySelectorAll('.ty-task').length===15`)
+  await evaluate(`fixture.scopeSnapshotCount=fixture.calls.filter(c=>c.endpoint==='snapshot').length`)
+  await click('当前会话')
+  await wait(`!!document.querySelector('.ty-layout[data-empty-filter="true"]')`)
+  await check('empty current scope keeps rail and return-all controls visible',`!!document.querySelector('.ty-layout[data-empty-filter="true"] .ty-rail')&&document.querySelector('.ty-main').innerText.includes('返回所有会话')`)
+  await capture('desktop-current-empty-1440.png')
+  await click('所有会话')
+  await wait(`document.querySelectorAll('.ty-task').length===15`)
+  await check('all-scope restores roots without snapshot reload',`fixture.calls.filter(c=>c.endpoint==='snapshot').length===fixture.scopeSnapshotCount`)
+  await evaluate('fixture.mount()')
+  await wait(`document.querySelectorAll('.ty-task').length===15`)
+  await evaluate(`document.querySelectorAll('.ty-task')[1].click()`)
+ await wait(`document.querySelector('.ty-detail-title').innerText.includes('未知状态')`)
+ await check('task click changes detail and marks the selected task',`document.querySelectorAll('.ty-task')[1].getAttribute('aria-current')==='true'`)
+ await check('unknown status and missing preset are visible without inferred completion',`document.querySelector('.ty-inspector').innerText.includes('尚未记录')&&!document.querySelector('.ty-inspector').innerText.includes('dsh-stack')&&document.querySelector('.ty-inspector').innerText.includes('任务状态未知')`)
+ await capture('desktop-unknown-1440.png')
+ await evaluate(`document.querySelectorAll('.ty-task')[0].click()`)
+ await check('inspector displays all actual review fields',`['D:\\\\code_review','样本：未指定来源仓库，使用默认工作区','sample-local','sample-review','dsh-stack','awaiting-result','xhigh','样本：主模型请求失败，已采用回退模型'].every(value=>document.querySelector('.ty-inspector').innerText.includes(value))`)
+ await check('event evidence displays files, command, exit zero, and literal sample output',`['client.js','client.css','test/client.test.mjs','node --test test/client.test.mjs','退出码：0','样本输出：13 项测试通过。'].every(value=>document.querySelector('.ty-timeline').innerText.includes(value))`)
+ await check('desktop has no horizontal overflow',`document.documentElement.scrollWidth<=document.documentElement.clientWidth`)
+ await evaluate(`document.querySelector('.ty-person button').click()`)
+ await check('participant navigation uses the selected session',`fixture.navigation[0]==='sample-author'`)
+ await capture('desktop-detail-1440.png')
+ await click('发起审查')
+ await wait(`!!document.querySelector('[role=dialog]')`)
+ await check('dialog initially focuses a real form control',`document.activeElement===document.querySelector('[role=dialog] textarea')`)
+ await evaluate(`document.querySelector('[role=dialog]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`)
+ await wait(`!document.querySelector('[role=dialog]')`)
+ await check('dialog escape restores create button focus',`document.activeElement.textContent.includes('发起审查')`)
+  await click('发起审查')
+  await wait(`!!document.querySelector('#ty-source-workspace')&&!!document.querySelector('#ty-target-mode')`)
+  await wait(`fixture.calls.some(c=>c.endpoint==='session/catalog')`)
+  await check('catalog defaults to the current source and lists all workspaces',`document.querySelector('#ty-source-session').value==='sample-author'&&document.querySelector('#ty-source-workspace').options.length===6&&document.querySelector('#ty-source-workspace').options[1].text.includes('D:\\\\sample\\\\workspace-main')`)
+  await evaluate(`fixture.control.errors['session/catalog']='样本：目录读取失败';document.querySelector('.ty-catalog-heading button').click()`)
+  await wait(`document.querySelector('[role=alert]')?.innerText.includes('目录读取失败')`)
+  await check('catalog load errors expose a retry action',`document.querySelector('[role=alert]').innerText.includes('重试加载目录')`)
+  await evaluate(`delete fixture.control.errors['session/catalog'];[...document.querySelectorAll('button')].find(b=>b.textContent.includes('重试加载目录')).click()`)
+  await wait(`!document.querySelector('[role=alert]')&&document.querySelector('#ty-source-session')?.value==='sample-author'`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-source-workspace');s.value='sample-workspace-empty';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await check('empty source workspace is named and has no conversations',`document.querySelector('#ty-source-session').disabled&&document.querySelector('.ty-review-selectors').innerText.includes('此工作区没有对话')`)
+   await evaluate(`(()=>{const s=document.querySelector('#ty-source-workspace');s.value='__unassigned__';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+   await wait(`document.querySelector('#ty-source-session').value==='sample-unassigned-source'`)
+   await check('unassigned workspace is explicit and source cwd remains the code-directory default',`document.querySelector('[data-review-source-workspace]').innerText.includes('未分配工作区（未登记）')&&document.querySelector('[data-review-source-code-directory]').innerText.includes('unassigned-session-cwd')&&document.querySelector('[data-review-target-workspace]').innerText.includes('未分配工作区（未登记）')`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-source-workspace');s.value='sample-workspace-alt';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await wait(`document.querySelector('#ty-source-session').value==='sample-other-source'`)
+  await check('source can be selected from another workspace without session IDs',`document.querySelector('#ty-source-workspace').value==='sample-workspace-alt'&&document.querySelector('.ty-review-summary').innerText.includes('样本 · 跨目录来源')&&document.querySelector('.ty-review-summary').innerText.includes('D:\\\\sample\\\\alternate')`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-target-mode');s.value='existing';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await check('the source cannot be reused as its own target',`[...document.querySelector('#ty-target-session').options].some(o=>o.value==='sample-other-source'&&o.disabled&&o.text.includes('不能选择被审对话本身'))`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-target-workspace');s.value='sample-workspace-empty';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await check('empty target workspace explains that no sessions are available',`document.querySelector('#ty-target-session').disabled&&document.querySelector('.ty-review-selectors').innerText.includes('此工作区没有对话')`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-target-workspace');s.value='sample-workspace-review';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await check('busy and unrecoverable target choices explain why they are disabled',`[...document.querySelector('#ty-target-session').options].some(o=>o.value==='sample-reviewer-b'&&o.disabled&&o.text.includes('忙碌'))&&[...document.querySelector('#ty-target-session').options].some(o=>o.value==='sample-archived'&&o.disabled&&o.text.includes('已归档'))`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-target-session');s.value='sample-reviewer';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await evaluate(`(()=>{const set=(el,value)=>{Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}))};set(document.querySelectorAll('[role=dialog] textarea')[0],'样本跨工作区审查');set(document.querySelectorAll('[role=dialog] textarea')[1],'任务进入所选source会话列表');})()`)
+  await click('核对审查委托')
+  await check('confirmation names both selected sides and the existing mode',`document.querySelector('[data-review-source]').innerText.includes('样本 · 跨目录来源')&&document.querySelector('[data-review-target]').innerText.includes('样本 · 审查会话')&&document.querySelector('[aria-label="审查双方与交接方式"]').innerText.includes('选择已有审查对话')`)
+     await check('source code cwd and existing reviewer workspace and cwd are distinct',`document.querySelector('[data-review-source-code-directory]').innerText.includes('alternate')&&document.querySelector('[data-review-source-workspace]').innerText.includes('workspace-alt')&&document.querySelector('[data-review-target-workspace]').innerText.includes('workspace-review')&&document.querySelector('[data-review-target-cwd]').innerText.includes('sample')`)
+   await click('确认委派已有对话')
+  await wait(`document.querySelector('.ty-task')?.innerText.includes('跨工作区新建委托')`)
+  await check('existing target RPC sends exact selected source and target',`fixture.calls.some(c=>c.endpoint==='review/create'&&c.payload.sourceSessionId==='sample-other-source'&&c.payload.targetSessionId==='sample-reviewer'&&!Object.hasOwn(c.payload,'repoPath'))`)
+  await check('cross-source created task is selected',`document.querySelector('.ty-task[aria-current="true"]')?.innerText.includes('跨工作区新建委托')`)
+  await check('cross-source task details show submitted review text',`document.querySelector('.ty-main').innerText.includes('样本跨工作区审查')`)
+  await check('snapshot RPC follows the selected source',`fixture.calls.some(c=>c.endpoint==='snapshot'&&c.payload.sessionId==='sample-other-source')`)
+  await click('发起审查')
+  await wait(`document.querySelector('#ty-source-session')?.value==='sample-other-source'`)
+  await evaluate(`(()=>{const set=(el,value)=>{Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}))};set(document.querySelectorAll('[role=dialog] textarea')[0],'样本自动新建审查');set(document.querySelectorAll('[role=dialog] textarea')[1],'自动新建target字段省略');})()`)
+  await click('核对审查委托')
+  await check('automatic mode shows code cwd apart from review workspace',`document.querySelector('[data-review-source-code-directory]').innerText.includes('D:\\\\sample\\\\alternate')&&document.querySelector('[data-review-target-workspace]').innerText.includes('D:\\\\sample\\\\workspace-alt')&&document.querySelector('[data-review-target]').innerText.includes('dsh-stack')`)
+  await click('确认创建审查委托')
+  await wait(`document.querySelector('.ty-task[aria-current="true"]')?.innerText.includes('跨工作区新建委托 2')`)
+  await check('automatic new target omits targetSessionId and blank repoPath',`fixture.calls.some(c=>c.endpoint==='review/create'&&c.payload.sourceSessionId==='sample-other-source'&&!Object.hasOwn(c.payload,'targetSessionId')&&!Object.hasOwn(c.payload,'repoPath'))`)
+  await check('automatic cross-source task is visible and selected',`document.querySelector('.ty-task[aria-current="true"]')?.innerText.includes('跨工作区新建委托 2')&&document.querySelector('.ty-main').innerText.includes('样本自动新建审查')`)
+  await click('设置组件样本')
+ await wait(`document.querySelectorAll('select').length===3`)
+ await evaluate(`(()=>{const s=document.querySelector('select');s.value='sample-second';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+ await wait(`document.querySelectorAll('select')[1].value===''`)
+ await check('changing provider resets model and replaces its catalog',`document.querySelectorAll('select')[1].options[1].value==='sample-other'`)
+   await check('archive concurrency defaults to one with no max-eight and the retired review gate is read only',`document.querySelector('[name="archiveConcurrency"]').value==='1'&&document.querySelector('[name="archiveConcurrency"]').min==='0'&&!document.querySelector('[name="archiveConcurrency"]').hasAttribute('max')&&document.querySelector('[name="legacyMaxConcurrent"]').readOnly&&document.querySelector('.ty-settings').innerText.includes('历史任务门禁已停用')&&document.querySelector('.ty-settings').innerText.includes('仅控制后台归档候选数')`)
+ await evaluate(`(()=>{const s=document.querySelectorAll('select')[1];s.value='sample-other';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+ await evaluate(`(()=>{const el=document.querySelector('[name="archiveConcurrency"]');Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'0');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  await click('保存设置')
+ await wait(`document.body.innerText.includes('设置已保存。')`)
+ await check('settings save sends the selected provider, model and fixed preset',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.reviewProvider==='sample-second'&&c.payload.patch.reviewModel==='sample-other'&&c.payload.patch.reviewPreset==='dsh-stack')`)
+   await check('settings save persists archive zero and never submits the retired review gate',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.archiveConcurrency===0&&!Object.hasOwn(c.payload.patch,'maxConcurrent'))`)
+  await evaluate(`(()=>{const el=document.querySelector('[name="archiveConcurrency"]');Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'12');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  await click('保存设置')
+  await wait(`document.body.innerText.includes('设置已保存。')`)
+   await check('settings accepts and persists archive concurrency above eight independently of review dispatch',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.archiveConcurrency===12)&&document.querySelector('[name="archiveConcurrency"]').value==='12'&&document.querySelector('[name="legacyMaxConcurrent"]').value==='0'`)
+ await capture('desktop-settings-1440.png')
+ await click('协作组件样本')
+ await wait(`!!document.querySelector('.ty-task')`)
+ await click('设置组件样本')
+ await wait(`document.querySelectorAll('select').length===3`)
+ await check('reopening settings restores the acknowledged values',`document.querySelector('select').value==='sample-second'&&document.querySelectorAll('select')[1].value==='sample-other'`)
+ await evaluate(`fixture.control.errors['settings/update']='样本：设置保存失败'`)
+ await click('保存设置')
+ await wait(`document.querySelector('[role=alert]')?.innerText.includes('设置保存失败')`)
+ await check('save errors never show a success notice',`![...document.querySelectorAll('[role=status]')].some(n=>n.innerText.includes('设置已保存'))`)
+ await capture('desktop-settings-error-1440.png')
+ await evaluate(`delete fixture.control.errors['settings/update'];fixture.control.errors.snapshot='样本：读取协作关系失败';fixture.mount()`)
+ await wait(`document.querySelector('[role=alert]')?.innerText.includes('读取协作关系失败')`)
+ await check('initial RPC error is visible and includes retry',`document.querySelector('[role=alert]').innerText.includes('重试')`)
+ await capture('desktop-error-1440.png')
+ await evaluate('delete fixture.control.errors.snapshot')
+ await click('重试')
+ await wait(`!!document.querySelector('.ty-task')`)
+ await check('retry restores task data and clears the error',`!document.querySelector('[role=alert]')`)
+ await evaluate(`fixture.control.errors.snapshot='样本：刷新暂时失败'`)
+   await evaluate(`fixture.beforeRefreshLabels=[...document.querySelectorAll('.ty-task')].map(el=>el.innerText)`)
+  await click('刷新')
+ await wait(`document.querySelector('[role=alert]')?.innerText.includes('上次成功读取')`)
+ await check('refresh error retains existing records',`JSON.stringify([...document.querySelectorAll('.ty-task')].map(el=>el.innerText))===JSON.stringify(fixture.beforeRefreshLabels)`)
+ await evaluate(`delete fixture.control.errors.snapshot`)
+ await click('重试')
+ await wait(`!document.querySelector('[role=alert]')`)
+ await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+ await evaluate('fixture.mount()')
+ await wait(`!!document.querySelector('.ty-task')`)
+ await check('narrow screen begins on task rail',`getComputedStyle(document.querySelector('.ty-main')).display==='none'`)
+ await check('narrow task rail has no horizontal overflow',`document.documentElement.scrollWidth===390`)
+ await capture('mobile-rail-390.png')
+ await evaluate(`document.querySelector('.ty-task').click()`)
+ await wait(`getComputedStyle(document.querySelector('.ty-rail')).display==='none'`)
+ await check('narrow task selection reveals detail and inspector',`getComputedStyle(document.querySelector('.ty-main')).display!=='none'&&getComputedStyle(document.querySelector('.ty-inspector')).display!=='none'`)
+ await check('narrow detail and long paths have no horizontal overflow',`document.documentElement.scrollWidth===390`)
+ await capture('mobile-detail-390.png')
+ await click('返回任务列表')
+ await wait(`getComputedStyle(document.querySelector('.ty-main')).display==='none'`)
+ await check('narrow back button restores task rail',`getComputedStyle(document.querySelector('.ty-rail')).display!=='none'`)
+  await click('发起审查')
+  await wait(`!!document.querySelector('#ty-source-workspace')&&document.querySelector('#ty-source-session')?.value==='sample-author'`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-source-workspace');s.value='sample-workspace-alt';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await wait(`document.querySelector('#ty-source-session').value==='sample-other-source'`)
+  await check('mobile long source name and path do not overflow',`document.documentElement.scrollWidth===390&&document.querySelector('.ty-review-summary').innerText.includes('长名称触达与换行验收')`)
+  await evaluate(`(()=>{const s=document.querySelector('#ty-target-mode');s.value='existing';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await check('mobile review dialog scrolls at fixed height with 44px controls and no overflow',`(()=>{const d=document.querySelector('.ty-create-dialog');return document.documentElement.scrollWidth===390&&d.clientHeight<=innerHeight&&Math.abs(d.getBoundingClientRect().height-Math.min(innerHeight*.84,840))<2&&d.scrollHeight>d.clientHeight&&[...d.querySelectorAll('select,button,input,textarea')].every(el=>el.getBoundingClientRect().height>=44||el.type==='checkbox')})()`)
+  await check('mobile cascade is a single column with four cascade selects and one mode select',`getComputedStyle(document.querySelector('.ty-review-selectors')).gridTemplateColumns.split(' ').length===1&&document.querySelectorAll('.ty-review-selectors select').length===5`)
+  await capture('mobile-create-390.png')
+  await evaluate(`document.querySelector('[role=dialog]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`)
+  await wait(`!document.querySelector('[role=dialog]')`)
+  await click('设置组件样本')
+ await wait(`!!document.querySelector('.ty-settings')`)
+ await check('narrow settings have no horizontal overflow',`document.documentElement.scrollWidth===390`)
+ await capture('mobile-settings-390.png')
+ await evaluate(`fixture.control.errors['settings/get']='样本：设置读取失败';fixture.mount('settings.section')`)
+ await wait(`document.querySelector('[role=alert]')?.innerText.includes('设置读取失败')`)
+ await capture('mobile-settings-error-390.png')
+ await check('settings read error includes a retry control',`document.querySelector('[role=alert]').innerText.includes('重试')`)
+ await evaluate(`delete fixture.control.errors['settings/get']`)
+ await click('重试')
+ await wait(`document.querySelectorAll('select').length===3`)
+ await check('settings retry restores fields',`document.querySelectorAll('select').length===3`)
+ await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+  await evaluate(`fixture.mount('conversation.view','sample-unassigned-source')`)
+  await wait(`document.querySelectorAll('.ty-task').length===fixture.tasks.length`)
+  const cardsReadable = `(()=>{const rows=[...document.querySelectorAll('.ty-task')];return rows.length>=15&&rows.every((row,i)=>{const box=row.getBoundingClientRect(),title=row.querySelector('.ty-task-title').getBoundingClientRect(),relation=row.querySelector('.ty-task-relation').getBoundingClientRect(),meta=row.querySelector('.ty-task-meta').getBoundingClientRect(),style=getComputedStyle(row);return style.flexShrink==='0'&&box.height>=title.height+relation.height+meta.height+parseFloat(style.paddingTop)+parseFloat(style.paddingBottom)+15&&relation.top>=title.bottom+6&&meta.top>=relation.bottom+6&&(!i||rows[i-1].getBoundingClientRect().bottom+7<=box.top)})})()`
+  await check('long list preserves content plus padding and last-row separation',cardsReadable)
+  await evaluate(`document.querySelector('.ty-task-list').scrollTop=document.querySelector('.ty-task-list').scrollHeight`)
+  await check('last task is scroll-reachable inside the bounded desktop list',`(()=>{const list=document.querySelector('.ty-task-list'),last=list.lastElementChild.getBoundingClientRect(),box=list.getBoundingClientRect();return list.scrollHeight>list.clientHeight&&last.bottom<=box.bottom+1&&last.top>=box.top})()`)
+  await evaluate(`document.querySelector('.ty-task-list').scrollTop=0`)
+  await capture('desktop-global-taskrail-1440.png')
+  await evaluate(`fixture.scopeLabels=[...document.querySelectorAll('.ty-task')].map(row=>row.innerText);fixture.scopeSnapshotCount=fixture.calls.filter(c=>c.endpoint==='snapshot').length`)
+  await click('当前会话')
+  await wait(`!!document.querySelector('.ty-layout[data-empty-filter="true"]')`)
+  await check('current-empty rail keeps both scope buttons and the center return action',`getComputedStyle(document.querySelector('.ty-rail')).display!=='none'&&document.querySelector('.ty-main').innerText.includes('返回所有会话')&&[...document.querySelectorAll('.ty-scope button')].some(row=>row.innerText==='所有会话')`)
+  await capture('desktop-current-empty-1440.png')
+  await click('所有会话')
+  await wait(`document.querySelectorAll('.ty-task').length===fixture.tasks.length`)
+  await check('empty-scope round trip restores the original global list without fetching',`JSON.stringify([...document.querySelectorAll('.ty-task')].map(row=>row.innerText))===JSON.stringify(fixture.scopeLabels)&&fixture.calls.filter(c=>c.endpoint==='snapshot').length===fixture.scopeSnapshotCount`)
+  await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+  await check('light-theme task cards retain the same nonoverlapping geometry',cardsReadable)
+  await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click();document.querySelector('[aria-label="切换同砚主题"]').click()`)
+  await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+  await check('390px long task rail remains readable and has no horizontal overflow',`document.documentElement.scrollWidth===390&&${cardsReadable}`)
+  await click('当前会话')
+  await wait(`!!document.querySelector('.ty-layout[data-empty-filter="true"]')`)
+     await check('390px empty scope leaves rail and return-all action visible',`(()=>{const button=document.querySelector('.ty-main>button'),rect=button.getBoundingClientRect();return getComputedStyle(document.querySelector('.ty-rail')).display!=='none'&&getComputedStyle(document.querySelector('.ty-main')).display==='block'&&document.querySelector('.ty-main').innerText.includes('返回所有会话')&&rect.width>rect.height&&rect.height>=44&&rect.height<100})()`)
+   const returnGeometry=await evaluate(`(()=>{const button=document.querySelector('.ty-main>button'),rect=button.getBoundingClientRect();return {x:rect.x,y:rect.y,width:rect.width,height:rect.height,writingMode:getComputedStyle(button).writingMode,mainDisplay:getComputedStyle(document.querySelector('.ty-main')).display}})()`)
+   measurements.find(row=>row.check==='390px empty scope leaves rail and return-all action visible').buttonRect=returnGeometry
+  await capture('mobile-current-empty-390.png')
+  await click('所有会话')
+  await wait(`document.querySelectorAll('.ty-task').length===fixture.tasks.length`)
+  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+  await evaluate(`(()=>{const payload={requestId:'sample-old-pending-key',sourceSessionId:'sample-author',targetSessionId:'sample-reviewer',task:'样本原委托：读取失败后恢复',acceptance:'只能使用原请求键和完整载荷'};fixture.seedReview(payload,{taskId:'sample-preexisting-review',status:'queued'});sessionStorage.setItem('session-collab-pending-review',JSON.stringify(payload));fixture.oldPending=payload;fixture.oldFollowups=fixture.control.reviewFollowups;fixture.reviewCallsBefore=fixture.calls.filter(c=>c.endpoint==='review/create').length;fixture.control.pendingReadFailure=true})()`)
+  await click('发起审查')
+  await wait(`document.querySelector('[role=dialog]')?.innerText.includes('待核查请求不可读取')`)
+  await check('temporary getItem failure blocks sending even when setItem still works',`(()=>{sessionStorage.setItem('sample-writable-storage','yes');return [...document.querySelectorAll('[role=dialog] textarea')].every(row=>row.disabled)&&fixture.calls.filter(c=>c.endpoint==='review/create').length===fixture.reviewCallsBefore})()`)
+  await evaluate(`fixture.control.pendingReadFailure=false`)
+  await click('重读待核查请求')
+  await wait(`document.querySelector('[role=dialog]')?.innerText.includes('样本原委托：读取失败后恢复')`)
+  await check('reread restores original payload in locked confirmation',`document.querySelector('[role=dialog]').innerText.includes('只能使用原请求键和完整载荷')&&!document.querySelector('[role=dialog]').innerText.includes('返回修改')&&JSON.parse(sessionStorage.getItem('session-collab-pending-review')).requestId==='sample-old-pending-key'`)
+  await capture('desktop-restored-pending-1440.png')
+  await evaluate(`fixture.control.errors['review/create']='样本：原委托回执仍未知';[...document.querySelectorAll('[role=dialog] button')].find(row=>row.textContent.includes('原请求键')).click()`)
+  await wait(`document.querySelector('[role=dialog] [role=alert]')?.innerText.includes('原委托回执仍未知')`)
+  await check('unknown response retains original key and locked payload in the same modal',`JSON.stringify(JSON.parse(sessionStorage.getItem('session-collab-pending-review')))===JSON.stringify(fixture.oldPending)&&!document.querySelector('[role=dialog]').innerText.includes('返回修改')`)
+  await evaluate(`fixture.setSessionState('sample-reviewer','running');delete fixture.control.errors['review/create'];[...document.querySelectorAll('[role=dialog] button')].find(row=>row.textContent.includes('原请求键')).click()`)
+  await wait(`!document.querySelector('[role=dialog]')`)
+  await check('same-key retry succeeds despite busy target and creates no additional followup',`(()=>{const calls=fixture.calls.filter(c=>c.endpoint==='review/create').slice(-2);return calls.length===2&&calls.every(call=>JSON.stringify(call.payload)===JSON.stringify(fixture.oldPending))&&fixture.control.reviewFollowups===fixture.oldFollowups&&!sessionStorage.getItem('session-collab-pending-review')})()`)
+
+   await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+   await evaluate(String.raw`(()=>{
+    const now=new Date().toISOString(),old=new Date(Date.now()-90*86400000).toISOString();
+    const base={requesterId:'sample-author',targetSessionId:'sample-reviewer',task:'产品样本审查范围',acceptance:'产品样本验收标准',createdAt:now,updatedAt:now};
+    const rows=[
+     {...base,id:'product-active',title:'产品样本 · 当前审查',status:'reviewing'},
+     {...base,id:'product-queued',title:'产品样本 · 同一关系排队',status:'queued'},
+     {...base,id:'product-done',title:'产品样本 · 完成报告',status:'completed',notificationStatus:'consumed',completedAt:now,events:[{type:'review',text:'产品样本：有事件的任务仍须展示完整报告',at:now}],result:{summary:'报告唯一检索 <script>literal report</script>',checks:[{command:'sample check',exitCode:0}],openIssues:['样本未决事项']}},
+     {...base,id:'product-older',title:'产品样本 · 更早的报告',status:'completed',notificationStatus:'sent',completedAt:old,updatedAt:old,result:{summary:'九十天前的报告检索词'}},
+     {...base,id:'product-cancelled',title:'产品样本 · 已取消',status:'cancelled',cancelledAt:now},
+     {...base,id:'product-failed',title:'产品样本 · 异常任务',requesterId:'sample-global-author',targetSessionId:'sample-global-reviewer',status:'failed'},
+     {...base,id:'product-pending',title:'产品样本 · 等待结果回传',targetSessionId:'sample-reviewer-b',status:'completed',notificationStatus:'pending',completedAt:now},
+     {...base,id:'product-unknown',title:'产品样本 · 回传待核实',targetSessionId:'sample-global-reviewer',status:'completed',notificationStatus:'unknown',completedAt:now},
+     {...base,id:'product-notify-failed',title:'产品样本 · 回传失败',requesterId:'sample-global-author',targetSessionId:'sample-global-reviewer',status:'completed',notificationStatus:'failed',notificationError:'样本：回传失败详情',completedAt:now},
+     {...base,id:'product-waiting',title:'产品样本 · 等待核实',targetSessionId:'sample-reviewer-b',status:'waiting'},
+     {...base,id:'product-archived',title:'产品样本 · 已归档审查报告',requesterId:'sample-other-source',targetSessionId:'sample-archived',status:'completed',notificationStatus:'sent',completedAt:now,result:{summary:'归档会话的原始报告'}}
+    ];
+    Object.assign(fixture.settings,{archiveConcurrency:1,defaultView:'relationships',showStats:true,moveCompletedToHistory:true,moveCancelledToHistory:true,autoArchiveEnabled:true,temporaryArchiveMinutes:30,reusedArchiveHours:24,pinnedCollaborations:[],historyRetentionDays:0});
+    localStorage.setItem('session-collab-theme','night');fixture.setSessionState('sample-reviewer','idle');fixture.replaceTasks(rows);fixture.mount();
+   })()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.view==='relationships'&&document.querySelectorAll('.ty-task').length===4`)
+   await check('product defaults fold seven current tasks into four source-reviewer relationship cards',`document.querySelectorAll('.ty-relationship').length===4&&document.querySelector('.ty-task[data-task-id="product-active"] [data-completed-count]').innerText==='2'&&document.querySelector('.ty-task[data-task-id="product-active"]').innerText.includes('样本 · 主开发 → 样本 · 审查会话')&&document.querySelector('.ty-task[data-task-id="product-active"] .ty-task-relation').innerText.includes('当前审查')`)
+   await check('product statistics distinguish running queued exceptions and today completions',`[['running','1'],['queued','1'],['attention','5'],['completedToday','5']].every(([key,value])=>document.querySelector('[data-stat="'+key+'"] dd').innerText===value)`)
+   await capture('product-relationships-1440.png')
+   await evaluate(`document.querySelector('[data-task-id="product-active"]').click()`)
+   await check('relationship detail exposes five tasks without duplicating its relationship card',`document.querySelectorAll('.ty-relation-task-list button').length===5&&document.querySelectorAll('.ty-task').length===4`)
+   await click('逐任务')
+   await wait(`document.querySelectorAll('.ty-task').length===7`)
+   await check('task perspective keeps completed pending unknown failed notifications and waiting tasks current',`['product-failed','product-pending','product-unknown','product-notify-failed','product-waiting'].every(id=>document.querySelector('.ty-task[data-task-id="'+id+'"]'))&&!document.querySelector('.ty-task[data-task-id="product-done"]')&&!document.querySelector('.ty-task[data-task-id="product-cancelled"]')`)
+   await evaluate(`document.querySelector('[data-task-id="product-notify-failed"]').click()`)
+   await check('notification failure remains actionable and displays the recorded error',`document.querySelector('.ty-inspector').innerText.includes('结果回传失败')&&document.querySelector('.ty-inspector').innerText.includes('样本：回传失败详情')`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
+   await wait(`document.querySelectorAll('.ty-task').length===4`)
+   await check('history contains completed cancelled and archived reports but no unfinished notification',`['product-done','product-older','product-cancelled','product-archived'].every(id=>document.querySelector('.ty-task[data-task-id="'+id+'"]'))&&!document.querySelector('.ty-task[data-task-id="product-pending"]')`)
+   const fillProduct = async (selector,value) => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,${JSON.stringify(value)});el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+   await fillProduct('.ty-search','报告唯一检索')
+   await wait(`document.querySelectorAll('.ty-task').length===1`)
+   await evaluate(`document.querySelector('.ty-task').click()`)
+   await check('history search finds report text and the actual report renders beside recorded events as literal text',`document.querySelector('.ty-report').innerText.includes('报告唯一检索 <script>literal report</script>')&&!document.querySelector('.ty-report script')&&document.querySelector('.ty-timeline').innerText.includes('有事件的任务')&&document.querySelector('.ty-report').innerText.includes('退出码：0')`)
+   await capture('product-history-report-1440.png')
+   await click('再委派')
+   await wait(`document.querySelector('#ty-source-session')?.value==='sample-author'&&document.querySelector('#ty-target-session')?.value==='sample-reviewer'`)
+   await check('history redelegation prefills original source reviewer scope and acceptance',`document.querySelectorAll('[role=dialog] textarea')[0].value==='产品样本审查范围'&&document.querySelectorAll('[role=dialog] textarea')[1].value==='产品样本验收标准'&&document.querySelector('#ty-target-mode').value==='existing'`)
+   await evaluate(`document.querySelector('[role=dialog]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`)
+   await fillProduct('.ty-search','')
+   await wait(`document.querySelectorAll('.ty-task').length===4`)
+   await evaluate(`fixture.setSession('sample-archived',{archived:true,selectable:true,unavailableReason:''});document.querySelector('[data-task-id="product-archived"]').click()`)
+   await click('再委派')
+   await wait(`document.querySelector('#ty-target-session')?.value==='sample-archived'`)
+   await check('recoverable archived reviewer stays selectable for backend restoration on redelegation',`document.querySelector('#ty-source-session').value==='sample-other-source'&&document.querySelector('#ty-target-session').value==='sample-archived'&&!document.querySelector('#ty-target-session option[value="sample-archived"]').disabled`)
+   await click('核对审查委托')
+   await click('确认委派已有对话')
+   await wait(`!document.querySelector('[role=dialog]')`)
+   await check('archived-history redelegation uses the existing review RPC with a fresh request key and original principals',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='review/create').at(-1);return call.payload.sourceSessionId==='sample-other-source'&&call.payload.targetSessionId==='sample-archived'&&call.payload.task==='产品样本审查范围'&&call.payload.requestId!=='sample-old-pending-key'&&fixture.tasks.some(row=>row.id==='product-archived'&&row.result.summary==='归档会话的原始报告')})()`)
+   await evaluate(`fixture.replaceTasks(fixture.tasks.filter(row=>!row.id.startsWith('sample-created-')));fixture.mount()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.area==='current'&&document.querySelectorAll('.ty-task').length===4&&!!document.querySelector('[data-task-id="product-active"]')`)
+   await evaluate(`document.querySelector('[data-task-id="product-failed"]').click()`)
+   await check('other requester context exposes no pin or unpin control',`![...document.querySelectorAll('.ty-inspector button')].some(b=>['固定协作','取消固定'].includes(b.textContent.trim()))`)
+   await evaluate(`document.querySelector('[data-task-id="product-active"]').click();fixture.control.errors['relationship/action']='产品样本：固定保存失败'`)
+   await click('固定协作')
+   await wait(`document.querySelector('[role=alert]')?.innerText.includes('固定保存失败')`)
+   await check('pin failure does not fabricate a fixed relationship',`fixture.settings.pinnedCollaborations.length===0&&[...document.querySelectorAll('.ty-inspector button')].some(b=>b.textContent.trim()==='固定协作')`)
+   await evaluate(`delete fixture.control.errors['relationship/action']`)
+   await click('固定协作')
+   await wait(`fixture.settings.pinnedCollaborations.length===1&&[...document.querySelectorAll('.ty-inspector button')].some(b=>b.textContent.trim()==='取消固定')`)
+   await check('pin writes the exact stable relationship key to persistent server settings',`fixture.settings.pinnedCollaborations[0]===JSON.stringify(['sample-author','sample-reviewer'])&&fixture.calls.some(c=>c.endpoint==='relationship/action'&&c.payload.taskId==='product-active'&&c.payload.sourceSessionId==='sample-author'&&c.payload.action==='pin')`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[2].click()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.area==='pinned'&&document.querySelectorAll('.ty-task').length===1`)
+   await check('fixed entry groups its current and historical work and states the no-auto-archive policy',`document.querySelector('.ty-pinned-note').innerText.includes('不会自动归档')&&document.querySelectorAll('.ty-relation-task-list button').length===5`)
+   await capture('product-pinned-1440.png')
+   await evaluate('location.reload()')
+   await wait(`!!window.fixture&&document.querySelectorAll('.ty-task').length===4`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[2].click()`)
+   await wait(`document.querySelectorAll('.ty-task').length===1`)
+   await check('fixed relationship survives an actual page reload through acknowledged settings',`fixture.settings.pinnedCollaborations.length===1&&document.querySelector('[data-completed-count]').innerText==='2'`)
+   await evaluate(`fixture.mount('settings.section')`)
+   await wait(`!!document.querySelector('.ty-pins button')`)
+   await check('global settings without a source context keep fixed relationships read only',`document.querySelector('.ty-pins button').disabled&&fixture.settings.pinnedCollaborations.length===1`)
+   await evaluate(`fixture.mount()`)
+   await wait(`!!document.querySelector('.ty-layout')`)
+   await click('协作设置')
+   await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
+   await check('settings page displays the release version', `document.querySelector('.ty-settings')?.innerText.includes('同砚 v1.0.0')`)
+   await fillProduct('[name="temporaryArchiveMinutes"]','-1')
+   await evaluate(`fixture.invalidSaveCalls=fixture.calls.filter(c=>c.endpoint==='settings/update').length;document.querySelector('form').requestSubmit()`)
+   await check('native settings form blocks an invalid archive timeout without sending RPC',`!document.querySelector('[name="temporaryArchiveMinutes"]').validity.valid&&fixture.calls.filter(c=>c.endpoint==='settings/update').length===fixture.invalidSaveCalls`)
+   await fillProduct('[name="temporaryArchiveMinutes"]','0')
+   await fillProduct('[name="archiveConcurrency"]','-1')
+   await evaluate(`document.querySelector('form').requestSubmit()`)
+   await check('native archive concurrency control rejects negative values without sending settings RPC',`!document.querySelector('[name="archiveConcurrency"]').validity.valid&&fixture.calls.filter(c=>c.endpoint==='settings/update').length===fixture.invalidSaveCalls`)
+   await fillProduct('[name="archiveConcurrency"]','0')
+
+   await click('保存设置')
+   await wait(`document.querySelector('.ty-settings [role=status]')?.innerText.includes('设置已保存')`)
+   await check('archive timeouts accept and persist zero as zero wait while legacy reuse field is read-only',`fixture.settings.archiveConcurrency===0&&fixture.settings.temporaryArchiveMinutes===0&&fixture.settings.reusedArchiveHours===24&&document.querySelector('[name="temporaryArchiveMinutes"]').min==='0'&&document.querySelector('[name="reusedArchiveHours"]').disabled&&document.querySelector('[name="reusedArchiveHours"]').readOnly`)
+   await fillProduct('[name="archiveConcurrency"]','3')
+   await fillProduct('[name="temporaryArchiveMinutes"]','45')
+   await fillProduct('[name="routePool"]','xingchiapi-me/gpt-6.3-astra\nomniai-me/gpt-6.3-astra')
+   await fillProduct('[name="historyRetentionDays"]','7')
+   await evaluate(`(()=>{const select=document.querySelectorAll('.ty-settings select')[2];select.value='tasks';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(label.querySelector('input').checked)label.querySelector('input').click()}})()`)
+   await click('保存设置')
+   await wait(`document.querySelector('.ty-settings [role=status]')?.innerText.includes('设置已保存')`)
+   await check('all new flat settings persist together with fixed relations',`(()=>{const s=fixture.settings;return s.archiveConcurrency===3&&s.defaultView==='tasks'&&!s.showStats&&!s.moveCompletedToHistory&&!s.moveCancelledToHistory&&!s.autoArchiveEnabled&&s.temporaryArchiveMinutes===45&&s.reusedArchiveHours===24&&s.historyRetentionDays===7&&s.pinnedCollaborations.length===1&&JSON.stringify(s.routePool)===JSON.stringify(['xingchiapi-me/gpt-6.3-astra','omniai-me/gpt-6.3-astra'])})()`)
+   await capture('product-settings-1440.png')
+   await click('返回协作')
+   await evaluate(`fixture.mount()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.view==='tasks'&&document.querySelectorAll('.ty-task').length===11`)
+   await check('saved view stats and history switches affect the reopened collaboration pane',`!document.querySelector('.ty-stats')&&document.querySelectorAll('.ty-task').length===11`)
+   await click('协作设置')
+   await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
+   await check('reopened settings restore every acknowledged numeric value and boolean',`document.querySelector('[name="archiveConcurrency"]').value==='3'&&document.querySelector('[name="temporaryArchiveMinutes"]').value==='45'&&document.querySelector('[name="reusedArchiveHours"]').value==='24'&&document.querySelector('[name="historyRetentionDays"]').value==='7'&&document.querySelectorAll('.ty-settings select')[2].value==='tasks'&&document.querySelector('[name="routePool"]').value==='xingchiapi-me/gpt-6.3-astra\\nomniai-me/gpt-6.3-astra'`)
+   await evaluate(`(()=>{const select=document.querySelectorAll('.ty-settings select')[2];select.value='relationships';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(!label.querySelector('input').checked)label.querySelector('input').click()}})()`)
+   await click('保存设置')
+   await wait(`document.querySelector('.ty-settings [role=status]')?.innerText.includes('设置已保存')`)
+   await click('返回协作')
+   await evaluate(`fixture.mount()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.view==='relationships'&&document.querySelectorAll('.ty-task').length===4`)
+   await click('逐任务')
+   await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
+   await wait(`document.querySelectorAll('.ty-task').length===3`)
+   await check('retention only limits the default history display and explains that reports are never deleted',`!document.querySelector('[data-task-id="product-older"]')&&fixture.tasks.some(row=>row.id==='product-older')&&document.querySelector('.ty-history-note').innerText.includes('不会删除会话上下文或报告')`)
+   await fillProduct('.ty-search','九十天前的报告检索词')
+   await wait(`document.querySelectorAll('.ty-task').length===1`)
+   await check('search includes history older than the saved default retention range',`!!document.querySelector('[data-task-id="product-older"]')`)
+   await fillProduct('.ty-search','')
+   await wait(`document.querySelectorAll('.ty-task').length===3`)
+   await click('查看更早')
+   await wait(`document.querySelectorAll('.ty-task').length===4`)
+   await check('view older restores all history locally without deleting context or reports',`!!document.querySelector('[data-task-id="product-older"]')&&fixture.tasks.length===11`)
+   await capture('product-history-older-1440.png')
+   await evaluate(`document.querySelectorAll('.ty-areas button')[0].click();fixture.updateTask('product-queued',{status:'completed',notificationStatus:'consumed',completedAt:new Date().toISOString()})`)
+   await click('刷新')
+   await wait(`document.querySelectorAll('.ty-task').length===6`)
+   await check('new completion immediately moves to history while pending notifications remain current',`!document.querySelector('[data-task-id="product-queued"]')&&['product-pending','product-unknown','product-notify-failed'].every(id=>document.querySelector('[data-task-id="'+id+'"]'))`)
+   await evaluate(`fixture.updateTask('product-active',{status:'cancelled',cancelledAt:new Date().toISOString()})`)
+   await click('刷新')
+   await wait(`document.querySelectorAll('.ty-task').length===5`)
+   await check('new cancellation immediately moves to history',`!document.querySelector('[data-task-id="product-active"]')&&document.querySelector('[data-stat="running"] dd').innerText==='0'`)
+   await click('按协作关系')
+   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+   await evaluate(`fixture.mount('conversation.view','sample-unassigned-source')`)
+   await wait(`document.querySelectorAll('.ty-task').length===3`)
+   await check('390px relationship cards stats archive entries and perspective controls fit without overflow',`document.documentElement.scrollWidth===390&&[...document.querySelectorAll('.ty-viewbar button')].every(el=>el.getBoundingClientRect().height>=44)&&document.querySelectorAll('.ty-stats>div').length===4`)
+   await capture('product-relationships-390.png')
+   await click('当前会话')
+   await wait(`!!document.querySelector('.ty-layout[data-empty-filter="true"]')`)
+   await check('390px new relationship view keeps current-empty scope controls and return-all action available',`getComputedStyle(document.querySelector('.ty-rail')).display!=='none'&&getComputedStyle(document.querySelector('.ty-main')).display==='block'&&document.querySelector('.ty-main').innerText.includes('返回所有会话')`)
+   await capture('product-current-empty-390.png')
+   await click('所有会话')
+   await wait(`document.querySelectorAll('.ty-task').length===3`)
+   await check('clearing empty current scope restores all global relationship cards',`document.querySelectorAll('.ty-relationship').length===3`)
+   for(const theme of ['宣纸青墨','烟青磨砂']){
+    await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+    await wait(`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('${theme}')`)
+    await check('390px '+theme+' new controls remain opaque and avoid overflow',`document.documentElement.scrollWidth===390&&getComputedStyle(document.querySelector('.ty-root')).backgroundColor!=='rgba(0, 0, 0, 0)'`)
+   }
+   await capture('product-mist-390.png')
+   await click('协作设置')
+   await wait(`!!document.querySelector('[name="historyRetentionDays"]')`)
+   await check('390px all new settings fit without horizontal overflow and inputs retain touch targets',`document.documentElement.scrollWidth===390&&[...document.querySelectorAll('.ty-settings input:not([type=checkbox]),.ty-settings select,.ty-settings button')].every(el=>el.getBoundingClientRect().height>=44)`)
+   await capture('product-settings-390.png')
+
+
+   await check('settings RPC never bypasses requester validation by writing pinnedCollaborations',`fixture.calls.filter(c=>c.endpoint==='settings/update').every(c=>!Object.hasOwn(c.payload.patch,'pinnedCollaborations'))`)
+   await check('settings opened from another observed source keep foreign fixed relationships read only',`document.querySelector('.ty-pins button').disabled&&fixture.settings.pinnedCollaborations.length===1`)
+   await click('返回协作')
+   await evaluate(`fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-layout')&&document.querySelector('.ty-subtitle').innerText.includes('样本 · 主开发')`)
+   await click('协作设置')
+   await wait(`!!document.querySelector('.ty-pins button')&&!document.querySelector('.ty-pins button').disabled`)
+   await evaluate(`fixture.control.errors['relationship/action']='产品样本：取消固定失败';document.querySelector('.ty-pins button').click()`)
+   await wait(`document.querySelector('.ty-settings [role=alert]')?.innerText.includes('取消固定失败')`)
+   await check('settings unpin failure keeps the acknowledged relationship and a retry control',`fixture.settings.pinnedCollaborations.length===1&&document.querySelectorAll('.ty-pins button').length===1&&!document.querySelector('.ty-pins button').disabled`)
+   await evaluate(`delete fixture.control.errors['relationship/action'];document.querySelector('.ty-pins button').click()`)
+   await wait(`fixture.settings.pinnedCollaborations.length===0&&document.querySelectorAll('.ty-pins button').length===0`)
+   await check('settings unpin saves immediately through the original requester and the relationship action receipt',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='relationship/action').at(-1);return call.payload.action==='unpin'&&call.payload.sourceSessionId==='sample-author'&&document.querySelector('.ty-settings').innerText.includes('已取消固定。')})()`)
+   await click('返回协作')
+   await evaluate(`fixture.mount()`)
+   await wait(`!!document.querySelector('.ty-layout')&&document.querySelectorAll('.ty-task').length===3`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[2].click()`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.area==='pinned'&&document.querySelectorAll('.ty-task').length===0`)
+   await check('reopened fixed entry reflects the persisted removal and remains recoverable when empty',`fixture.settings.pinnedCollaborations.length===0&&document.querySelector('.ty-main').innerText.includes('这里还没有固定协作')&&document.querySelector('.ty-main').innerText.includes('返回所有会话')&&document.documentElement.scrollWidth===390`)
+   await capture('product-pins-cleared-390.png')
+   await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
+   await click('逐任务')
+   await wait(`!!document.querySelector('[data-task-id="product-done"]')`)
+   await evaluate(`document.querySelector('[data-task-id="product-done"]').click()`)
+   await check('390px history report keeps literal text visible without horizontal overflow',`document.querySelector('.ty-report').innerText.includes('报告唯一检索 <script>literal report</script>')&&getComputedStyle(document.querySelector('.ty-main')).display!=='none'&&document.documentElement.scrollWidth===390`)
+   await check('changing fixed settings does not delete any task context or historical report',`fixture.tasks.length===11&&fixture.tasks.some(row=>row.id==='product-older'&&row.result.summary==='九十天前的报告检索词')`)
+   await capture('product-history-report-390.png')
+
+   await check('all settings writes omit the retired maxConcurrent while archive workers keep their own parameter',`fixture.calls.filter(c=>c.endpoint==='settings/update').every(c=>!Object.hasOwn(c.payload.patch,'maxConcurrent')&&Number.isSafeInteger(c.payload.patch.archiveConcurrency))`)
+
+   await evaluate(`fixture.beforeCompletionStats=Number(document.querySelector('[data-stat="completedToday"] dd').innerText);fixture.updateTask('product-older',{completedAt:null,updatedAt:new Date().toISOString(),title:'统计核验：仅更新时间',events:[]})`)
+   await click('刷新')
+   await wait(`document.querySelector('[data-task-id="product-older"]')?.innerText.includes('仅更新时间')`)
+   await check('updatedAt today without a completion field or event does not increase today completion count',`Number(document.querySelector('[data-stat="completedToday"] dd').innerText)===fixture.beforeCompletionStats`)
+   await evaluate(`fixture.updateTask('product-older',{title:'统计核验：结果事件',events:[{type:'result',at:new Date().toISOString(),text:'公开结果事件'}]})`)
+   await click('刷新')
+   await wait(`document.querySelector('[data-task-id="product-older"]')?.innerText.includes('结果事件')`)
+   await check('result event today counts when no explicit completedAt is recorded',`Number(document.querySelector('[data-stat="completedToday"] dd').innerText)===fixture.beforeCompletionStats+1`)
+   await evaluate(`fixture.control.statsOverride={total:fixture.tasks.length,completed:fixture.tasks.filter(row=>row.status==='completed').length,completedToday:0};fixture.control.holdOffset=10`)
+   await click('刷新')
+   await wait(`fixture.control.pending.length>0`)
+   await check('partial pagination never publishes the first-page global statistics before all pages load',`Number(document.querySelector('[data-stat="completedToday"] dd').innerText)===fixture.beforeCompletionStats+1`)
+   await evaluate(`fixture.control.holdOffset=null;fixture.release()`)
+   await wait(`document.querySelector('[data-stat="completedToday"] dd').innerText==='0'`)
+   await check('complete matching snapshot statistics remain global in the history task filter',`document.querySelector('.ty-layout').dataset.area==='history'&&fixture.control.statsOverride.total===fixture.tasks.length&&document.querySelector('[data-stat="completedToday"] dd').innerText==='0'`)
+   await evaluate(`fixture.control.statsOverride.total++;fixture.updateTask('product-done',{title:'统计核验：完整性不匹配'})`)
+   await click('刷新')
+   await wait(`document.querySelector('.ty-detail-title')?.innerText.includes('完整性不匹配')`)
+   await check('snapshot total mismatch rejects a partial or stale authoritative completion count',`Number(document.querySelector('[data-stat="completedToday"] dd').innerText)===fixture.beforeCompletionStats+1`)
+   await evaluate(`fixture.control.statsOverride=null;const row=fixture.tasks.find(row=>row.id==='product-done');fixture.updateTask('product-done',{result:{...row.result,changedFiles:['report-file-unique'],checks:[{command:'report-command-unique',status:'report-status-unique',output:'report-output-unique'}]},events:[{type:'review',at:new Date().toISOString(),text:'public-timeline-unique'},{type:'thinking',text:'hidden-reasoning-unique'}]})`)
+   await click('刷新')
+   await wait(`document.querySelector('.ty-report')?.innerText.includes('report-command-unique')`)
+   for(const token of ['report-file-unique','report-command-unique','report-status-unique','report-output-unique','public-timeline-unique']){
+    await fillProduct('.ty-search',token)
+    await wait(`document.querySelectorAll('.ty-task').length===1&&!!document.querySelector('[data-task-id="product-done"]')`)
+    await check('public report search finds '+token,`document.querySelectorAll('.ty-task').length===1&&!!document.querySelector('[data-task-id="product-done"]')`)
+   }
+   await fillProduct('.ty-search','hidden-reasoning-unique')
+   await wait(`document.querySelectorAll('.ty-task').length===0`)
+   await check('report search excludes reasoning events from its public index',`document.querySelectorAll('.ty-task').length===0`)
+   await fillProduct('.ty-search','')
+   await wait(`document.querySelectorAll('.ty-task').length>0`)
+
+   assert.deepEqual(errors, [], 'no uncaught browser exceptions')
+ measurements.push({check:'no uncaught browser exceptions',passed:true})
+ const report={kind:'offline-real-react-dom-with-sample-rpc',sampleNotice:'Synthetic RPC and sample tasks; this is not a live host acceptance',react:await evaluate('fixture.version'),source:path.join(assets,entryName),serverStarted:false,downloads:false,checks:measurements.length,passed:measurements.length,failures:0,screenshots:(await fs.readdir(artifacts)).filter(name=>name.endsWith('.png')),measurements}
+ await fs.writeFile(path.join(artifacts,'report.json'),JSON.stringify(report,null,2))
+ console.log(JSON.stringify(report,null,2))
+} finally {
+ ws?.close()
+ browser.kill()
+}

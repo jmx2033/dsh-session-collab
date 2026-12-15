@@ -1,0 +1,363 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const hostRoot = process.env.DSH_RUNTIME_ROOT || String.raw`D:\DeepSeek Harness\resources\app\dsh`
+const hostModule = relative => import(pathToFileURL(path.resolve(hostRoot, relative)).href)
+const [{ Context }, { ToolsService, defineTool }, { ToolExecutionPipeline }, { createScope }] = await Promise.all([
+  hostModule('node_modules/@deepseek-ai/cordis/lib/index.js'),
+  hostModule('node_modules/@deepseek-ai/dsh-tools/lib/index.js'),
+  hostModule('node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js'),
+  hostModule('node_modules/@deepseek-ai/dsh-scope/lib/index.js'),
+])
+const writeSafety = await import('../write-safety.js').catch(() => undefined)
+
+function activeTask(repoPath, overrides = {}) {
+  return {
+    id: 'collab-active',
+    requesterId: 'session-requester',
+    targetSessionId: 'session-worker',
+    status: 'dispatched',
+    repoPath,
+    task: 'edit scoped source',
+    acceptance: 'write only src files',
+    accessMode: 'write',
+    writeScopes: ['src'],
+    ...overrides,
+  }
+}
+
+function hostTool(name, execute) {
+  return defineTool({
+    name,
+    description: name,
+    parameters: {
+      file_path: { type: 'string' },
+      content: { type: 'string' },
+      command: { type: 'string' },
+      path: { type: 'string' },
+      pattern: { type: 'string' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+      render: () => [{ type: 'text', text: 'ok' }],
+    },
+    execute,
+  })
+}
+
+async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
+  const repoPath = path.resolve(path.join(process.cwd(), '.write-safety-fixture'))
+  const root = new Context()
+  const agent = { id: 'session-worker', session: { header: { cwd: repoPath } } }
+  let tasks = initialTasks
+  const calls = []
+  root.provide('systemPrompt', { tools() {} })
+  root.provide('agents', { list: () => [agent] })
+  root.provide('workingDirectory', { ensure: async () => repoPath })
+  root.provide('fs', {
+    async resolve(requested, options = {}) {
+      const resolved = path.resolve(options.cwd || repoPath, requested)
+      return { targetKey: resolved, displayPath: resolved }
+    },
+    processPath(target) { return target.actualPath || target.targetKey },
+  })
+  const toolsFiber = root.plugin(ToolsService)
+  await toolsFiber.await()
+  const scopedFiber = root.inject(['tools'], () => {})
+  await scopedFiber.await()
+  const scope = createScope(scopedFiber.ctx, agent)
+  agent.ctx = scope.ctx
+  for (const name of ['read', 'read_image', 'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'collab_status', 'collab_progress', 'collab_finish', 'working_directory', 'todo_write']) {
+    root.tools.register(hostTool(name, async args => {
+      calls.push({ name, args })
+      return onCall ? onCall({ name, args }) : { ok: true }
+    }))
+  }
+  const dispose = typeof writeSafety?.installWriteSafetyGuard === 'function'
+    ? await writeSafety.installWriteSafetyGuard(root, { listTasks: async () => {
+      if (onListTasks) await onListTasks()
+      return tasks
+    } })
+    : undefined
+  const pipeline = new ToolExecutionPipeline(root)
+  t.after(async () => {
+    await dispose?.()
+    await scope.dispose()
+    await scopedFiber.dispose()
+    await toolsFiber.dispose()
+  })
+  return {
+    root,
+    agent,
+    calls,
+    pipeline,
+    repoPath,
+    dispose,
+    setTasks(value) { tasks = value },
+    async prepare(name, args) {
+      return pipeline.prepare({
+        agent,
+        callId: `${name}-${calls.length}-${Date.now()}`,
+        name,
+        arguments: args,
+        signal: new AbortController().signal,
+      })
+    },
+  }
+}
+
+test('write-safety exports the installer and policy contracts', () => {
+  assert.equal(typeof writeSafety?.installWriteSafetyGuard, 'function')
+  assert.equal(typeof writeSafety?.normalizeWriteAccess, 'function')
+  assert.equal(writeSafety?.findWriteScopeConflict, undefined)
+})
+
+test('access modes require explicit repo-relative scopes only for writes', () => {
+  assert.deepEqual(writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', writeScopes: [] }), {
+    accessMode: 'read', writeScopes: [],
+  })
+  assert.deepEqual(writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', accessMode: 'write', writeScopes: ['src/lib'] }), {
+    accessMode: 'write', writeScopes: ['src/lib'],
+  })
+  for (const writeScopes of [['src']]) {
+    assert.throws(() => writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', writeScopes }))
+  }
+  for (const writeScopes of [[], undefined]) {
+    assert.throws(() => writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', accessMode: 'write', writeScopes }))
+  }
+  for (const writeScopes of [['../outside'], ['.git/objects'], ['package.json'], ['D:\\repo\\src']]) {
+    assert.throws(() => writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', accessMode: 'write', writeScopes }))
+  }
+})
+
+test('official ToolsService pipeline allows only scoped reads and scoped writes', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
+  const read = await worker.prepare('read', { file_path: 'src/input.js' })
+  assert.equal(read.kind, 'dispatch')
+  const readWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(readWrite.kind, 'post-result')
+  assert.equal(readWrite.result.isError, true)
+  assert.match(readWrite.result.error.message, /read-only|read only|只读/i)
+
+  worker.setTasks([activeTask(worker.repoPath)])
+  const allowedWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(allowedWrite.kind, 'dispatch')
+  const outsideWrite = await worker.prepare('edit', { file_path: '../outside.js', old_string: 'a', new_string: 'b' })
+  assert.equal(outsideWrite.kind, 'post-result')
+  assert.equal(outsideWrite.result.isError, true)
+  assert.equal(worker.calls.length, 0, 'prepare denial must happen before any tool body is dispatched')
+})
+
+test('official ToolsService pipeline allows read-only scripts/search but rejects writes and unknown tools', async t => {
+  const readOnly = activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })
+  const worker = await setup(t, [readOnly])
+  for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob']) {
+    const prepared = await worker.prepare(name, { command: 'echo safe', pattern: 'x', path: '.' })
+    assert.equal(prepared.kind, 'dispatch', `${name} should be allowed for read-only empirical checks`)
+  }
+  for (const name of ['grep', 'glob', 'ops_grep', 'ops_glob']) {
+    const outside = await worker.prepare(name, { pattern: 'x', path: '../outside' })
+    assert.equal(outside.kind, 'post-result', `${name} must enforce the repo boundary`)
+    assert.match(outside.result.error.message, /outside repoPath|search path/)
+    const hidden = await worker.prepare(name, { pattern: 'x', path: '.git' })
+    assert.equal(hidden.kind, 'post-result', `${name} must not read .git`)
+  }
+  const ptc = await worker.prepare('run_code', { command: 'echo safe' })
+  assert.doesNotMatch(ptc.result?.error?.message || '', /session-collab write safety/i, 'PTC must not be denied by the write guard')
+  const deniedWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(deniedWrite.kind, 'post-result')
+  assert.equal(deniedWrite.result.isError, true)
+  for (const name of ['node', 'exec', 'unknown_tool']) {
+    const prepared = await worker.prepare(name, { command: 'echo unsafe' })
+    assert.equal(prepared.kind, 'post-result', `${name} must remain denied`)
+    assert.equal(prepared.result.isError, true)
+  }
+
+  worker.setTasks([activeTask(path.resolve('.write-safety-fixture'))])
+  const blockedWriteShell = await worker.prepare('bash', { command: 'echo unsafe' })
+  assert.equal(blockedWriteShell.kind, 'post-result', 'write tasks must not gain arbitrary shell access')
+  assert.equal(blockedWriteShell.result.isError, true)
+  assert.equal(worker.calls.length, 0)
+})
+
+test('fallback metadata on a generic task does not downgrade write access to read-only', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, {
+    taskKind: 'delegate', review: { fallbackStatus: 'stopped', fallbackReason: 'old generic fallback metadata' },
+  })])
+  const newGeneric = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(newGeneric.kind, 'dispatch')
+
+  worker.setTasks([activeTask(repoPath, { review: { fallbackStatus: 'stopped' } })])
+  const legacyGeneric = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(legacyGeneric.kind, 'dispatch')
+})
+
+test('delivery-unknown keeps write authorization while completed restores Host permissions', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { status: 'delivery-unknown' })])
+  assert.equal((await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })).kind, 'dispatch')
+
+  const staleWrite = await worker.prepare('write', { file_path: 'src/file.js', content: 'stale' })
+  assert.equal(staleWrite.kind, 'dispatch')
+  worker.setTasks([activeTask(repoPath, { status: 'completed' })])
+  const staleOutcome = await worker.pipeline.dispatch(staleWrite.exec)
+  assert.equal(staleOutcome.result.isError, true)
+  assert.match(staleOutcome.result.error.message, /authorization ended/)
+  assert.equal(worker.calls.length, 0)
+
+  assert.equal((await worker.prepare('read', { file_path: 'src/file.js' })).kind, 'dispatch')
+  assert.equal(worker.calls.length, 0)
+  await assert.rejects(
+    () => worker.root.waterfall('fs/write-intent', {
+      targetKey: 'opaque', displayPath: 'src/file.js', actualPath: path.join(worker.repoPath, 'src', 'file.js'),
+    }, staleWrite.exec, () => Promise.resolve(undefined)),
+    /task authorization ended/,
+  )
+})
+
+test('queued same-path write revalidates task authorization after the path lease is released', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  let entered = 0
+  const releases = []
+  const worker = await setup(t, [activeTask(repoPath)], {
+    onCall: async () => {
+      const index = releases.length
+      let release
+      releases.push({ promise: new Promise(resolve => { release = resolve }), resolve: () => release() })
+      entered += 1
+      await releases[index].promise
+      return { ok: true }
+    },
+  })
+  const first = await worker.prepare('write', { file_path: 'src/shared.js', content: '1' })
+  const second = await worker.prepare('write', { file_path: 'src/shared.js', content: '2' })
+  assert.equal(first.kind, 'dispatch')
+  assert.equal(second.kind, 'dispatch')
+  const firstDispatch = worker.pipeline.dispatch(first.exec)
+  for (let i = 0; i < 20 && releases.length < 1; i += 1) await new Promise(setImmediate)
+  const secondDispatch = worker.pipeline.dispatch(second.exec)
+  for (let i = 0; i < 5; i += 1) await new Promise(setImmediate)
+  assert.equal(entered, 1)
+  worker.setTasks([activeTask(repoPath, { status: 'completed' })])
+  releases[0].resolve()
+  const firstOutcome = await firstDispatch
+  assert.equal(firstOutcome.result.isError, false)
+  const secondOutcome = await secondDispatch
+  assert.equal(secondOutcome.result.isError, true)
+  assert.match(secondOutcome.result.error.message, /authorization ended|path lease|ended/)
+  assert.equal(entered, 1, 'the queued write must not enter its body after task completion')
+})
+
+test('unknown task state fails closed instead of restoring unrestricted tools', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
+  worker.setTasks(new Error('store unavailable'))
+  const failedRead = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(failedRead.kind, 'post-result')
+})
+
+test('tools/execute serializes writes to the same resolved path and releases after completion', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  let active = 0
+  let maxActive = 0
+  const releases = []
+  const worker = await setup(t, [activeTask(repoPath)], {
+    onCall: async () => {
+      const index = releases.length
+      let release
+      releases.push({ promise: new Promise(resolve => { release = resolve }), resolve: () => release() })
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await releases[index].promise
+      active -= 1
+      return { ok: true }
+    },
+  })
+  const first = await worker.prepare('write', { file_path: 'src/shared.js', content: '1' })
+  const second = await worker.prepare('write', { file_path: 'src/shared.js', content: '2' })
+  assert.equal(first.kind, 'dispatch')
+  assert.equal(second.kind, 'dispatch')
+  const firstDispatch = worker.pipeline.dispatch(first.exec)
+  for (let i = 0; i < 20 && releases.length < 1; i += 1) await new Promise(setImmediate)
+  const secondDispatch = worker.pipeline.dispatch(second.exec)
+  for (let i = 0; i < 5; i += 1) await new Promise(setImmediate)
+  assert.equal(releases.length, 1, 'second write must wait while first holds the same path lease')
+  assert.equal(maxActive, 1)
+  releases[0].resolve()
+  await firstDispatch
+  for (let i = 0; i < 20 && releases.length < 2; i += 1) await new Promise(setImmediate)
+  assert.equal(releases.length, 2)
+  releases[1].resolve()
+  const secondOutcome = await secondDispatch
+  assert.equal(secondOutcome.result.isError, false)
+  assert.equal(maxActive, 1)
+
+  const third = await worker.prepare('write', { file_path: 'src/other.js', content: '3' })
+  const fourth = await worker.prepare('write', { file_path: 'src/shared.js', content: '4' })
+  const thirdDispatch = worker.pipeline.dispatch(third.exec)
+  const fourthDispatch = worker.pipeline.dispatch(fourth.exec)
+  for (let i = 0; i < 20 && releases.length < 4; i += 1) await new Promise(setImmediate)
+  assert.equal(releases.length, 4, 'different paths can execute in parallel')
+  assert.equal(maxActive, 2)
+  releases[2].resolve()
+  releases[3].resolve()
+  await Promise.all([thirdDispatch, fourthDispatch])
+})
+
+test('filesystem intent hook checks the Host-resolved target and protected paths', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
+  const prepared = await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })
+  assert.equal(prepared.kind, 'dispatch')
+  const intent = (target, exec) => worker.root.waterfall('fs/write-intent', target, exec, () => Promise.resolve(undefined))
+  await assert.rejects(intent({ targetKey: 'opaque', displayPath: 'src/file.js', actualPath: path.join(worker.repoPath, 'outside', 'escape.js') }, prepared.exec))
+  await assert.rejects(intent({ targetKey: 'opaque', displayPath: 'src/file.js', actualPath: path.join(worker.repoPath, '.git', 'config') }, prepared.exec))
+  await assert.rejects(intent({ targetKey: 'opaque', displayPath: 'src/file.js', actualPath: path.join(worker.repoPath, 'package.json') }, prepared.exec))
+})
+
+test('dispose waits for an active target turn before removing its scoped write guard', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  let releaseIdle
+  const idle = new Promise(resolve => { releaseIdle = resolve })
+  worker.agent.status = 'running'
+  worker.agent.whenIdle = () => idle
+  let finished = false
+  const disposing = worker.dispose().then(() => { finished = true })
+  for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
+  assert.equal(finished, false, 'dispose must wait while the target turn is still active')
+  const guarded = await worker.prepare('write', { file_path: 'src/still-guarded.js', content: 'x' })
+  assert.equal(guarded.kind, 'post-result')
+  assert.equal(guarded.result.isError, true)
+  worker.agent.status = 'idle'
+  releaseIdle()
+  await disposing
+  assert.equal(finished, true)
+  const unguarded = await worker.prepare('write', { file_path: 'src/after-dispose.js', content: 'x' })
+  assert.equal(unguarded.kind, 'dispatch')
+})
+
+test('a late agent/created callback cannot reinstall its guard after dispose', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  let block = false
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const worker = await setup(t, [], {
+    onListTasks: async () => {
+      if (block) {
+        block = false
+        await gate
+      }
+    },
+  })
+  worker.setTasks([activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
+  block = true
+  worker.root.emit('agent/created', { agent: worker.agent })
+  for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
+  await worker.dispose()
+  release()
+  for (let i = 0; i < 20; i += 1) await new Promise(setImmediate)
+  const write = await worker.prepare('write', { file_path: 'src/late-callback.js', content: 'x' })
+  assert.equal(write.kind, 'dispatch', 'the old guard must not be installed after cleanup')
+})

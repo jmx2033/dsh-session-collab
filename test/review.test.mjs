@@ -1,0 +1,544 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { acquireReviewAgent, createReviewService } from '../review.js'
+import { loadSettings, resolveReviewStateFile } from '../settings.js'
+import { findGitRoot, resolveReviewWorkspace } from '../workspace.js'
+
+async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], globalEfforts = ['max', 'xhigh'] } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-review-contract-'))
+  const stateFile = path.join(root, 'state', 'tasks.json')
+  const defaultWorkspace = path.join(root, 'default-review')
+  const repository = path.join(root, 'source-repo')
+  await mkdir(path.join(repository, '.git'), { recursive: true })
+  await writeFile(path.join(repository, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  const sessionMap = new Map()
+  const workspaces = new Map()
+  let workspaceSequence = 0
+  let resolveCount = 0
+  let createCount = 0
+  let mintedCount = 0
+  const renames = []
+  const titles = new Map([['session-source', '方案评审']])
+  const registry = {
+    async resolveByPath(directory) {
+      const canonical = await realpath(directory)
+      return [...workspaces.values()].find(workspace => workspace.path === canonical)
+    },
+    async create(directory) {
+      const canonical = await realpath(directory)
+      const existing = [...workspaces.values()].find(workspace => workspace.path === canonical)
+      if (existing) return existing
+      const workspace = { id: `workspace-${++workspaceSequence}`, path: canonical, sessionIds: [] }
+      workspaces.set(workspace.id, workspace)
+      return workspace
+    },
+    get(id) { return workspaces.get(id) },
+    list() { return [...workspaces.values()] },
+  }
+  const presetService = {
+    async resolve(id) { return id === 'dsh-stack' ? { id } : { id, broken: 'missing' } },
+    composedPreset(agentCtx) { return agentCtx.preset },
+  }
+  function makeAgent(id, workspace, preset, cwd) {
+    let selection
+    const agentCtx = { preset }
+    return {
+      id,
+      ctx: agentCtx,
+      session: { header: { cwd: cwd || workspace?.path } },
+      followup() {},
+      model: {
+        current: () => selection && { ...selection },
+        select(value) { selection = { ...value } },
+      },
+      workspace,
+    }
+  }
+  const sessionController = {
+    async create({ sessionId, workspaceId, agentPreset, cwd }) {
+      createCount++
+      const workspace = workspaces.get(workspaceId)
+      if (workspaceId && !workspace) throw new Error('unknown workspace')
+      if (workspaceId && cwd) throw new Error('workspaceId and cwd cannot be supplied together')
+      const id = sessionMap.has(sessionId) ? `session-minted-${++mintedCount}` : sessionId
+      const agent = makeAgent(id, workspace, agentPreset, cwd)
+      sessionMap.set(id, agent)
+      workspace?.sessionIds.push(id)
+      return { sessionId: id, agentPreset }
+    },
+    async resolveAgent(id) {
+      resolveCount++
+      const agent = sessionMap.get(id)
+      return agent ? { agent } : { error: { code: 'session/not-found', message: `unknown session ${id}` } }
+    },
+    async list(_request, signal) {
+      signal?.throwIfAborted?.()
+      const ids = new Set(['session-source', ...sessionMap.keys(), ...titles.keys()])
+      return { items: [...ids].map(sessionId => ({ sessionId, projections: { values: { title: titles.get(sessionId) ?? null } } })) }
+    },
+    async rename(request) {
+      renames.push({ ...request })
+      titles.set(request.sessionId, request.title)
+      return { sessionId: request.sessionId, title: request.title, seq: 1 }
+    },
+  }
+  const modelRows = new Map()
+  for (const provider of astraProviders) {
+    modelRows.set(provider, [{ id: 'gpt-6.3-astra', name: 'Astra' }, { id: 'gpt-6.1-sol', name: 'Sol' }])
+  }
+  const llm = {
+    listProviders: () => [...modelRows.keys()].map(id => ({ id, name: id })),
+    async listModels(provider) { return modelRows.get(provider) || [] },
+    async resolveModelInfo(provider, model) {
+      if (!modelRows.get(provider)?.some(row => row.id === model)) throw new Error('model unavailable')
+      return { reasoning: { efforts: globalEfforts.map(id => ({ id })) } }
+    },
+    async resolveCallConfig(config) {
+      if (!modelRows.get(config.provider)?.some(row => row.id === config.model)) throw new Error('model unavailable')
+      if (!globalEfforts.includes(config.reasoningEffort)) throw new Error('reasoning effort unavailable')
+      return { ...config }
+    },
+  }
+  const ctx = {
+    get(name) {
+      return ({ llm, agentPresets: presetService, workspaceRegistry: registry, sessionController })[name]
+    },
+  }
+  const exec = {
+    agent: {
+      id: 'session-source',
+      session: { header: { cwd: repository } },
+      model: { current: () => ({ provider: 'source-provider', model: 'source-model' }) },
+    },
+  }
+  const config = { stateFile, reviewSettings: { defaultWorkspace } }
+  const delegateCalls = []
+  const service = {
+    tools: {
+      async delegate(args, _exec, review) {
+        delegateCalls.push({ args, review })
+        return { taskId: 'task-1', status: 'queued', duplicateRequest: false }
+      },
+    },
+  }
+  return {
+    root, config, ctx, exec, llm, registry, sessionController, sessionMap, workspaces, modelRows,
+    repository, defaultWorkspace, delegateCalls, renames, titles,
+    service,
+    get resolveCount() { return resolveCount },
+    get createCount() { return createCount },
+    get mintedCount() { return mintedCount },
+    createService: archiver => createReviewService(ctx, config, service, archiver),
+    dispose: () => rm(root, { recursive: true, force: true }),
+  }
+}
+
+test('settings persist in the plugin state file and return the live model catalog', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const initial = await reviews.getSettings()
+  assert.equal(initial.settings.defaultWorkspace, f.defaultWorkspace)
+  assert.deepEqual(initial.providers[0].models.map(row => row.id), ['gpt-6.3-astra', 'gpt-6.1-sol'])
+  const updated = await reviews.updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra', maxConcurrent: 3 })
+  assert.equal(updated.settings.maxConcurrent, 3)
+  assert.equal((await loadSettings(f.config)).reviewModel, 'gpt-6.3-astra')
+  assert.equal(resolveReviewStateFile(f.config), path.join(path.dirname(f.config.stateFile), 'reviews.json'))
+  for (const value of [9, Number.MAX_SAFE_INTEGER, 0]) {
+    assert.equal((await reviews.updateSettings({ maxConcurrent: value })).settings.maxConcurrent, value)
+  }
+  for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(() => reviews.updateSettings({ maxConcurrent: value }), /non-negative safe integer/)
+  }
+})
+
+test('review workspace follows source membership while explicit code paths stay independent', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const explicit = path.join(f.root, 'explicit')
+  await mkdir(explicit)
+  const codeWorkspace = await f.registry.create(explicit)
+  const explicitResult = await resolveReviewWorkspace(f.ctx, { repoPath: explicit, sourceSessionId: f.exec.agent.id }, {
+    defaultWorkspace: f.defaultWorkspace, smartWorkspace: true,
+  }, f.exec)
+  assert.equal(explicitResult.workspace, sourceWorkspace.path)
+  assert.equal(explicitResult.workspaceId, sourceWorkspace.id)
+  assert.notEqual(explicitResult.workspaceId, codeWorkspace.id)
+  assert.equal(explicitResult.repoPath, await realpath(explicit))
+  const smartResult = await resolveReviewWorkspace(f.ctx, { sourceSessionId: f.exec.agent.id }, {
+    defaultWorkspace: f.defaultWorkspace, smartWorkspace: true,
+  }, f.exec)
+  assert.equal(smartResult.workspaceId, sourceWorkspace.id)
+  assert.equal(smartResult.repoPath, await realpath(f.repository))
+  assert.equal(await findGitRoot(path.join(f.repository, '.git')), await realpath(f.repository))
+
+  const shared = path.join(f.root, 'shared-non-git')
+  await mkdir(shared)
+  f.exec.agent.session.header.cwd = shared
+  sourceWorkspace.sessionIds.length = 0
+  const sharedWorkspace = await f.registry.create(shared)
+  sharedWorkspace.sessionIds.push(f.exec.agent.id)
+  const nonGit = await resolveReviewWorkspace(f.ctx, { sourceSessionId: f.exec.agent.id }, {
+    defaultWorkspace: f.defaultWorkspace, smartWorkspace: true,
+  }, f.exec)
+  assert.equal(nonGit.workspace, await realpath(shared))
+  assert.equal(nonGit.workspaceId, sharedWorkspace.id)
+})
+
+test('explicit code directory cannot move a new reviewer out of its source workspace', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const code = path.join(f.root, 'another-workspace')
+  await mkdir(code)
+  const codeWorkspace = await f.registry.create(code)
+  const receipt = await f.createService().create({ sourceSessionId: f.exec.agent.id, repoPath: code, task: 'Review independent code', acceptance: 'Keep source membership', requestId: 'membership-vs-code' }, f.exec)
+  const agent = f.sessionMap.get(f.delegateCalls[0].args.targetSessionId)
+  assert.equal(agent.workspace.id, sourceWorkspace.id)
+  assert.notEqual(agent.workspace.id, codeWorkspace.id)
+  assert.equal(receipt.review.workspaceId, sourceWorkspace.id)
+  assert.equal(receipt.repoPath, await realpath(code))
+  assert.equal(f.delegateCalls[0].args.repoPath, await realpath(code))
+  assert.equal(agent.session.header.cwd, sourceWorkspace.path)
+})
+
+test('unassigned source keeps an unassigned reviewer even when its cwd matches a registered workspace', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const workspace = await f.registry.create(f.repository)
+  const receipt = await f.createService().create({ sourceSessionId: f.exec.agent.id, task: 'Keep unassigned identity', acceptance: 'No silent workspace attachment', requestId: 'unassigned-source' }, f.exec)
+  const agent = f.sessionMap.get(f.delegateCalls[0].args.targetSessionId)
+  assert.equal(receipt.review.workspaceId, null)
+  assert.equal(agent.workspace, undefined)
+  assert.equal(agent.session.header.cwd, await realpath(f.repository))
+  assert.deepEqual(workspace.sessionIds, [])
+})
+
+test('effective working directory and cold projection stay independent of source membership', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const owner = await f.registry.create(f.repository)
+  owner.sessionIds.push(f.exec.agent.id)
+  const code = path.join(f.root, 'effective-code')
+  await mkdir(code)
+  const get = f.ctx.get.bind(f.ctx)
+  f.ctx.get = name => name === 'workingDirectory' ? { get: () => code } : name === 'agents' ? { get: () => f.exec.agent } : get(name)
+  const live = await resolveReviewWorkspace(f.ctx, {}, { defaultWorkspace: f.defaultWorkspace, smartWorkspace: true }, f.exec)
+  assert.equal(live.workspaceId, owner.id)
+  assert.equal(live.repoPath, await realpath(code))
+  let disposed = false
+  f.ctx.get = name => name === 'workingDirectory' ? { get: session => session.header.cwd } : name === 'agents' ? { get: () => undefined } : name === 'sessionQuery' ? { async observeSession() { return { header: { cwd: f.repository }, projections: { values: { workingDirectory: code } }, [Symbol.dispose]() { disposed = true } } } } : get(name)
+  const cold = await resolveReviewWorkspace(f.ctx, {}, { defaultWorkspace: f.defaultWorkspace, smartWorkspace: true }, { agent: { id: f.exec.agent.id, session: { header: { cwd: f.repository } } } })
+  assert.equal(cold.workspaceId, owner.id)
+  assert.equal(cold.repoPath, await realpath(code))
+  assert.equal(disposed, true)
+})
+
+test('review creation mounts dsh-stack and the selected max-depth Astra model before delegation; requestId survives recreation', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  assert.equal(f.sessionMap.size, 0)
+  const reviews = f.createService()
+  const args = {
+    sourceSessionId: f.exec.agent.id,
+    task: '检查缓存读写边界',
+    acceptance: '给出可复现问题和验证命令',
+    requestId: 'req-review-1',
+  }
+  const receipt = await reviews.create(args, f.exec)
+  assert.equal(receipt.taskId, 'task-1')
+  assert.equal(receipt.review.preset, 'dsh-stack')
+  assert.equal(receipt.review.model, 'gpt-6.3-astra')
+  assert.equal(receipt.review.reasoningEffort, 'max')
+  assert.equal(receipt.review.provider, 'xingchiapi-me')
+  assert.deepEqual(receipt.review.fallbackRoutes[0], {
+    provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'max',
+  })
+  const agent = f.sessionMap.get(receipt.reviewSessionId || f.delegateCalls[0].args.targetSessionId)
+  assert.equal(agent.ctx.preset, 'dsh-stack')
+  assert.equal(agent.workspace.id, sourceWorkspace.id)
+  assert.equal(f.renames.length, 1)
+  assert.equal(f.renames[0].sessionId, agent.id)
+  assert.equal(f.renames[0].title, '审查：方案评审')
+  assert.equal(f.workspaces.get(sourceWorkspace.id).sessionIds.includes(agent.id), true)
+  assert.equal(f.delegateCalls[0].args.repoPath, sourceWorkspace.path)
+  assert.deepEqual(agent.model.current(), {
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  })
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].review.reasoningEffort, 'max')
+
+  const repeated = await f.createService().create(args, f.exec)
+  assert.equal(repeated.duplicateRequest, true)
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.renames.length, 1)
+  f.titles.delete(agent.id)
+  const backfilled = await reviews.backfillReviewTitles()
+  assert.deepEqual(backfilled, { renamed: 1, failed: 0 })
+  assert.equal(f.renames.at(-1).title, '审查：方案评审')
+  assert.ok(f.resolveCount > 0)
+})
+
+test('a new review conversation immediately archives the requester previous review conversation', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const archived = []
+  const archiver = {
+    async registerCreatedCandidate() { return true },
+    async confirmCreatedCandidate() { return true },
+    discardCreatedCandidate() {},
+    async restore() {},
+    async archiveNow(sessionId) { archived.push(sessionId); return { archived: [sessionId], skipped: [], scheduled: [], errors: [] } },
+  }
+  const reviews = f.createService(archiver)
+  const first = await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '首次审查', acceptance: '检查新开审查场景', requestId: 'req-new-target-1',
+  }, f.exec)
+  const firstTarget = f.delegateCalls[0].args.targetSessionId
+  assert.equal(first.taskId, 'task-1')
+  await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '再次审查', acceptance: '应归档上一审查对话', requestId: 'req-new-target-2',
+  }, f.exec)
+  assert.equal(f.delegateCalls.length, 2)
+  assert.notEqual(f.delegateCalls[1].args.targetSessionId, firstTarget)
+  assert.deepEqual(archived, [firstTarget])
+})
+
+test('review waits for observer readiness before creating and confirms the candidate before a read-only delegation', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const order = []
+  const create = f.sessionController.create.bind(f.sessionController)
+  f.sessionController.create = async options => {
+    order.push('host-create')
+    return create(options)
+  }
+  const archiver = {
+    async registerCreatedCandidate(sessionId) { order.push(`observer-ready:${sessionId}`); return true },
+    async confirmCreatedCandidate(sessionId) { order.push(`candidate-confirmed:${sessionId}`); return true },
+    discardCreatedCandidate(sessionId) { order.push(`candidate-discarded:${sessionId}`) },
+    async restore() { throw new Error('new review must not restore an existing target') },
+  }
+  const reviews = f.createService(archiver)
+  const receipt = await reviews.create({
+    sourceSessionId: f.exec.agent.id,
+    task: '观察者必须先就绪',
+    acceptance: '创建前等待ready，成功后确认candidate',
+    requestId: 'req-observer-before-create',
+  }, f.exec)
+  const sessionId = f.delegateCalls[0].args.targetSessionId
+  assert.deepEqual(order, [`observer-ready:${sessionId}`, 'host-create', `candidate-confirmed:${sessionId}`])
+  assert.equal(receipt.taskId, 'task-1')
+  assert.equal(f.delegateCalls[0].args.accessMode, 'read')
+  assert.deepEqual(f.delegateCalls[0].args.writeScopes, [])
+})
+
+test('review does not create an automatic target when the observer never reaches ready', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService({
+    async registerCreatedCandidate() { return false },
+    async confirmCreatedCandidate() { return true },
+    async discardCreatedCandidate() {},
+  })
+  await assert.rejects(() => reviews.create({
+    sourceSessionId: f.exec.agent.id,
+    task: 'observer未就绪',
+    acceptance: '不能创建未受观察的目标',
+    requestId: 'req-observer-not-ready',
+  }, f.exec), /observer.*ready/i)
+  assert.equal(f.createCount, 0)
+  assert.equal(f.delegateCalls.length, 0)
+})
+
+test('duplicate review awaits controlled restore and aborts the duplicate result if restore fails', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const args = {
+    sourceSessionId: f.exec.agent.id,
+    task: '恢复归档review',
+    acceptance: '只在目标恢复后返回原委派',
+    requestId: 'req-restore-before-return',
+  }
+  const first = await f.createService().create(args, f.exec)
+  const sessionId = f.delegateCalls[0].args.targetSessionId
+  const createCount = f.createCount
+  const restoreCalls = []
+  const restored = await f.createService({
+    async restore(id) { restoreCalls.push(id); return { sessionId: id, restored: true } },
+  }).create(args, f.exec)
+  assert.equal(restored.duplicateRequest, true)
+  assert.deepEqual(restoreCalls, [sessionId])
+  assert.equal(f.createCount, createCount)
+  assert.equal(f.delegateCalls.length, 1)
+
+  await assert.rejects(() => f.createService({
+    async restore(id) { restoreCalls.push(id); throw new Error(`restore denied for ${id}`) },
+  }).create(args, f.exec), /restore denied/)
+  assert.equal(f.createCount, createCount)
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(first.taskId, 'task-1')
+})
+
+test('unavailable primary Astra route selects another catalogued Astra provider before Sol', async t => {
+  const f = await fixture({ astraProviders: ['xingchiapi-me'] })
+  t.after(f.dispose)
+  await f.createService().updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra' })
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id,
+    task: '检查部署默认值',
+    acceptance: '提供模型与供应商证据',
+    requestId: 'req-review-fallback',
+  }, f.exec)
+  assert.equal(receipt.review.provider, 'xingchiapi-me')
+  assert.equal(receipt.review.model, 'gpt-6.3-astra')
+  assert.match(receipt.review.fallbackReason, /创建前切换/)
+  assert.deepEqual(receipt.review.fallbackRoutes, [])
+})
+
+test('review fallback pool follows the explicit numbered order and adds omniai-me', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'xingchiapi', 'omniai', 'omniai-me', 'jarvisai', 'jarvisai-me'] })
+  t.after(f.dispose)
+  f.modelRows.get('xingchiapi').push({ id: 'gpt-6.2-sol', name: 'Sol 6.2' })
+  const reviews = f.createService()
+  await reviews.updateSettings({ reviewProvider: 'xingchiapi-me', reviewModel: 'gpt-6.3-astra' })
+  const receipt = await reviews.create({ task: 'All approved routes', acceptance: 'No unrelated routes', requestId: 'eleven-routes' }, f.exec)
+  const all = [receipt.review, ...receipt.review.fallbackRoutes]
+  assert.deepEqual(all.map(row => `${row.provider}/${row.model}`), [
+    'xingchiapi-me/gpt-6.3-astra',
+    'omniai-me/gpt-6.3-astra', 'xingchiapi/gpt-6.3-astra', 'omniai/gpt-6.3-astra', 'xingchiapi/gpt-6.2-sol',
+    'openminds-me/gpt-6.1-sol', 'openminds/gpt-6.1-sol', 'jarvisai/gpt-6.1-sol',
+    'openminds-me/gpt-6.3-astra', 'jarvisai-me/gpt-6.3-astra', 'jarvisai/gpt-6.3-astra',
+  ])
+  assert.equal(all.some(row => row.provider === 'openminds' && row.model === 'gpt-6.3-astra'), false)
+  assert.equal(new Set(all.map(row => `${row.provider}/${row.model}/${row.reasoningEffort}`)).size, 11)
+  assert.ok(all.every(row => row.reasoningEffort === 'max'))
+})
+
+test('refreshReviewRoutes keeps the legacy primary and rebuilds the explicit fallback order', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'xingchiapi', 'omniai', 'omniai-me', 'jarvisai', 'jarvisai-me'] })
+  t.after(f.dispose)
+  f.modelRows.get('xingchiapi').push({ id: 'gpt-6.2-sol', name: 'Sol 6.2' })
+  const refreshed = await f.createService().refreshReviewRoutes({
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  })
+  assert.deepEqual(refreshed.fallbackRoutes.map(row => `${row.provider}/${row.model}`), [
+    'omniai-me/gpt-6.3-astra', 'xingchiapi/gpt-6.3-astra', 'omniai/gpt-6.3-astra', 'xingchiapi/gpt-6.2-sol',
+    'openminds-me/gpt-6.1-sol', 'openminds/gpt-6.1-sol', 'jarvisai/gpt-6.1-sol',
+    'openminds-me/gpt-6.3-astra', 'jarvisai-me/gpt-6.3-astra', 'jarvisai/gpt-6.3-astra',
+  ])
+})
+
+test('custom routePool setting overrides fallback order for new and legacy reviews', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'omniai', 'jarvisai'] })
+  t.after(f.dispose)
+  await f.createService().updateSettings({
+    reviewProvider: 'xingchiapi-me', reviewModel: 'gpt-6.3-astra',
+    routePool: ['openminds-me/gpt-6.1-sol', 'missing/model', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.3-astra', 'openminds/gpt-6.1-sol'],
+  })
+  const receipt = await f.createService().create({ task: 'Custom pool', acceptance: 'Follow configured pool', requestId: 'custom-pool' }, f.exec)
+  assert.deepEqual(receipt.review.fallbackRoutes.map(row => `${row.provider}/${row.model}`), [
+    'openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.3-astra', 'openminds/gpt-6.1-sol',
+  ])
+  const refreshed = await f.createService().refreshReviewRoutes({
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  })
+  assert.deepEqual(refreshed.fallbackRoutes.map(row => `${row.provider}/${row.model}`), [
+    'openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.3-astra', 'openminds/gpt-6.1-sol',
+  ])
+})
+
+test('candidate pool omits unavailable and unsupported-depth routes and fails when exhausted', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'omniai'] })
+  t.after(f.dispose)
+  const resolveInfo = f.llm.resolveModelInfo
+  f.llm.resolveModelInfo = async (provider, model) => provider === 'omniai' ? { reasoning: { efforts: [{ id: 'high' }] } } : resolveInfo(provider, model)
+  const receipt = await f.createService().create({ task: 'Available routes only', acceptance: 'No low-depth fallback', requestId: 'partial-pool' }, f.exec)
+  assert.ok(receipt.review.fallbackRoutes.every(row => row.provider !== 'omniai' && row.provider !== 'xingchiapi'))
+  f.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'high' }] } })
+  await assert.rejects(() => f.createService().create({ task: 'No routes', acceptance: 'Fail closed', requestId: 'exhausted-pool' }, f.exec), /max\/xhigh/)
+})
+
+test('review retry reuses the reserved Session and recovers the delegated receipt before creating again', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const args = { sourceSessionId: f.exec.agent.id, task: '重启恢复', acceptance: '返回原委派', requestId: 'req-recover-receipt' }
+  const stateFile = path.join(path.dirname(f.config.stateFile), 'reviews.json')
+  const first = await reviews.create(args, f.exec)
+  const firstSessionId = f.delegateCalls[0].args.targetSessionId
+  const { readFile: readState, writeFile: writeState } = await import('node:fs/promises')
+  const state = JSON.parse(await readState(stateFile, 'utf8'))
+  const record = state.requests.find(row => row.requestId === args.requestId)
+  record.status = 'delegating'
+  delete record.receipt
+  await writeState(stateFile, JSON.stringify(state))
+  f.delegateCalls.length = 0
+
+  const recovered = await reviews.create(args, f.exec)
+  assert.equal(recovered.taskId, first.taskId)
+  assert.equal(f.createCount, 1)
+  assert.equal(f.mintedCount, 0)
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].args.targetSessionId, firstSessionId)
+  assert.equal(f.delegateCalls[0].args.requestId, args.requestId)
+})
+
+test('review recovery restores the persisted model route when the live selection drifted', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id,
+    task: '验证模型路由恢复',
+    acceptance: '恢复时自动重选并验证持久化路由',
+    requestId: 'req-review-route-heal',
+  }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  const agent = f.sessionMap.get(id)
+  agent.model.select({ provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
+  assert.notDeepEqual(agent.model.current(), {
+    provider: receipt.review.provider,
+    model: receipt.review.model,
+    reasoningEffort: receipt.review.reasoningEffort,
+  })
+  assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
+  assert.deepEqual(agent.model.current(), {
+    provider: receipt.review.provider,
+    model: receipt.review.model,
+    reasoningEffort: receipt.review.reasoningEffort,
+  })
+})
+
+test('review rejects a sessionController resolveAgent error result', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  f.sessionController.resolveAgent = async () => ({ error: { code: 'session/not-found', message: 'missing' } })
+  await assert.rejects(() => f.createService().create({sourceSessionId:f.exec.agent.id,task:'x',acceptance:'y',requestId:'missing'},f.exec), /missing/)
+})
+
+test('review recovery rejects a live agent whose preset or model no longer matches persisted review', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id,
+    task: '验证会话恢复',
+    acceptance: '确认恢复后模型一致',
+    requestId: 'req-review-recovery',
+  }, f.exec)
+  const id = f.delegateCalls[0].args.targetSessionId
+  assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), f.sessionMap.get(id))
+  f.sessionMap.get(id).ctx.preset = 'standard'
+  await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /not physically mounted/)
+})

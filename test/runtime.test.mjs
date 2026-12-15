@@ -1,0 +1,1213 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { apply, inject } from '../index.js'
+
+async function setup(t, maxConcurrent = 2) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-runtime-'))
+  const repo = path.join(root, 'repo')
+  await mkdir(repo)
+  await mkdir(path.join(repo, '.git'))
+
+  const messages = new Map()
+  const live = new Map()
+  const resumes = []
+  const disposed = []
+  let pluginCleanup
+  const tools = new Map()
+  const routes = new Map()
+  const listeners = new Map()
+  const warnings = []
+  const emit = (name, data) => { for (const listener of listeners.get(name) || []) listener(data) }
+  const query = {
+    async readSession(id) {
+      return { events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] }
+    },
+  }
+  const agent = (id) => {
+    if (!messages.has(id)) messages.set(id, [])
+    return {
+      id,
+      ctx: { tools: { guard() { return () => {} } } },
+      followup(message) { messages.get(id).push(message) },
+    }
+  }
+  live.set('session-requester', agent('session-requester'))
+  const agents = {
+    get(id) { return live.get(id) },
+    async resume(options) {
+      resumes.push(options)
+      const resumed = agent(options.resumeSessionId)
+      live.set(options.resumeSessionId, resumed)
+      return {
+        agent: resumed,
+        async dispose() {
+          await Promise.resolve()
+          disposed.push(options.resumeSessionId)
+          live.delete(options.resumeSessionId)
+        },
+      }
+    },
+  }
+  const archivedSessionIds = []
+  const ctx = {
+    connection: { fetch: { register(route) { routes.set(route.path, route); return async () => routes.delete(route.path) } } },
+    tools: { register(definition) { tools.set(definition.name, definition) } },
+    get(key) {
+      return key === 'agents' ? agents : key === 'sessionQuery' ? query
+        : key === 'workspaceRegistry' ? { archivedSessionIds } : undefined
+    },
+    inject(keys, callback) { if (keys.includes('sessionQuery')) callback({ sessionQuery: query }) },
+    effect(register) { pluginCleanup = register() },
+    logger: { warn(message) { warnings.push(message) }, error() {} },
+    on(name, listener) { const set = listeners.get(name) || new Set(); listeners.set(name, set); set.add(listener); return () => set.delete(listener) },
+  }
+  const stateFile = path.join(root, 'tasks.json')
+  const service = apply(ctx, { stateFile, reviewSettings: { maxConcurrent } })
+  await service.ready
+  const guardedAgents = []
+  const realInstaller = service.getWriteSafetyInstaller()
+  const writeSafetyInstaller = Object.assign(async () => { await realInstaller?.() }, {
+    async ensureAgent(target) {
+      assert.ok(target?.ctx?.tools?.guard, 'target Agent must expose its scoped tools.guard context')
+      guardedAgents.push(target.id)
+    },
+  })
+  service.setWriteSafetyInstaller(writeSafetyInstaller)
+  t.after(async () => {
+    await service.dispose()
+    await rm(root, { recursive: true, force: true })
+  })
+  const requesterExec = { agent: { id: 'session-requester', session: { header: { cwd: repo } } } }
+  const targetExec = { agent: { id: 'session-worker', session: { header: { cwd: repo } } } }
+  return { service, tools, routes, messages, live, resumes, repo, requesterExec, targetExec, agents, query, emit, listeners, ctx, stateFile, guardedAgents, writeSafetyInstaller, warnings }
+}
+
+const delegateArgs = (repoPath, task, requestId) => ({
+  targetSessionId: 'session-worker',
+  repoPath,
+  task,
+  acceptance: 'The change is complete and checked.',
+  ...(requestId ? { requestId } : {}),
+})
+
+test('registers the seven collaboration tools without webServer injection', async t => {
+  const { tools, routes } = await setup(t)
+  assert.deepEqual(inject, ['tools', 'connection'])
+  assert.deepEqual([...routes.keys()].sort(), [
+    '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
+    '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action',
+  ])
+  assert.deepEqual([...tools.keys()], [
+    'collab_delegate',
+    'collab_status',
+    'collab_finish',
+    'collab_cancel',
+    'collab_recover',
+    'collab_progress',
+    'collab_review',
+  ])
+})
+
+test('same-target tasks are dispatched one at a time and completion wakes the requester', async (t) => {
+  const { service, messages, repo, requesterExec, targetExec } = await setup(t)
+  const first = await service.tools.delegate(delegateArgs(repo, 'first'), requesterExec)
+  const second = await service.tools.delegate(delegateArgs(repo, 'second'), requesterExec)
+  assert.equal(first.status, 'dispatched')
+  assert.equal(second.status, 'queued')
+  assert.equal(messages.get('session-worker').length, 1)
+  assert.ok(messages.get('session-worker')[0].content[0].text.includes(first.taskId))
+
+  await assert.rejects(
+    () => service.tools.finish({ taskId: first.taskId, summary: 'wrong actor' }, { agent: { id: 'session-other' } }),
+    /only the assigned collaborator session/,
+  )
+  const result = await service.tools.finish({
+    taskId: first.taskId,
+    summary: 'first complete',
+    changedFiles: ['src/a.js'],
+    openIssues: [],
+  }, targetExec)
+  assert.equal(result.status, 'completed')
+  assert.equal(messages.get('session-requester').length, 1)
+  assert.ok(messages.get('session-requester')[0].content[0].text.includes('first complete'))
+  assert.equal((await service.tools.status({ taskId: second.taskId }, requesterExec)).tasks[0].status, 'dispatched')
+  assert.equal(messages.get('session-worker').length, 2)
+})
+
+test('delegate delivery preserves the requested repository subdirectory in storage and prompt', async t => {
+  const { service, messages, repo, requesterExec } = await setup(t)
+  const source = path.join(repo, 'src')
+  await mkdir(source)
+
+  const receipt = await service.tools.delegate(delegateArgs(source, 'inspect this subdirectory'), requesterExec)
+  const saved = (await service.store.list()).find(row => row.id === receipt.taskId)
+  const status = await service.tools.status({ taskId: receipt.taskId }, requesterExec)
+  const prompt = messages.get('session-worker')[0].content[0].text
+
+  assert.equal(receipt.repoPath, source)
+  assert.equal(saved.repoPath, source)
+  assert.equal(saved.accessMode, 'read')
+  assert.deepEqual(saved.writeScopes, [])
+  assert.equal(status.tasks[0].accessMode, 'read')
+  assert.deepEqual(status.tasks[0].writeScopes, [])
+  assert.ok(prompt.includes(`仓库：${source}`))
+  assert.ok(prompt.includes('访问模式：只读'))
+  assert.match(prompt, /working_directory.*当前执行目录切到上面指定的代码仓库/)
+})
+
+test('delegate normalizes and exposes an explicit write scope before guarded delivery', async t => {
+  const { service, repo, requesterExec, messages, guardedAgents, live } = await setup(t)
+  messages.set('session-worker', [])
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup(message) {
+      assert.ok(guardedAgents.includes('session-worker'), 'write safety must be ensured before followup')
+      messages.get('session-worker').push(message)
+    },
+  })
+
+  const receipt = await service.tools.delegate({
+    ...delegateArgs(repo, 'edit only allowed files', 'stable-write-key'),
+    accessMode: 'write',
+    writeScopes: ['z.js', 'src\\lib', 'src/lib'],
+  }, requesterExec)
+  const duplicate = await service.tools.delegate({
+    ...delegateArgs(repo, 'edit only allowed files', 'stable-write-key'),
+    accessMode: 'write',
+    writeScopes: ['src/lib', 'z.js'],
+  }, requesterExec)
+  const saved = await service.getTask(receipt.taskId)
+  const status = await service.tools.status({ taskId: receipt.taskId }, requesterExec)
+  const prompt = messages.get('session-worker')[0].content[0].text
+
+  assert.equal(receipt.status, 'dispatched')
+  assert.equal(duplicate.taskId, receipt.taskId)
+  assert.equal(duplicate.duplicateRequest, true)
+  assert.equal(saved.accessMode, 'write')
+  assert.deepEqual(saved.writeScopes, ['src/lib', 'z.js'])
+  assert.equal(messages.get('session-worker').length, 1)
+  assert.equal(status.tasks[0].accessMode, 'write')
+  assert.deepEqual(status.tasks[0].writeScopes, ['src/lib', 'z.js'])
+  assert.match(prompt, /访问模式：范围内可写/)
+  assert.ok(prompt.includes('写入范围：src/lib、z.js'))
+})
+
+test('invalid write access is rejected before task creation', async t => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  await assert.rejects(() => service.tools.delegate({
+    ...delegateArgs(repo, 'write without scope'), accessMode: 'write', writeScopes: [],
+  }, requesterExec), /write access requires at least one scope/)
+  assert.deepEqual(await service.listTasks(), [])
+  assert.equal(messages.get('session-worker')?.length || 0, 0)
+})
+
+test('inactive target resumes with its own saved model and receives a valid user message', async (t) => {
+  const { service, resumes, messages, repo, requesterExec } = await setup(t)
+  await service.tools.delegate(delegateArgs(repo, 'resume target'), requesterExec)
+  assert.deepEqual(resumes[0], {
+    resumeSessionId: 'session-worker',
+    agentOptions: { provider: 'test-provider', model: 'model-session-worker' },
+  })
+  const message = messages.get('session-worker')[0]
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'agent-message')
+  assert.equal(message.source.form, 'relay')
+  assert.equal(message.source.senderSessionId, 'session-requester')
+  assert.equal(typeof message.id, 'string')
+})
+
+test('cold target resume preserves its saved reasoning effort without preset or workspace overrides', async t => {
+  const { service, query, resumes, repo, requesterExec } = await setup(t)
+  query.readSession = async id => ({ events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}`, reasoningEffort: 'xhigh' } }] })
+  await service.tools.delegate(delegateArgs(repo, 'preserve target depth'), requesterExec)
+  assert.deepEqual(resumes, [{ resumeSessionId: 'session-worker', agentOptions: { provider: 'test-provider', model: 'model-session-worker', reasoningEffort: 'xhigh' } }])
+})
+
+test('unknown delivery holds only its target lock until safe manual recovery', async t => {
+  const { service, messages, repo, requesterExec } = await setup(t)
+  const archiveEvents = []
+  service.setArchiveLifecycleListener({
+    async onTaskCancelled(sessionId, taskId) {
+      archiveEvents.push({ sessionId, taskId, status: (await service.getTask(taskId))?.status })
+    },
+  })
+  const first = await service.tools.delegate(delegateArgs(repo, 'possibly running'), requesterExec)
+  const second = await service.tools.delegate(delegateArgs(repo, 'same target must wait'), requesterExec)
+  const independent = await service.tools.delegate({
+    ...delegateArgs(repo, 'different target proceeds'),
+    targetSessionId: 'session-unknown-independent',
+  }, requesterExec)
+  const target = (await service.store.list()).find(row => row.id === first.taskId)
+  await service.store.update(first.taskId, { status: 'delivery-unknown', deliveryError: 'simulated restart' })
+  assert.equal((await service.tools.status({ taskId: second.taskId }, requesterExec)).tasks[0].status, 'queued')
+  assert.equal(independent.status, 'dispatched')
+  await assert.rejects(
+    () => service.tools.recover({ taskId: first.taskId, action: 'retry' }, requesterExec),
+    /confirmedSafe=true/,
+  )
+  await service.tools.recover({ taskId: first.taskId, action: 'abandon', confirmedSafe: true }, requesterExec)
+  assert.deepEqual(archiveEvents, [{ sessionId: 'session-worker', taskId: first.taskId, status: 'cancelled' }])
+  assert.equal((await service.tools.status({ taskId: second.taskId }, requesterExec)).tasks[0].status, 'dispatched')
+  assert.equal(messages.get('session-worker').length, 2)
+  assert.equal(messages.get('session-unknown-independent').length, 1)
+  assert.ok(target)
+})
+
+test('overlapping write scopes do not gate different targets', async t => {
+  const { service, repo, requesterExec } = await setup(t, 1)
+  await service.ready
+  service.setMaxConcurrent(1)
+  const common = { ...delegateArgs(repo, 'edit shared area'), accessMode: 'write', writeScopes: ['src'] }
+  const first = await service.tools.delegate(common, requesterExec)
+  const second = await service.tools.delegate({
+    ...common,
+    targetSessionId: 'session-scope-independent',
+    task: 'inspect the same authorized area independently',
+  }, requesterExec)
+
+  assert.equal(first.status, 'dispatched')
+  assert.equal(second.status, 'dispatched')
+  assert.equal((await service.getTask(first.taskId)).status, 'dispatched')
+})
+
+test('a slow delivery to one target does not block another target in the same repository', { timeout: 3000 }, async t => {
+  const { service, repo, requesterExec, messages, live } = await setup(t, 1)
+  await service.ready
+  messages.set('session-worker', [])
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    async followup(message) {
+      messages.get('session-worker').push(message)
+      entered.resolve()
+      await release.promise
+    },
+  })
+
+  const firstPromise = service.tools.delegate(delegateArgs(repo, 'hold first followup'), requesterExec)
+  await entered.promise
+  let secondPromise
+  try {
+    secondPromise = service.tools.delegate({
+      ...delegateArgs(repo, 'send while first is pending'),
+      targetSessionId: 'session-slow-independent',
+    }, requesterExec)
+    const waitForTask = async targetSessionId => {
+      let task
+      for (let attempt = 0; attempt < 100; attempt++) {
+        task = (await service.store.list()).find(row => row.targetSessionId === targetSessionId)
+        if (task?.status === 'dispatched') return task
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      return task
+    }
+    const secondState = await waitForTask('session-slow-independent')
+    assert.ok(secondState, 'the second independent target task is created')
+    let thirdPromise
+    try {
+      thirdPromise = service.tools.delegate({
+        ...delegateArgs(repo, 'send while first is still pending'),
+        targetSessionId: 'session-slow-independent-third',
+      }, requesterExec)
+      const thirdState = await waitForTask('session-slow-independent-third')
+      assert.ok(thirdState, 'the third independent target task is created')
+      assert.equal(secondState.status, 'dispatched')
+      assert.equal(thirdState.status, 'dispatched')
+      assert.equal(messages.get('session-slow-independent')?.length || 0, 1)
+      assert.equal(messages.get('session-slow-independent-third')?.length || 0, 1)
+    } finally {
+      release.resolve()
+      await firstPromise
+      await secondPromise
+      await thirdPromise
+    }
+  } catch (error) {
+    release.resolve()
+    await firstPromise
+    await secondPromise
+    throw error
+  }
+})
+
+test('same-repository tasks for different targets dispatch while the first is active', async t => {
+  const { service, repo, requesterExec } = await setup(t, 1)
+  await service.ready
+  service.setConcurrency(1)
+
+  const first = await service.tools.delegate(delegateArgs(repo, 'first remains active'), requesterExec)
+  const second = await service.tools.delegate({
+    ...delegateArgs(repo, 'second target dispatches'),
+    targetSessionId: 'session-independent-worker',
+  }, requesterExec)
+
+  assert.equal(first.status, 'dispatched')
+  assert.equal(second.status, 'dispatched')
+  assert.equal((await service.store.list()).find(row => row.id === first.taskId).status, 'dispatched')
+})
+
+test('legacy maxConcurrent does not serialize same-repository targets but same target waits', async t => {
+  const { service, repo, requesterExec } = await setup(t, 2)
+  await service.ready
+  service.setConcurrency(0)
+  const repositories = []
+  for (let index = 0; index < 3; index++) {
+    const directory = path.join(path.dirname(repo), `unlimited-${index}`)
+    await mkdir(directory)
+    await mkdir(path.join(directory, '.git'))
+    repositories.push(directory)
+  }
+  const dispatched = []
+  for (let index = 0; index < repositories.length; index++) {
+    dispatched.push(await service.tools.delegate({
+      ...delegateArgs(repositories[index], `unlimited ${index}`),
+      targetSessionId: `session-worker-${index}`,
+    }, requesterExec))
+  }
+  assert.deepEqual(dispatched.map(row => row.status), ['dispatched', 'dispatched', 'dispatched'])
+
+  const sameRepository = await service.tools.delegate({
+    ...delegateArgs(repositories[0], 'same repository'), targetSessionId: 'session-worker-other',
+  }, requesterExec)
+  const extraRepository = path.join(path.dirname(repo), 'unlimited-extra')
+  await mkdir(extraRepository)
+  await mkdir(path.join(extraRepository, '.git'))
+  const sameTarget = await service.tools.delegate({
+    ...delegateArgs(extraRepository, 'same target'), targetSessionId: 'session-worker-0',
+  }, requesterExec)
+  assert.equal(sameRepository.status, 'dispatched')
+  assert.equal(sameTarget.status, 'queued')
+})
+
+test('legacy maxConcurrent does not limit dispatch to different targets', async t => {
+  const { service, repo, requesterExec } = await setup(t, 2)
+  await service.ready
+  const receipts = []
+  for (let index = 0; index < 3; index++) {
+    const directory = path.join(path.dirname(repo), `limited-${index}`)
+    await mkdir(directory)
+    await mkdir(path.join(directory, '.git'))
+    receipts.push(await service.tools.delegate({
+      ...delegateArgs(directory, `limited ${index}`), targetSessionId: `session-limit-${index}`,
+    }, requesterExec))
+  }
+  assert.deepEqual(receipts.map(row => row.status), ['dispatched', 'dispatched', 'dispatched'])
+})
+
+test('legacy concurrency accessors stay callable under target-session scheduling', async t => {
+  const { service } = await setup(t, 1)
+  await service.ready
+
+  assert.equal(service.schedulingPolicy, 'target-session')
+  assert.equal(service.getMaxConcurrent(), 1)
+  service.setMaxConcurrent(3)
+  assert.equal(service.getMaxConcurrent(), 3)
+  service.setConcurrency(1)
+  assert.equal(service.getMaxConcurrent(), 1)
+  assert.deepEqual(await service.listTasks(), [])
+  assert.equal(await service.getTask('missing-task'), undefined)
+})
+
+test('request id remains idempotent after restart and write delivery-unknown blocks only its target', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const args = { ...delegateArgs(repo, 'same work', 'stable-key'), accessMode: 'write', writeScopes: ['src'] }
+  const first = await service.tools.delegate(args, requesterExec)
+  await service.dispose()
+
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  const retry = await restarted.tools.delegate(args, requesterExec)
+  assert.equal(first.taskId, retry.taskId)
+  assert.equal(retry.duplicateRequest, true)
+  assert.equal(retry.status, 'delivery-unknown')
+  assert.equal(messages.get('session-worker').length, 1)
+
+  const sameTarget = await restarted.tools.delegate(delegateArgs(repo, 'same target waits'), requesterExec)
+  const otherTarget = await restarted.tools.delegate({
+    ...delegateArgs(repo, 'another target proceeds'),
+    targetSessionId: 'session-independent-after-restart',
+  }, requesterExec)
+  assert.equal(sameTarget.status, 'queued')
+  assert.equal(otherTarget.status, 'dispatched')
+  assert.equal(messages.get('session-worker').length, 1)
+  assert.equal(messages.get('session-independent-after-restart').length, 1)
+})
+
+test('restart auto-requeues a read-only delivery-unknown task and redelivers it once', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'read only interrupted work'), requesterExec)
+  assert.equal(first.status, 'dispatched')
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await restarted.getTask(first.taskId)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.ok(task.autoRecoveredAt)
+  assert.equal(task.deliveryError, undefined)
+  assert.equal(messages.get('session-worker').length, 2)
+})
+
+test('legacy fallback-only review metadata resumes as a generic deliverable without a review route', async t => {
+  const { service, messages, repo } = await setup(t)
+  service.setReviewAcquirer(async () => { throw new Error('incomplete review metadata must not reach review acquirer') })
+  const created = await service.store.create({
+    requesterId: 'session-requester',
+    targetSessionId: 'session-worker',
+    repoPath: repo,
+    task: 'legacy review task with fallback metadata only',
+    acceptance: 'resume through generic deliverable path',
+    accessMode: 'read',
+    writeScopes: [],
+    review: { fallbackStatus: 'stopped', fallbackReason: 'old record' },
+  })
+  await service.pump()
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await service.getTask(created.task.id)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('restart leaves legacy generic read-only unknown tasks without accessMode for manual recovery', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'legacy generic unknown without accessMode'), requesterExec)
+  await service.store.update(first.taskId, { accessMode: undefined })
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  t.after(() => restarted.dispose())
+  const task = await restarted.getTask(first.taskId)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('restart auto-requeues legacy complete-review unknown tasks without accessMode', async t => {
+  const { service, messages, repo, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const review = {
+    workspace: repo, workspaceReason: 'default', preset: 'dsh-stack',
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  }
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'legacy complete review unknown', acceptance: 'resume the complete review task', accessMode: 'read', writeScopes: [], review,
+  })
+  await service.store.update(created.task.id, {
+    accessMode: undefined, status: 'delivery-unknown', deliveryError: 'DSH restarted before the collaborator reported completion',
+  })
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  restarted.setReviewAcquirer(async () => ({
+    id: 'session-worker', ctx: { tools: { guard() { return () => {} } } },
+    followup(message) {
+      if (!messages.has('session-worker')) messages.set('session-worker', [])
+      messages.get('session-worker').push(message)
+    },
+  }))
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await restarted.getTask(created.task.id)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.ok(task.autoRecoveredAt)
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('verified review tasks refresh their persisted fallback routes before legacy redispatch', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  service.setReviewAcquirer(async () => ({
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup() {},
+  }))
+  const refresh = [{ provider: 'jarvisai', model: 'gpt-6.1-sol', reasoningEffort: 'max' }]
+  let refreshCalls = 0
+  service.setReviewRouteRefresher(async () => {
+    refreshCalls += 1
+    return {
+      fallbackProvider: refresh[0].provider, fallbackModel: refresh[0].model, fallbackReasoningEffort: refresh[0].reasoningEffort,
+      fallbackRoutes: refresh,
+    }
+  })
+  const review = {
+    workspace: repo, workspaceReason: 'default', preset: 'dsh-stack',
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+    fallbackRoutes: [{ provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }],
+  }
+  const result = await service.tools.delegate({ ...delegateArgs(repo, 'legacy routed review'), requestId: 'refresh-routes' }, requesterExec, review)
+  const row = (await service.store.list()).find(task => task.id === result.taskId)
+  assert.equal(refreshCalls, 1)
+  assert.deepEqual(row.review.fallbackRoutes, refresh)
+  assert.equal(row.review.provider, 'xingchiapi-me')
+  assert.equal(row.review.model, 'gpt-6.3-astra')
+})
+
+test('legacy review tasks with a preset-mismatched target resume through the read-only generic path', async t => {
+  const { service, messages, repo, requesterExec } = await setup(t)
+  service.setReviewAcquirer(async () => { throw new Error('review session session-worker is not physically mounted with dsh-stack') })
+  const review = {
+    workspace: repo, workspaceReason: 'default', preset: 'dsh-stack',
+    provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
+  }
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'legacy review whose target preset changed', acceptance: 'resume read-only without rewriting the target',
+    accessMode: 'read', writeScopes: [], review,
+  })
+  await service.store.update(created.task.id, { accessMode: undefined })
+  assert.equal(created.task.taskKind, undefined)
+  await service.pump()
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await service.getTask(created.task.id)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('restart leaves read-only unknown tasks with an explicit stop-on-uncertain-delivery acceptance for manual recovery', async t => {
+  const { service, messages, repo, ctx, stateFile } = await setup(t, 1)
+  await service.ready
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'strict unknown delivery policy',
+    acceptance: '若出现未知投递，立即停止并报告证据；不要自动重试。',
+    accessMode: 'read', writeScopes: [],
+  })
+  await service.pump()
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if ((await service.getTask(created.task.id))?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(messages.get('session-worker').length, 1)
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  t.after(() => restarted.dispose())
+  const task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('new delegated tasks persist an explicit taskKind', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  const delegated = await service.tools.delegate(delegateArgs(repo, 'plain delegated task'), requesterExec)
+  assert.equal((await service.getTask(delegated.taskId)).taskKind, 'delegate')
+})
+
+test('restart does not auto-redeliver a read-only unknown task while its target is still running', async t => {
+  const { service, messages, live, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'still running target'), requesterExec)
+  await service.dispose()
+  const running = {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    status: 'running',
+    followup(message) { messages.get('session-worker').push(message) },
+  }
+  live.set('session-worker', running)
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  const task = await restarted.getTask(first.taskId)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('restart auto-requeues a pre-delivery failed task without duplicate delivery', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const created = await service.store.create({
+    requesterId: 'session-requester',
+    targetSessionId: 'session-worker',
+    repoPath: repo,
+    task: 'failed before delivery',
+    acceptance: 'retry after transient guard startup failure',
+    accessMode: 'read',
+    writeScopes: [],
+  })
+  await service.store.update(created.task.id, {
+    status: 'failed',
+    failureStage: 'write-safety',
+    deliveryError: 'write safety guard installer is unavailable',
+  })
+  assert.equal(messages.get('session-worker')?.length || 0, 0)
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await restarted.getTask(created.task.id)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.ok(task.autoRecoveredAt)
+  assert.equal(task.failureStage, undefined)
+  assert.equal(task.deliveryError, undefined)
+  assert.equal(messages.get('session-worker').length, 1)
+})
+
+test('completion resumes a cold requester and automatically returns the saved result', async t => {
+  const { service, messages, live, resumes, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'cold requester result'), requesterExec)
+  live.delete('session-requester')
+  const result = await service.tools.finish({
+    taskId,
+    summary: 'cold requester received the result',
+    changedFiles: ['src/review.js'],
+    openIssues: [],
+  }, targetExec)
+  assert.equal(result.notificationStatus, 'sent')
+  assert.deepEqual(resumes.at(-1), {
+    resumeSessionId: 'session-requester',
+    agentOptions: { provider: 'test-provider', model: 'model-session-requester' },
+  })
+  assert.equal(messages.get('session-requester').length, 1)
+  assert.equal(messages.get('session-requester')[0].role, 'user')
+  assert.equal(messages.get('session-requester')[0].source.kind, 'agent-message')
+  assert.equal(messages.get('session-requester')[0].source.form, 'relay')
+  assert.equal(messages.get('session-requester')[0].source.senderSessionId, 'session-worker')
+  assert.match(messages.get('session-requester')[0].content[0].text, /cold requester received the result/)
+  assert.match(messages.get('session-requester')[0].content[0].text, /src\/review\.js/)
+  const [saved] = (await service.tools.status({ taskId }, requesterExec)).tasks
+  assert.equal(saved.notificationStatus, 'sent')
+})
+
+test('pending completion notice automatically retries after two pre-delivery resume failures', { timeout: 3000 }, async t => {
+  const { service, live, agents, messages, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'transient source resume'), requesterExec)
+  live.delete('session-requester')
+  const resume = agents.resume.bind(agents)
+  const delivered = Promise.withResolvers()
+  let attempts = 0
+  agents.resume = async options => {
+    if (options.resumeSessionId === 'session-requester' && ++attempts <= 2) throw new Error('temporary requester resume failure')
+    const handle = await resume(options)
+    const followup = handle.agent.followup.bind(handle.agent)
+    handle.agent.followup = message => { followup(message); delivered.resolve() }
+    return handle
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = await service.tools.finish({ taskId, summary: 'saved before automatic notification' }, targetExec)
+  assert.equal(result.notificationStatus, 'pending')
+  assert.equal(attempts, 2)
+  assert.equal(messages.get('session-requester').length, 0)
+  t.mock.timers.tick(5000)
+  await delivered.promise
+  assert.equal(attempts, 3)
+  assert.equal(messages.get('session-requester').length, 1)
+  await service.pump()
+  assert.equal((await service.store.list()).find(row => row.id === taskId).notificationStatus, 'sent')
+  t.mock.timers.tick(60000)
+  await service.pump()
+  assert.equal(messages.get('session-requester').length, 1)
+})
+
+test('disposing the service cancels safe pending completion retries', async t => {
+  const { service, live, agents, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'disposed completion'), requesterExec)
+  live.delete('session-requester')
+  let attempts = 0
+  agents.resume = async () => { attempts++; throw new Error('requester offline') }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await service.tools.finish({ taskId, summary: 'saved result' }, targetExec)
+  const beforeDispose = attempts
+  await service.dispose()
+  t.mock.timers.tick(60000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(attempts, beforeDispose)
+})
+
+test('a requester resume that finishes after disposal is released without sending a notice', async t => {
+  const { service, live, agents, messages, listeners, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'dispose while source resumes'), requesterExec)
+  live.delete('session-requester')
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let released = 0
+  let sends = 0
+  agents.resume = async () => {
+    entered.resolve()
+    await release.promise
+    return { agent: { id: 'session-requester', status: 'running', followup() { sends++ }, steer() { sends++ } }, async dispose() { released++ } }
+  }
+  const finishing = service.tools.finish({ taskId, summary: 'result survives disposal' }, targetExec)
+  await entered.promise
+  await service.dispose()
+  release.resolve()
+  await finishing
+  const saved = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(sends, 0)
+  assert.equal(released, 1)
+  assert.equal(messages.get('session-requester').length, 0)
+  assert.equal(listeners.get('agent/inbox/claimed').size, 0)
+  assert.equal(saved.status, 'completed')
+  assert.equal(saved.result.summary, 'result survives disposal')
+  assert.equal(saved.notificationStatus, 'pending')
+})
+
+test('completion steers a busy requester into its next step and clears current delivery errors', async t => {
+  const { service, live, messages, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'notify running source'), requesterExec)
+  await service.store.update(taskId, { status: 'delivery-unknown', failureStage: 'delivery', deliveryError: 'historical uncertain delivery' })
+  const before = (await service.store.list()).find(row => row.id === taskId).events
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  const followup = requester.followup.bind(requester)
+  let followups = 0
+  let steers = 0
+  requester.followup = () => { followups++ }
+  requester.steer = message => { steers++; followup(message) }
+  const result = await service.tools.finish({ taskId, summary: 'review complete' }, targetExec)
+  assert.equal(result.notificationStatus, 'sent')
+  assert.equal(steers, 1)
+  assert.equal(followups, 0)
+  assert.equal(messages.get('session-requester').length, 1)
+  const saved = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(saved.deliveryError, undefined)
+  assert.equal(saved.failureStage, undefined)
+  assert.deepEqual(saved.events.slice(0, before.length), before)
+})
+
+test('a synchronously claimed completion records consumption before the send returns', async t => {
+  const { service, live, messages, emit, listeners, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'observe claimed notice'), requesterExec)
+  const archiveEvents = []
+  service.setArchiveLifecycleListener({
+    async onTaskCompleted(sessionId, completedTaskId) {
+      archiveEvents.push({ event: 'completed', sessionId, taskId: completedTaskId, status: (await service.getTask(completedTaskId))?.status })
+    },
+    async onTaskNotificationConsumed(sessionId, consumedTaskId) {
+      const task = await service.getTask(consumedTaskId)
+      archiveEvents.push({ event: 'consumed', sessionId, taskId: consumedTaskId, status: task?.status, notificationStatus: task?.notificationStatus })
+    },
+  })
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  requester.steer = message => {
+    messages.get('session-requester').push(message)
+    emit('agent/inbox/claimed', { agent: requester, message, turn: 42 })
+  }
+  const receipt = await service.tools.finish({ taskId, summary: 'claimed at next step' }, targetExec)
+  const saved = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(receipt.notificationStatus, 'consumed')
+  assert.equal(saved.notificationMessageId, messages.get('session-requester')[0].id)
+  assert.equal(saved.notificationTarget, 'next-step')
+  assert.equal(saved.notificationTurn, 42)
+  assert.ok(saved.notificationConsumedAt)
+  for (let attempt = 0; attempt < 100 && archiveEvents.length < 2; attempt++) await new Promise(resolve => setImmediate(resolve))
+  emit('agent/inbox/claimed', { agent: requester, message: messages.get('session-requester')[0], turn: 42 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(archiveEvents, [
+    { event: 'completed', sessionId: 'session-worker', taskId, status: 'completed' },
+    { event: 'consumed', sessionId: 'session-worker', taskId, status: 'completed', notificationStatus: 'consumed' },
+  ])
+  const visible = (await service.tools.status({ taskId }, requesterExec)).tasks[0]
+  assert.equal(visible.notificationStatus, 'consumed')
+  assert.equal(visible.notificationTarget, 'next-step')
+  assert.equal(visible.notificationMessageId, saved.notificationMessageId)
+  assert.equal(visible.notificationTurn, 42)
+  await service.dispose()
+  assert.equal(listeners.get('agent/inbox/claimed').size, 0)
+})
+
+test('a failed notification claim write retries before dropping the receipt', async t => {
+  const { service, live, messages, emit, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'retry consumption persistence'), requesterExec)
+  let consumedEvents = 0
+  service.setArchiveLifecycleListener({
+    onTaskNotificationConsumed() { consumedEvents += 1 },
+  })
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  requester.steer = message => {
+    messages.get('session-requester').push(message)
+    emit('agent/inbox/claimed', { agent: requester, message, turn: 44 })
+  }
+  const original = service.store.transition.bind(service.store)
+  let failed = false
+  let completedTransitions = 0
+  service.store.transition = async (id, statuses, patch) => {
+    if (!failed && Array.isArray(statuses) && statuses.includes('completed') && typeof patch === 'function') {
+      completedTransitions += 1
+      if (completedTransitions === 2) {
+        failed = true
+        throw new Error('simulated notification claim write failure')
+      }
+    }
+    return original(id, statuses, patch)
+  }
+  try {
+    await service.tools.finish({ taskId, summary: 'consumed retry' }, targetExec)
+    let saved
+    for (let i = 0; i < 100; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      saved = (await service.store.list()).find(row => row.id === taskId)
+      if (saved?.notificationStatus === 'consumed') break
+    }
+    assert.equal(failed, true)
+    assert.equal(saved.notificationStatus, 'consumed')
+    assert.ok(saved.notificationConsumedAt)
+    for (let i = 0; i < 50 && consumedEvents === 0; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(consumedEvents, 1)
+  } finally {
+    service.store.transition = original
+    await service.dispose()
+  }
+})
+
+test('dispose flushes a claimed notification before dropping its receipt', async t => {
+  const { service, live, messages, emit, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'flush claimed on dispose'), requesterExec)
+  let consumedEvents = 0
+  service.setArchiveLifecycleListener({
+    onTaskNotificationConsumed() { consumedEvents += 1 },
+  })
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  requester.steer = message => {
+    messages.get('session-requester').push(message)
+    emit('agent/inbox/claimed', { agent: requester, message, turn: 45 })
+  }
+  const original = service.store.transition.bind(service.store)
+  let failed = false
+  let completedTransitions = 0
+  service.store.transition = async (id, statuses, patch) => {
+    if (!failed && Array.isArray(statuses) && statuses.includes('completed') && typeof patch === 'function') {
+      completedTransitions += 1
+      if (completedTransitions === 2) {
+        failed = true
+        throw new Error('simulated notification claim write failure')
+      }
+    }
+    return original(id, statuses, patch)
+  }
+  await service.tools.finish({ taskId, summary: 'flush consumed on dispose' }, targetExec)
+  for (let i = 0; i < 50 && !failed; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(failed, true)
+  await service.dispose()
+  const saved = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(saved.notificationStatus, 'consumed')
+  assert.ok(saved.notificationConsumedAt)
+  assert.equal(consumedEvents, 1)
+})
+
+test('a claim arriving after dispose begins is still recorded before cleanup', async t => {
+  const { service, live, messages, emit, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'late claim during dispose'), requesterExec)
+  let consumedEvents = 0
+  service.setArchiveLifecycleListener({
+    onTaskNotificationConsumed() { consumedEvents += 1 },
+  })
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  let notice
+  requester.steer = message => {
+    notice = message
+    messages.get('session-requester').push(message)
+  }
+  await service.tools.finish({ taskId, summary: 'late claim during dispose' }, targetExec)
+  assert.ok(notice)
+  const before = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(before.notificationStatus, 'sent')
+  const disposing = service.dispose()
+  emit('agent/inbox/claimed', { agent: requester, message: notice, turn: 47 })
+  await disposing
+  const saved = (await service.store.list()).find(row => row.id === taskId)
+  assert.equal(saved.notificationStatus, 'consumed')
+  assert.equal(saved.notificationTurn, 47)
+  assert.ok(saved.notificationConsumedAt)
+  assert.equal(consumedEvents, 1)
+})
+
+test('a claim arriving while dispose is flushing is picked up by the next scan', async t => {
+  const { service, live, messages, emit, repo, requesterExec, targetExec } = await setup(t)
+  const first = await service.tools.delegate(delegateArgs(repo, 'flush first notice'), requesterExec)
+  const second = await service.tools.delegate(delegateArgs(repo, 'flush second notice'), requesterExec)
+  let consumedEvents = 0
+  service.setArchiveLifecycleListener({
+    onTaskNotificationConsumed() { consumedEvents += 1 },
+  })
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  const notices = []
+  requester.steer = message => {
+    notices.push(message)
+    messages.get('session-requester').push(message)
+  }
+  await service.tools.finish({ taskId: first.taskId, summary: 'first done' }, targetExec)
+  await service.tools.finish({ taskId: second.taskId, summary: 'second done' }, targetExec)
+  assert.equal(notices.length, 2)
+  const original = service.store.transition.bind(service.store)
+  let injected = false
+  service.store.transition = async (id, statuses, patch) => {
+    if (!injected && id === first.taskId && Array.isArray(statuses) && statuses.includes('completed') && typeof patch === 'function') {
+      injected = true
+      emit('agent/inbox/claimed', { agent: requester, message: notices[1], turn: 49 })
+    }
+    return original(id, statuses, patch)
+  }
+  const disposing = service.dispose()
+  emit('agent/inbox/claimed', { agent: requester, message: notices[0], turn: 48 })
+  await disposing
+  const tasks = await service.store.list()
+  assert.equal(tasks.find(row => row.id === first.taskId).notificationStatus, 'consumed')
+  assert.equal(tasks.find(row => row.id === second.taskId).notificationStatus, 'consumed')
+  assert.equal(tasks.find(row => row.id === first.taskId).notificationTurn, 48)
+  assert.equal(tasks.find(row => row.id === second.taskId).notificationTurn, 49)
+  assert.equal(consumedEvents, 2)
+})
+
+test('archive lifecycle handler failures are logged without rolling back task state', async t => {
+  const { service, live, emit, messages, repo, requesterExec, targetExec, warnings } = await setup(t)
+  service.setArchiveLifecycleListener({
+    onTaskCompleted() { throw new Error('archive completed failed') },
+    onTaskCancelled() { throw new Error('archive cancelled failed') },
+    onTaskNotificationConsumed() { throw new Error('archive consumed failed') },
+  })
+  const first = await service.tools.delegate(delegateArgs(repo, 'finish despite archive hook'), requesterExec)
+  const second = await service.tools.delegate(delegateArgs(repo, 'cancel despite archive hook'), requesterExec)
+  await service.tools.cancel({ taskId: second.taskId }, requesterExec)
+
+  const requester = live.get('session-requester')
+  requester.status = 'running'
+  requester.steer = message => {
+    messages.get('session-requester').push(message)
+    emit('agent/inbox/claimed', { agent: requester, message, turn: 77 })
+  }
+  await service.tools.finish({ taskId: first.taskId, summary: 'finished' }, targetExec)
+  for (let attempt = 0; attempt < 100 && !warnings.some(message => message.includes('onTaskNotificationConsumed')); attempt++) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  assert.equal((await service.getTask(first.taskId)).status, 'completed')
+  assert.equal((await service.getTask(first.taskId)).notificationStatus, 'consumed')
+  assert.equal((await service.getTask(second.taskId)).status, 'cancelled')
+  assert.ok(warnings.some(message => message.includes('onTaskCompleted hook failed')))
+  assert.ok(warnings.some(message => message.includes('onTaskCancelled hook failed')))
+  assert.ok(warnings.some(message => message.includes('onTaskNotificationConsumed hook failed')))
+})
+
+test('completion follows up an idle requester without steering', async t => {
+  const { service, live, messages, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'notify idle source'), requesterExec)
+  live.get('session-requester').status = 'idle'
+  live.get('session-requester').steer = () => { throw new Error('idle source must use followup') }
+  await service.tools.finish({ taskId, summary: 'idle result' }, targetExec)
+  assert.equal(messages.get('session-requester').length, 1)
+})
+
+test('two simultaneous finish calls commit once and wake once', async (t) => {
+  const { service, messages, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'race'), requesterExec)
+  const results = await Promise.allSettled(['A', 'B'].map(summary => service.tools.finish({ taskId, summary }, targetExec)))
+  assert.equal(results.filter(row => row.status === 'fulfilled').length, 1)
+  assert.equal(messages.get('session-requester').length, 1)
+  const [saved] = (await service.tools.status({ taskId }, requesterExec)).tasks
+  assert.ok(messages.get('session-requester')[0].content[0].text.includes(saved.result.summary))
+})
+
+test('queue positions are counted by target across different repositories', async t => {
+  const { service, repo, requesterExec, targetExec } = await setup(t)
+  const other = path.join(path.dirname(repo), 'queue-other-repo')
+  const third = path.join(path.dirname(repo), 'queue-third-repo')
+  for (const directory of [other, third]) {
+    await mkdir(directory)
+    await mkdir(path.join(directory, '.git'))
+  }
+
+  const first = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  const second = await service.tools.delegate(delegateArgs(other, 'B'), requesterExec)
+  const thirdTask = await service.tools.delegate(delegateArgs(third, 'C'), requesterExec)
+  assert.equal(second.status, 'queued')
+  assert.equal(second.queuePosition, 2)
+  assert.equal(thirdTask.status, 'queued')
+  assert.equal(thirdTask.queuePosition, 3)
+  assert.equal((await service.tools.status({ taskId: thirdTask.taskId }, requesterExec)).tasks[0].queuePosition, 3)
+
+  await service.tools.finish({ taskId: first.taskId, summary: 'done' }, targetExec)
+  const afterFirstFinishes = (await service.tools.status({ taskId: thirdTask.taskId }, requesterExec)).tasks[0]
+  assert.equal(afterFirstFinishes.status, 'queued')
+  assert.equal(afterFirstFinishes.queuePosition, 2)
+})
+
+test('one target cannot hold two active tasks in different folders', async (t) => {
+  const { service, repo, requesterExec } = await setup(t)
+  const archiveEvents = []
+  service.setArchiveLifecycleListener({
+    async onTaskCancelled(sessionId, taskId) {
+      archiveEvents.push({ sessionId, taskId, status: (await service.getTask(taskId))?.status })
+    },
+  })
+  const other = path.join(path.dirname(repo), 'other-repo')
+  await mkdir(other)
+  await mkdir(path.join(other, '.git'))
+  await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  const next = await service.tools.delegate(delegateArgs(other, 'B'), requesterExec)
+  assert.equal(next.status, 'queued')
+  await service.tools.cancel({ taskId: next.taskId }, requesterExec)
+  assert.equal((await service.tools.status({ taskId: next.taskId }, requesterExec)).tasks[0].status, 'cancelled')
+  assert.deepEqual(archiveEvents, [{ sessionId: 'session-worker', taskId: next.taskId, status: 'cancelled' }])
+})
+
+test('tool output round trips through lossless JSON and hides unrelated tasks', async (t) => {
+  const { tools, requesterExec, repo } = await setup(t)
+  const { taskId } = await tools.get('collab_delegate').execute(delegateArgs(repo, 'A'), requesterExec)
+  const status = tools.get('collab_status')
+  const view = await status.execute({ taskId }, requesterExec)
+  assert.deepEqual(JSON.parse(JSON.stringify(view)), view)
+  assert.deepEqual((await status.execute({ taskId }, { agent: { id: 'session-other' } })).tasks, [])
+})
+
+test('a delivery error after insertion is never reported as successful or retried automatically', async (t) => {
+  const { service, live, repo, requesterExec } = await setup(t)
+  let attempts = 0
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup() { attempts++; throw new Error('uncertain delivery') },
+  })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  assert.equal(receipt.status, 'delivery-unknown')
+  assert.doesNotMatch(receipt.message, /已持久保存并提交/)
+  await service.pump()
+  assert.equal(attempts, 1)
+})
+
+test('ambiguous completion notice is not replayed by subsequent pump runs', async (t) => {
+  const { service, live, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'A'), requesterExec)
+  let attempts = 0
+  live.get('session-requester').followup = () => { attempts++; throw new Error('may have arrived') }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = await service.tools.finish({ taskId, summary: 'done' }, targetExec)
+  t.mock.timers.tick(60000)
+  await service.pump()
+  assert.equal(attempts, 1)
+  assert.equal(result.notificationStatus, 'unknown')
+})
+
+test('progress is saved for the assigned worker only and cannot change completed work', async (t) => {
+  const { service, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'inspect'), requesterExec)
+  await assert.rejects(() => service.tools.progress({ taskId, phase: 'review', summary: 'spoofed' }, requesterExec), /assigned collaborator/)
+  await service.tools.progress({ taskId, phase: 'review', summary: '发现重复提交', changedFiles: ['src/a.js'], checks: ['node --test: passed'] }, targetExec)
+  const row = (await service.store.list()).find(x => x.id === taskId)
+  assert.equal(row.phase, 'review')
+  assert.equal(row.events.at(-1).text, '发现重复提交')
+  assert.deepEqual(row.events.at(-1).changedFiles, ['src/a.js'])
+  await service.tools.finish({ taskId, summary: 'done' }, targetExec)
+  await assert.rejects(() => service.tools.progress({ taskId, phase: 'modification', summary: 'late' }, targetExec), /active/)
+})
+
+test('async followup rejection retains the lock and reports uncertain delivery', async (t) => {
+  const { service, repo, requesterExec, live } = await setup(t)
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    async followup() { throw new Error('async receipt lost') },
+  })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'async'), requesterExec)
+  assert.equal(receipt.status, 'delivery-unknown')
+})
+
+test('review metadata permits a non-Git workspace only through the verified review agent', async (t) => {
+  const { service, repo, requesterExec } = await setup(t)
+  const directory = path.join(path.dirname(repo), 'plain-review')
+  await mkdir(directory)
+  const review = { workspace: directory, workspaceReason: 'default', preset: 'dsh-stack', provider: 'test-provider', model: 'test-model', reasoningEffort: 'max' }
+  let verified = 0
+  let prompt
+  service.setReviewAcquirer(async () => {
+    verified++
+    return { id: 'session-worker', ctx: { tools: { guard() { return () => {} } } }, followup(message) { prompt = message.content[0].text } }
+  })
+  const result = await service.tools.delegate({ ...delegateArgs(directory, 'review'), requestId: 'review-plain' }, requesterExec, review)
+  assert.equal(result.status, 'dispatched')
+  assert.equal(verified, 1)
+  const row = (await service.store.list()).find(x => x.id === result.taskId)
+  assert.equal(row.review.preset, 'dsh-stack')
+  assert.equal(row.review.workspace, directory)
+  assert.match(prompt, /working_directory/)
+  assert.match(prompt, /已规划.*已授权.*委派/)
+  assert.match(prompt, /不要询问.*TODO.*是否开始/)
+  assert.match(prompt, /collab_progress.*blocked/)
+  assert.match(prompt, /只读审查任务只能检查并报告，不得修改文件/)
+  assert.match(prompt, /修改任务只能改任务或验收标准明确列出的路径/)
+  assert.ok(prompt.includes(directory))
+})
+
+test('individually valid task and acceptance survive the combined delivery prompt', async (t) => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const result = await service.tools.delegate({ ...delegateArgs(repo, 'x'.repeat(24000)), acceptance: 'y'.repeat(24000) }, requesterExec)
+  assert.equal(result.status, 'dispatched')
+  assert.ok(messages.get('session-worker')[0].content[0].text.length > 48000)
+})
+
+test('an early completion during delivery cannot be overwritten by the delivery acknowledgment', async (t) => {
+  const { service, repo, requesterExec, targetExec, live } = await setup(t)
+  live.set('session-worker', {
+    id: 'session-worker',
+    ctx: { tools: { guard() { return () => {} } } },
+    async followup(message) {
+      const taskId = message.content[0].text.match(/collab-[a-f0-9-]+/)[0]
+      const completed = service.tools.finish({ taskId, summary: 'fast completion' }, targetExec)
+      for (let i = 0; i < 100; i++) {
+        if ((await service.store.list()).find(row => row.id === taskId)?.status === 'completed') break
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      void completed
+    },
+  })
+  const receipt=await service.tools.delegate(delegateArgs(repo,'fast'),requesterExec)
+  await new Promise(resolve=>setImmediate(resolve))
+  const task=(await service.store.list()).find(row=>row.id===receipt.taskId)
+  assert.equal(task.status,'completed')
+})

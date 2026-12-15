@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict'
+import { access, mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import * as plugin from '../index.js'
+
+const hostRoot = process.env.DSH_HOST_ROOT || 'D:/DeepSeek Harness/resources/app/dsh'
+const hostEntry = name => path.join(hostRoot, 'node_modules', '@deepseek-ai', name, 'lib', 'index.js')
+let host
+try {
+  await access(hostEntry('dsh-system-prompt'))
+  const [{ Context }, { SystemPrompt, renderContextSections }, { ToolsService }, { createScope }] = await Promise.all(
+    ['cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-scope'].map(name => import(pathToFileURL(hostEntry(name)).href)),
+  )
+  host = { Context, SystemPrompt, renderContextSections, ToolsService, createScope }
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+
+const contract = (name, fn) => test(name, { skip: !host && 'installed DSH prompt contract unavailable; set DSH_HOST_ROOT' }, fn)
+const policyName = 'session-collab:review-policy'
+const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_cancel', 'collab_recover', 'collab_progress', 'collab_review']
+
+async function fixture(t) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'session-collab-autonomy-'))
+  const root = new host.Context()
+  await root.plugin(host.SystemPrompt, {})
+  await root.plugin(host.ToolsService, {})
+  root.tools.setExecutor({ describe: schemas => ({ schemas }) })
+  root.provide('connection', { fetch: { register() { return () => {} } } })
+  const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp } })
+  await fiber.await()
+  await new Promise(resolve => setImmediate(resolve))
+  await fiber.await()
+  t.after(async () => {
+    await root.fiber.dispose()
+    while (root.fiber.inertia) await root.fiber.inertia
+    await rm(temp, { recursive: true, force: true })
+  })
+  async function source(id = 'session-source') {
+    const agent = { id }
+    const scope = host.createScope(root, agent)
+    t.after(() => scope.dispose())
+    let scoped
+    const fiber = scope.ctx.inject(['systemPrompt', 'tools'], context => { scoped = context })
+    await fiber.await()
+    const toolSet = await scoped.tools.resolve({ agent, signal: new AbortController().signal })
+    t.after(() => toolSet.dispose())
+    return { agent, scope, scoped, context: { agent, scope: agent, toolSet } }
+  }
+  return { root, fiber, source }
+}
+
+function policy(assembly) {
+  return host.renderContextSections(assembly).find(section => section.name === policyName)?.text || ''
+}
+
+contract('official prompt collector supplies autonomous review rules to independent engineering scopes', async t => {
+  const { root, source } = await fixture(t)
+  for (const id of ['session-default', 'session-stack', 'session-engineering']) {
+    const { context } = await source(id)
+    const assembly = await root.systemPrompt.assemble(context)
+    const text = policy(assembly)
+    assert.match(text, /非平凡代码变更.*复杂逻辑.*风险较大的修复/)
+    assert.match(text, /自测.*主动.*collab_review/)
+    assert.match(text, /无需用户.*按钮.*点名.*提醒/)
+    assert.match(text, /低风险.*不必审查/)
+    assert.match(text, /dsh-stack/)
+    assert.match(text, /target-session.*同一目标会话.*串行.*不同目标会话.*并行.*不按同仓库或全局并发数排队/)
+    assert.match(text, /maxConcurrent.*兼容.*archiveConcurrency.*自动归档worker/)
+    assert.match(text, /被审来源会话.*同一实际工作区/)
+    assert.match(text, /用户明确指定审查目标时优先遵从/)
+    assert.match(text, /验收标准/)
+    assert.equal(assembly.contexts.filter(section => section.name === policyName).length, 1)
+  }
+})
+
+contract('official complete prompt and runtime-context suppression retain the required review policy', async t => {
+  const { root, source } = await fixture(t)
+  const { scope, scoped, context } = await source()
+  scoped.systemPrompt.section({ name: 'test:complete-persona', order: 0, complete: true, text: 'Engineering persona.' })
+  scoped.systemPrompt.suppressRuntimeContext()
+  const assembly = await root.systemPrompt.assemble(context)
+  assert.deepEqual(assembly.sections.map(section => section.name), ['test:complete-persona'])
+  assert.match(policy(assembly), /collab_review/)
+  const { toolSet: _toolSet, ...refreshContext } = context
+  assert.equal(policy(root.systemPrompt.refreshContext(assembly, refreshContext)), policy(assembly))
+})
+
+contract('official scoped tool restrictions remove rules when collaboration tools are unavailable', async t => {
+  const { root, source } = await fixture(t)
+  const { scoped, context } = await source()
+  scoped.tools.restrict({ deny: ['collab_review'] })
+  const assembly = await root.systemPrompt.assemble(context)
+  assert.equal(policy(assembly), '')
+  assert.equal(assembly.tools.some(tool => tool.name === 'collab_review'), false)
+  assert.equal(assembly.tools.some(tool => tool.name === 'collab_delegate'), true)
+  const { toolSet: _toolSet, ...refreshContext } = context
+  assert.equal(policy(root.systemPrompt.refreshContext(assembly, refreshContext)), '')
+})
+
+contract('reviewer rules require progress and finish, forbid recursive reviewers, and bound the source follow-up', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source('session-reviewer')
+  const text = policy(await root.systemPrompt.assemble(context))
+  assert.match(text, /作为被分配的审查者.*不得再创建或委派审查者/)
+  assert.match(text, /collab_progress.*实际.*collab_finish/)
+  assert.match(text, /自动回传.*唤醒/)
+  assert.match(text, /来源自行核对结果.*必要时修复.*按上述原则选择复审/)
+  assert.match(text, /无问题即结束.*无休止审查链/)
+})
+
+contract('official tool directory advertises autonomous review, same-reviewer delegation and automatic return', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source()
+  const tools = new Map((await root.systemPrompt.assemble(context)).tools.map(tool => [tool.name, tool]))
+  assert.deepEqual([...tools.keys()].sort(), [...toolNames].sort())
+  assert.match(tools.get('collab_review').description, /自测.*主动.*无需用户/)
+  assert.match(tools.get('collab_review').description, /dsh-stack.*同一实际工作区/)
+  assert.match(tools.get('collab_review').description, /collab_progress.*collab_finish.*自动回传/)
+  assert.match(tools.get('collab_delegate').description, /修复后的复审可继续委派同一审查者/)
+  assert.match(tools.get('collab_delegate').description, /target-session.*同一目标会话.*串行.*不同目标会话.*并行/)
+  assert.match(tools.get('collab_review').description, /maxConcurrent.*兼容.*archiveConcurrency.*自动归档worker/)
+  assert.doesNotMatch(tools.get('collab_recover').description, /解除仓库锁/)
+  assert.match(tools.get('collab_finish').description, /自动回传.*唤醒.*自行核对/)
+})
+
+
+contract('policy lets the source choose an old reviewer or a new review without asking again', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source('session-source-with-review-history')
+  const text = policy(await root.systemPrompt.assemble(context))
+  assert.match(text, /collab_status.*已有协作关系/)
+  assert.match(text, /自主选择 collab_delegate 复用旧审查者或 collab_review 新建/)
+  assert.match(text, /同一改动复审或旧上下文适合时优先复用/)
+  assert.match(text, /独立任务、旧上下文过长或不适合、旧审查者忙或持续失败时可新建/)
+  assert.match(text, /历史审查存在不强制复用，也不必每次询问用户/)
+  assert.match(text, /task 文本中写清复用或新建理由/)
+})
+
+contract('explicit user-selected review target is honored before choosing reuse or new review', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source()
+  const tools = new Map((await root.systemPrompt.assemble(context)).tools.map(tool => [tool.name, tool]))
+  assert.match(policy(await root.systemPrompt.assemble(context)), /用户明确指定审查目标时优先遵从/)
+  assert.match(tools.get('collab_delegate').description, /用户明确指定目标时优先/)
+  assert.match(tools.get('collab_review').description, /用户明确指定已有目标时优先用 collab_delegate/)
+})
+
+contract('official tool descriptions explain optional reuse and status-guided review selection', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source()
+  const tools = new Map((await root.systemPrompt.assemble(context)).tools.map(tool => [tool.name, tool]))
+  assert.match(tools.get('collab_status').description, /审查者状态.*复用既有审查者或新建审查/)
+  assert.match(tools.get('collab_delegate').description, /自主复用.*历史上存在审查者不代表必须复用/)
+  assert.match(tools.get('collab_review').description, /用户明确指定已有目标时优先用 collab_delegate/)
+})
+
+contract('assigned review is preauthorized and executes without TODO-board planning questions', async t => {
+  const { root, source } = await fixture(t)
+  const { context } = await source('session-assigned-reviewer')
+  const assembly = await root.systemPrompt.assemble(context)
+  const text = policy(assembly)
+  const tools = new Map(assembly.tools.map(tool => [tool.name, tool]))
+  assert.match(text, /作为被分配的审查者，任务已由来源规划并获授权，不是新的直接人类项目规划请求/)
+  assert.match(text, /按 scope 与验收标准自行判断并直接执行/)
+  assert.match(text, /不得询问用户是否使用 TODO 板、是否开始或再次请求规划授权/)
+  assert.match(text, /可用 todo_write 记内部步骤，不得创建、派发或修改跨会话 TODO 板/)
+  assert.match(text, /阻碍写入 collab_progress，最终在 collab_finish 的 openIssues 中交回来源，不弹规划问句/)
+  assert.match(text, /仅限被分配的审查任务，来源会话的人类新任务规划流程照常/)
+  assert.match(text, /不得再创建或委派审查者/)
+  assert.match(tools.get('collab_review').description, /被分配的审查者.*直接执行.*不询问 TODO 板规划或开始许可/)
+  assert.match(tools.get('collab_finish').description, /阻碍.*collab_progress.*openIssues.*不得询问 TODO 板规划或开始许可/)
+})
+
+contract('plugin unload removes its contribution from the real prompt collector', async t => {
+  const { root, fiber, source } = await fixture(t)
+  const { context } = await source()
+  assert.ok(policy(await root.systemPrompt.assemble(context)))
+  await fiber.dispose()
+  while (fiber.inertia) await fiber.inertia
+  assert.equal(policy(await root.systemPrompt.assemble(context)), '')
+})

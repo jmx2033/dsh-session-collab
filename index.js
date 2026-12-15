@@ -1,0 +1,216 @@
+import path from 'node:path'
+import { createCollaborationService } from './runtime.js'
+import { createReviewService, loadSettings, acquireReviewAgent } from './review.js'
+import { attachFallback } from './fallback.js'
+import { registerRpc } from './rpc.js'
+import { createReviewArchiver } from './archive.js'
+import { createHostArchiveAdapter } from './host-archive.js'
+import { installWriteSafetyGuard } from './write-safety.js'
+import { listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
+import { PLUGIN_VERSION } from './version.js'
+
+export const name = 'session-collab'
+export const version = PLUGIN_VERSION
+export const inject = ['tools', 'connection']
+
+const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true }
+const REVIEW_POLICY = '同砚：非平凡代码变更、复杂逻辑或风险较大的修复完成自测后，可主动安排独立复核，无需用户点按钮、点名功能或再次提醒；标点等低风险小改动不必审查。先用 collab_status 查看本会话已有协作关系和任务状态；用户明确指定审查目标时优先遵从，否则自主选择 collab_delegate 复用旧审查者或 collab_review 新建。同一改动复审或旧上下文适合时优先复用；独立任务、旧上下文过长或不适合、旧审查者忙或持续失败时可新建。历史审查存在不强制复用，也不必每次询问用户。在 task 文本中写清复用或新建理由、范围、自测证据和验收标准。新审查固定 dsh-stack，默认与被审来源会话使用同一实际工作区。作为被分配的审查者，任务已由来源规划并获授权，不是新的直接人类项目规划请求；收到任务后按 scope 与验收标准自行判断并直接执行，不得询问用户是否使用 TODO 板、是否开始或再次请求规划授权。可用 todo_write 记内部步骤，不得创建、派发或修改跨会话 TODO 板。阻碍写入 collab_progress，最终在 collab_finish 的 openIssues 中交回来源，不弹规划问句；此规则仅限被分配的审查任务，来源会话的人类新任务规划流程照常。不得再创建或委派审查者；用 collab_progress 记录实际发现与检查，再用 collab_finish 提交结果与未决问题。通知自动回传来源并尝试唤醒；来源自行核对结果，必要时修复，再按上述原则选择复审，无问题即结束，避免无休止审查链。只调用当前可用工具。并发策略固定为 target-session：同一目标会话的任务严格串行，不同目标会话即使同仓库、同目录或权限范围重叠也并行，不按同仓库或全局并发数排队。maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务可用 read/read_image、grep/glob 以及 shell/脚本/PTC 实测；write/edit 与写任务 shell 仍拒绝，shell/PTC 须自行保证不改业务文件并控制输出规模；无法执行的验证如实列入未决项。'
+
+function register(ctx, service, definition) {
+  ctx.tools.register({
+    ...definition,
+    output: {
+      schema: OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    execute: definition.execute.bind(service.tools),
+  })
+}
+
+export function apply(ctx, config = {}) {
+  const service = createCollaborationService(ctx, config)
+  const archiver = createReviewArchiver({
+    adapter: createHostArchiveAdapter(ctx),
+    store: service.store,
+    getSettings: () => loadSettings(config),
+    listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
+    ledgerFile: path.join(path.dirname(resolveReviewStateFile(config)), 'archive-ledger.json'),
+    logger: ctx.logger,
+  })
+  const reviews = createReviewService(ctx, config, service, archiver)
+  const updateReviewSettings = reviews.updateSettings
+  reviews.updateSettings = async (patch) => {
+    const result = await updateReviewSettings(patch)
+    try {
+      await archiver.settingsChanged()
+    } catch (error) {
+      ctx.logger?.warn?.('session-collab archive settings refresh failed: ' + (error?.message || error))
+    }
+    return result
+  }
+  service.setReviewAcquirer((id, review) => acquireReviewAgent(ctx, id, review))
+  service.setFallbackAttacher(args => attachFallback(args))
+  service.setArchiveLifecycleListener({
+    onTaskCompleted: (sessionId, taskId) => archiver.onTaskCompleted(sessionId, taskId),
+    onTaskCancelled: (sessionId, taskId) => archiver.onTaskCancelled(sessionId, taskId),
+    onTaskNotificationConsumed: (sessionId, taskId) => archiver.onTaskNotificationConsumed(sessionId, taskId),
+  })
+  service.reviews = reviews
+  service.version = PLUGIN_VERSION
+  service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
+  service.ready = (async () => {
+    await service.initialize()
+    const disposeWriteSafety = await installWriteSafetyGuard(ctx, { listTasks: () => service.listTasks() })
+    try {
+      service.setWriteSafetyInstaller(disposeWriteSafety)
+    } catch (error) {
+      await disposeWriteSafety()
+      throw error
+    }
+    await archiver.start()
+    const settings = await loadSettings(config)
+    service.setConcurrency(settings.maxConcurrent)
+    const pumping = service.pump()
+    void reviews.backfillReviewTitles?.().catch(error => {
+      ctx.logger?.warn?.('session-collab review title backfill failed: ' + (error?.message || error))
+    })
+    return pumping
+  })()
+  service.ready.catch(error => ctx.logger?.error?.('session-collab initialization: ' + (error?.message || error)))
+  const disposeRuntime = service.dispose
+  service.dispose = async () => {
+    await service.ready.catch(() => {})
+    await archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error)))
+    await disposeRuntime()
+  }
+  ctx.effect?.(() => () => archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error))))
+  ctx.provide?.('sessionCollab', service)
+  ctx.inject?.(['systemPrompt', 'tools'], scoped => {
+    scoped.systemPrompt.context({
+      name: 'session-collab:review-policy',
+      order: scoped.systemPrompt.getContextOrder('SUBAGENT_DELEGATION') + 1,
+      required: true,
+      text: ({ scope, toolSet }) => scoped.tools.get('collab_review', scope, toolSet) ? REVIEW_POLICY : '',
+    })
+  })
+  registerRpc(ctx, service, reviews, service.ready)
+
+  register(ctx, service, {
+    name: 'collab_delegate',
+    description:
+      '把开发任务交给指定的另一个 DSH 会话。用户明确指定目标时优先交给该会话；否则可参考 collab_status 自主复用合适的原审查者或选择其他会话，无需询问用户。修复后的复审可继续委派同一审查者，但历史上存在审查者不代表必须复用。任务文字写清选择该目标的理由和验收标准；完成后自动回传摘要并尝试唤醒来源会话。调度固定 target-session：同一目标会话串行，不同目标会话并行（即使同仓库或目录/权限范围重叠）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetSessionId: { type: 'string', description: '协作会话 ID，必须是主会话（session- 开头）。' },
+        repoPath: { type: 'string', description: '代码仓库的绝对路径；省略时使用当前会话的工作区路径。' },
+        accessMode: { type: 'string', enum: ['read', 'write'], description: '任务访问模式，默认 read；write 必须同时提供 writeScopes。' },
+        writeScopes: { type: 'array', items: { type: 'string' }, description: 'write 模式下相对 repoPath 的允许写入路径列表；省略或为空只读。' },
+        task: { type: 'string', description: '独立、明确的开发任务。' },
+        acceptance: { type: 'string', description: '协作者完成任务时必须满足的验收标准。' },
+        requestId: { type: 'string', description: '可选幂等键；重试同一委派调用时传入相同值，避免重复建任务。' },
+      },
+      required: ['targetSessionId', 'task', 'acceptance'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      return service.tools.delegate(args, exec)
+    },
+  })
+
+  register(ctx, service, {
+    name: 'collab_status',
+    description: '查看本会话作为发起方或协作者参与的任务、审查者状态、按目标会话计算的队列位置、结果和投递错误；发起或安排复审前可先检查这些信息来选择复用既有审查者或新建审查。',
+    parameters: {
+      type: 'object',
+      properties: { taskId: { type: 'string', description: '可选，只查看一条任务。' } },
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      return service.tools.status(args, exec)
+    },
+  })
+
+  register(ctx, service, {
+    name: 'collab_finish',
+    description: '协作者完成任务后用 collab_finish 提交结论、实际检查结果、改动文件与未决问题；过程通过 collab_progress 记录。被分配审查者遇到阻碍时通过 collab_progress 记录，最终在 openIssues 中交回来源；不得询问 TODO 板规划或开始许可。结果自动回传并尝试唤醒来源会话，由来源自行核对、必要时修复和复审。只有指定目标会话可调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: '协作任务编号。' },
+        summary: { type: 'string', description: '完成结果摘要，包含实际检查结果。' },
+        changedFiles: { type: 'array', items: { type: 'string' }, description: '本任务改动的文件路径。' },
+        openIssues: { type: 'array', items: { type: 'string' }, description: '尚未解决或无法验证的问题。' },
+      },
+      required: ['taskId', 'summary'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      return service.tools.finish(args, exec)
+    },
+  })
+
+  register(ctx, service, {
+    name: 'collab_cancel',
+    description: '取消一条尚未派发的排队任务。已派发任务需先确认协作者已停止，之后用 collab_recover 处理。',
+    parameters: {
+      type: 'object',
+      properties: { taskId: { type: 'string', description: '排队任务编号。' } },
+      required: ['taskId'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      return service.tools.cancel(args, exec)
+    },
+  })
+
+  register(ctx, service, {
+    name: 'collab_recover',
+    description:
+      '处理派发状态不明或确定未唤醒成功的任务。retry 会重新派发；abandon 会取消任务并释放该目标会话的占用。对 delivery-unknown 必须先人工检查目标会话与仓库，确认协作者不再工作后才能设置 confirmedSafe=true。',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: '需要恢复的任务编号。' },
+        action: { type: 'string', enum: ['retry', 'abandon'], description: '重新排队，或人工确认安全后取消任务并释放该目标会话占用。' },
+        confirmedSafe: { type: 'boolean', description: '仅在已确认目标会话不再执行该任务、仓库可安全释放时为 true。' },
+      },
+      required: ['taskId', 'action'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      return service.tools.recover(args, exec)
+    },
+  })
+
+  register(ctx, service, {
+    name: 'collab_progress',
+    description: '协作者记录实际审查发现、修改文件和检查结果，展示在同砚过程视图。仅被分配的会话可记录，不能用它宣布任务完成。',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        phase: { type: 'string', enum: ['review', 'modification', 'check', 'blocked'] },
+        summary: { type: 'string', description: '可核查的步骤结果，不包含隐含思维或凭据。' },
+        changedFiles: { type: 'array', items: { type: 'string' } },
+        checks: { type: 'array', items: { type: 'string' }, description: '真实执行的命令和结果。' },
+      },
+      required: ['taskId', 'phase', 'summary'], additionalProperties: false,
+    },
+    execute(args, exec) { return service.tools.progress(args, exec) },
+  })
+  register(ctx, service, {
+    name: 'collab_review',
+    description: '非平凡代码变更、复杂逻辑或风险较大的修复完成自测后可主动使用，无需用户点名或提醒；低影响小改动不必审查。新建固定 dsh-stack 模式的独立审查会话，默认与被审来源会话使用同一实际工作区。先参考 collab_status 查看现有审查关系：用户明确指定已有目标时优先用 collab_delegate；否则可按任务和上下文选择复用原审查者或新建本审查。仅有历史审查不强制复用；在任务文字中说明新建理由、范围、自测证据和验收标准。任务交给审查者后即视为来源已授权；被分配的审查者应按 scope 和验收直接执行，不询问 TODO 板规划或开始许可。审查者以 collab_progress 记录实际发现和检查，再用 collab_finish 提交结论；结果自动回传并尝试唤醒来源会话。被分配的审查者不得再递归创建审查者。模型沿用同砚设置；maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务可用 read/read_image、grep/glob 以及 shell/脚本/PTC 实测；write/edit 与写任务 shell 仍拒绝，shell/PTC 须自行保证不改业务文件并控制输出规模；无法执行的验证如实列入未决项。',
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string' }, acceptance: { type: 'string' },
+        repoPath: { type: 'string', description: '可选的明确审查工作区绝对路径。' },
+        requestId: { type: 'string', description: '同一请求的幂等键。结果未知时不要换键重建。' },
+      }, required: ['task','acceptance'], additionalProperties: false,
+    },
+    async execute(args, exec) { await service.ready; return reviews.create(args, exec) },
+  })
+  return service
+}

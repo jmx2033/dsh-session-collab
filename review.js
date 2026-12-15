@@ -1,0 +1,579 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
+import { resolveReviewWorkspace } from './workspace.js'
+import { PLUGIN_VERSION } from './version.js'
+
+export { loadSettings }
+
+const PRESET = 'dsh-stack'
+const MAIN_MODEL = 'gpt-6.3-astra'
+const ROUTE_CANDIDATES = [
+  ['xingchiapi-me', MAIN_MODEL], ['openminds-me', MAIN_MODEL], ['openminds', MAIN_MODEL], ['xingchiapi', MAIN_MODEL], ['omniai', MAIN_MODEL],
+  ['openminds-me', 'gpt-6.1-sol'], ['openminds', 'gpt-6.1-sol'], ['xingchiapi', 'gpt-6.2-sol'],
+  ['jarvisai', 'gpt-6.1-sol'], ['jarvisai', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['omniai-me', MAIN_MODEL],
+]
+// User's explicit fallback priority (numbers refer to the published list): 6, add omniai-me, 8, 9, 3, 1, 2, 4, 5, 11, 10.
+const FALLBACK_ROUTE_CANDIDATES = [
+  ['xingchiapi-me', MAIN_MODEL], ['omniai-me', MAIN_MODEL], ['xingchiapi', MAIN_MODEL], ['omniai', MAIN_MODEL],
+  ['xingchiapi', 'gpt-6.2-sol'], ['openminds-me', 'gpt-6.1-sol'], ['openminds', 'gpt-6.1-sol'], ['jarvisai', 'gpt-6.1-sol'],
+  ['openminds-me', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['jarvisai', MAIN_MODEL],
+]
+const EFFORT_PRIORITY = ['max', 'xhigh']
+const requestLocks = new Map()
+
+function hostService(ctx, key) {
+  try {
+    return typeof ctx?.get === 'function' ? ctx.get(key) : ctx?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+function inputText(value, name, max = 24000) {
+  if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} must not be empty`)
+  const normalized = value.trim()
+  if (normalized.length > max) throw new RangeError(`${name} exceeds ${max} characters`)
+  return normalized
+}
+
+function requestLock(key, operation) {
+  const previous = requestLocks.get(key) || Promise.resolve()
+  const current = previous.then(operation, operation)
+  const settled = current.then(() => undefined, () => undefined)
+  requestLocks.set(key, settled)
+  return current.finally(() => {
+    if (requestLocks.get(key) === settled) requestLocks.delete(key)
+  })
+}
+
+function reviewSessionTitle(sourceTitle, sourceSessionId, fallbackPath = '') {
+  const clean = typeof sourceTitle === 'string'
+    ? sourceTitle.replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim()
+    : ''
+  const repoName = typeof fallbackPath === 'string'
+    ? fallbackPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop().trim()
+    : ''
+  const base = clean && clean !== sourceSessionId ? clean : (repoName || sourceSessionId)
+  const chars = [...`审查：${base}`]
+  return chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('')
+}
+
+async function sourceSessionTitle(ctx, sourceSessionId) {
+  const query = hostService(ctx, 'sessionQuery')
+  if (typeof query?.observeSession === 'function') {
+    try {
+      const observation = await query.observeSession(sourceSessionId)
+      try {
+        const title = observation?.projections?.values?.title
+        if (typeof title === 'string' && title.trim()) return title
+      } finally {
+        observation?.[Symbol.dispose]?.()
+      }
+    } catch {}
+  }
+  const controller = hostService(ctx, 'sessionController')
+  if (typeof controller?.list === 'function') {
+    try {
+      const page = await controller.list({}, new AbortController().signal)
+      const row = Array.isArray(page?.items) ? page.items.find(item => item?.sessionId === sourceSessionId) : undefined
+      const title = row?.projections?.values?.title
+      if (typeof title === 'string' && title.trim()) return title
+    } catch {}
+  }
+  return undefined
+}
+
+async function applyReviewSessionTitle(ctx, controller, sessionId, title) {
+  if (!title || typeof controller?.rename !== 'function') return false
+  try {
+    const result = await controller.rename({ sessionId, title })
+    if (!result || typeof result.title !== 'string' || !result.title) {
+      throw new Error('sessionController.rename returned no confirmed title')
+    }
+    return true
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: review session title could not be set for ${sessionId}: ${error?.message || error}`)
+    return false
+  }
+}
+
+function modelIdentity(value) {
+  return value && typeof value.provider === 'string' && typeof value.model === 'string'
+    ? { provider: value.provider, model: value.model }
+    : undefined
+}
+
+async function providerCatalog(ctx) {
+  const llm = hostService(ctx, 'llm')
+  if (typeof llm?.listProviders !== 'function' || typeof llm?.listModels !== 'function') {
+    throw new Error('DSH llm provider catalog is unavailable')
+  }
+  const providers = llm.listProviders()
+  if (!Array.isArray(providers)) throw new Error('DSH llm provider catalog returned an invalid result')
+  return Promise.all(providers.map(async provider => {
+    if (!provider || typeof provider.id !== 'string') throw new Error('DSH llm provider catalog contains an invalid provider')
+    try {
+      const models = await llm.listModels(provider.id)
+      return { ...provider, models: models.map(model => ({ id: model.id, name: model.name })) }
+    } catch (error) {
+      return { ...provider, models: [], modelError: error instanceof Error ? error.message : String(error) }
+    }
+  }))
+}
+
+async function findRoutes(ctx, providerIds, model) {
+  const llm = hostService(ctx, 'llm')
+  const providers = [...new Set(providerIds)]
+  const routes = []
+  const errors = []
+  for (const provider of providers) {
+    try {
+      const models = await llm.listModels(provider)
+      if (!models.some(row => row.id === model)) {
+        errors.push(`${provider}/${model} is absent from the live model catalog`)
+        continue
+      }
+      const info = await llm.resolveModelInfo(provider, model)
+      const supported = new Set((info?.reasoning?.efforts || []).map(row => row.id))
+      const reasoningEffort = EFFORT_PRIORITY.find(value => supported.has(value))
+      if (!reasoningEffort) {
+        errors.push(`${provider}/${model} supports neither max nor xhigh reasoning`)
+        continue
+      }
+      const resolved = await llm.resolveCallConfig({ provider, model, reasoningEffort })
+      const actual = modelIdentity(resolved)
+      if (!actual || actual.provider !== provider || actual.model !== model || resolved.reasoningEffort !== reasoningEffort) {
+        errors.push(`${provider}/${model} did not resolve to the requested route and reasoning depth`)
+        continue
+      }
+      routes.push({ provider, model, reasoningEffort })
+    } catch (error) {
+      errors.push(`${provider}/${model}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { routes, errors }
+}
+
+function routeKey(route) {
+  return `${route.provider}\u0000${route.model}\u0000${route.reasoningEffort}`
+}
+
+async function routePool(ctx, catalog, candidates = ROUTE_CANDIDATES) {
+  const available = new Set(catalog.map(provider => provider.id))
+  return (await Promise.all(candidates.filter(([provider]) => available.has(provider))
+    .map(([provider, model]) => findRoutes(ctx, [provider], model)))).flatMap(result => result.routes)
+}
+
+function orderedFallbackRoutes(pool, primary) {
+  const seen = new Set([routeKey(primary)])
+  return pool.filter(route => {
+    const key = routeKey(route)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function fallbackCandidates(settings) {
+  if (!Array.isArray(settings?.routePool) || settings.routePool.length === 0) return FALLBACK_ROUTE_CANDIDATES
+  return settings.routePool.map(entry => {
+    const slash = entry.indexOf('/')
+    return [entry.slice(0, slash), entry.slice(slash + 1)]
+  })
+}
+
+function fallbackFields(fallbackRoutes) {
+  const fallback = fallbackRoutes[0]
+  return {
+    fallbackProvider: fallback?.provider || '',
+    fallbackModel: fallback?.model || '',
+    fallbackReasoningEffort: fallback?.reasoningEffort || '',
+    fallbackRoutes,
+  }
+}
+
+async function chooseRoutePlan(ctx, catalog, settings) {
+  if (settings.reviewProvider && !settings.reviewModel) {
+    throw new TypeError('已指定审查供应商，请同时选择一个模型；系统不会猜测供应商默认模型。')
+  }
+  const pool = await routePool(ctx, catalog)
+  const requestedModel = settings.reviewModel || MAIN_MODEL
+  const primaryResult = settings.reviewProvider ? await findRoutes(ctx, [settings.reviewProvider], requestedModel) : { routes: pool }
+  let primary = primaryResult.routes[0]
+  let fallbackReason = ''
+  if (!primary) {
+    primary = pool[0]
+    if (!primary) throw new Error(`审查模型不可用；${requestedModel}及批准的候选池没有支持 max/xhigh 的可用路由。`)
+    fallbackReason = `首选 ${requestedModel} 路由不可用，创建前切换为 ${primary.provider}/${primary.model} (${primary.reasoningEffort})。`
+  }
+  const fallbackPool = await routePool(ctx, catalog, fallbackCandidates(settings))
+  return {
+    ...primary,
+    ...fallbackFields(orderedFallbackRoutes(fallbackPool, primary)),
+    fallbackReason,
+  }
+}
+
+async function requirePreset(ctx) {
+  const presets = hostService(ctx, 'agentPresets')
+  if (typeof presets?.resolve !== 'function') throw new Error('DSH agentPresets service is unavailable')
+  const result = await presets.resolve(PRESET)
+  if (!result || result.id !== PRESET || result.broken) {
+    throw new Error(`required review preset ${PRESET} is unavailable${result?.broken ? `: ${result.broken}` : ''}`)
+  }
+}
+
+function workspaceRegistry(ctx) {
+  const registry = hostService(ctx, 'workspaceRegistry')
+  if (!registry || typeof registry.resolveByPath !== 'function') throw new Error('DSH workspaceRegistry is unavailable')
+  return registry
+}
+
+async function resolveSessionAgent(controller, id) {
+  const result = await controller.resolveAgent(id)
+  if (result?.error) return { error: result.error }
+  if (!result?.agent) throw new Error(`sessionController.resolveAgent(${id}) returned an invalid result`)
+  return { agent: result.agent }
+}
+
+function resolutionError(error) {
+  return Object.assign(new Error(error?.message || `sessionController.resolveAgent failed: ${String(error)}`), {
+    rpcCode: error?.code,
+  })
+}
+
+async function assertLiveReviewAgent(ctx, id, review, agent) {
+  if (!agent || agent.id !== id || typeof agent.followup !== 'function') {
+    throw new Error(`sessionController.resolveAgent(${id}) returned no live review agent`)
+  }
+  const presets = hostService(ctx, 'agentPresets')
+  const actualPreset = typeof presets?.composedPreset === 'function' ? presets.composedPreset(agent.ctx) : undefined
+  if (actualPreset !== PRESET || review?.preset !== PRESET) {
+    throw new Error(`review session ${id} is not physically mounted with ${PRESET}`)
+  }
+  const registry = workspaceRegistry(ctx)
+  if (review.workspaceId === null) {
+    const assigned = registry.list().some(workspace => workspace.sessionIds.includes(id))
+    if (assigned || agent.session?.header?.cwd !== review.workspace) throw new Error(`review session ${id} no longer has its verified unassigned workspace identity`)
+  } else {
+    const workspace = typeof review.workspaceId === 'string' ? registry.get(review.workspaceId) : await registry.resolveByPath(review.workspace)
+    if (!workspace || workspace.path !== review.workspace || !Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(id)) {
+      throw new Error(`review session ${id} is not attached to workspace ${review.workspace}`)
+    }
+  }
+  return agent
+}
+
+export async function verifyReviewSession(ctx, id, review) {
+  const controller = hostService(ctx, 'sessionController')
+  if (typeof controller?.resolveAgent !== 'function') throw new Error('DSH sessionController.resolveAgent is unavailable')
+  const result = await resolveSessionAgent(controller, id)
+  if (result.error) throw resolutionError(result.error)
+  return assertLiveReviewAgent(ctx, id, review, result.agent)
+}
+
+async function applyModelSelection(ctx, agent, route) {
+  const llm = hostService(ctx, 'llm')
+  if (typeof llm?.resolveCallConfig !== 'function') throw new Error('DSH llm.resolveCallConfig is unavailable')
+  const resolved = await llm.resolveCallConfig({
+    provider: route.provider,
+    model: route.model,
+    reasoningEffort: route.reasoningEffort,
+  })
+  const exact = modelIdentity(resolved)
+  if (!exact || exact.provider !== route.provider || exact.model !== route.model
+    || resolved.reasoningEffort !== route.reasoningEffort) {
+    throw new Error('review model configuration did not resolve to the selected provider, model, and reasoning depth')
+  }
+  if (typeof agent?.model?.select !== 'function' || typeof agent?.model?.current !== 'function') {
+    throw new Error('review Agent does not expose session-local model selection')
+  }
+  agent.model.select({ provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort })
+  const actual = agent.model.current()
+  if (actual?.provider !== route.provider || actual?.model !== route.model
+    || actual?.reasoningEffort !== route.reasoningEffort) {
+    throw new Error('review Agent did not retain the selected model and reasoning depth')
+  }
+}
+
+export async function acquireReviewAgent(ctx, id, review) {
+  const agent = await verifyReviewSession(ctx, id, review)
+  const route = { provider: review?.provider, model: review?.model, reasoningEffort: review?.reasoningEffort }
+  if (!route.provider || !route.model || !EFFORT_PRIORITY.includes(route.reasoningEffort)) {
+    throw new Error('review record has no verified provider, model, and supported reasoning depth')
+  }
+  const llm = hostService(ctx, 'llm')
+  const resolved = await llm.resolveCallConfig(route)
+  const exact = modelIdentity(resolved)
+  if (!exact || exact.provider !== route.provider || exact.model !== route.model
+    || resolved.reasoningEffort !== route.reasoningEffort) {
+    throw new Error('persisted review model route is no longer available')
+  }
+  const current = agent.model?.current?.()
+  if (current?.provider !== route.provider || current?.model !== route.model
+    || current?.reasoningEffort !== route.reasoningEffort) {
+    await applyModelSelection(ctx, agent, route)
+  }
+  return agent
+}
+
+function requestFingerprint(args, sourceSessionId) {
+  return createHash('sha256').update(JSON.stringify({
+    sourceSessionId,
+    task: args.task,
+    acceptance: args.acceptance,
+    repoPath: typeof args.repoPath === 'string' ? args.repoPath.trim() : '',
+  })).digest('hex')
+}
+
+function requestRecord(state, requesterId, requestId) {
+  return state.requests.find(row => row.requesterId === requesterId && row.requestId === requestId)
+}
+
+export function createReviewService(ctx, config = {}, service, archiver) {
+  async function getSettings() {
+    const [settings, providers] = await Promise.all([loadSettings(config), providerCatalog(ctx)])
+    return { settings, providers, version: PLUGIN_VERSION }
+  }
+
+  async function updateSettings(patch) {
+    const [settings, providers] = await Promise.all([saveSettings(config, patch), providerCatalog(ctx)])
+    return { settings, providers, version: PLUGIN_VERSION }
+  }
+
+  async function create(args, exec) {
+    const requesterId = inputText(exec?.agent?.id, 'exec.agent.id', 256)
+    const sourceSessionId = inputText(args?.sourceSessionId || requesterId, 'sourceSessionId', 256)
+    if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
+    const task = inputText(args?.task, 'task')
+    const acceptance = inputText(args?.acceptance, 'acceptance')
+    const suppliedRequestId = typeof args?.requestId === 'string' ? args.requestId.trim() : ''
+    if (suppliedRequestId.length > 160) throw new RangeError('requestId exceeds 160 characters')
+    const requestId = suppliedRequestId || randomUUID()
+    const fingerprint = requestFingerprint({ ...args, task, acceptance }, sourceSessionId)
+    const lockKey = `${requesterId}\u0000${requestId}`
+
+    return requestLock(lockKey, async () => {
+      let state = await loadReviewState(config)
+      let record = requestRecord(state, requesterId, requestId)
+      if (record && record.fingerprint !== fingerprint) {
+        throw new Error('requestId was already used for a different review request')
+      }
+      if (record?.receipt) {
+        if (archiver !== undefined) {
+          if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
+          await archiver.restore(record.sessionId)
+        }
+        return { ...record.receipt, duplicateRequest: true }
+      }
+      if (record && !record.sessionTitle) {
+        record.sessionTitle = reviewSessionTitle(await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, record.review?.repoPath)
+        await updateReviewState(config, next => {
+          const stored = requestRecord(next, requesterId, requestId)
+          if (!stored || stored.sessionTitle) return false
+          stored.sessionTitle = record.sessionTitle
+          return true
+        })
+      }
+
+      if (!record) {
+        const settings = await loadSettings(config)
+        const workspace = await resolveReviewWorkspace(ctx, { ...args, sourceSessionId }, settings, exec)
+        const catalog = await providerCatalog(ctx)
+        const route = await chooseRoutePlan(ctx, catalog, settings)
+        const sessionTitle = reviewSessionTitle(await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
+        await requirePreset(ctx)
+        const review = {
+          workspace: workspace.workspace,
+          workspaceId: workspace.workspaceId,
+          repoPath: workspace.repoPath,
+          workspaceReason: workspace.workspaceReason,
+          provider: route.provider,
+          model: route.model,
+          reasoningEffort: route.reasoningEffort,
+          fallbackProvider: route.fallbackProvider,
+          fallbackModel: route.fallbackModel,
+          fallbackReasoningEffort: route.fallbackReasoningEffort,
+          fallbackReason: route.fallbackReason,
+          fallbackRoutes: route.fallbackRoutes,
+          preset: PRESET,
+        }
+        record = {
+          requesterId,
+          requestId,
+          fingerprint,
+          sessionId: `session-${randomUUID()}`,
+          workspaceId: workspace.workspaceId,
+          review,
+          sessionTitle,
+          status: 'creating',
+          createdAt: new Date().toISOString(),
+        }
+        await updateReviewState(config, next => {
+          const raced = requestRecord(next, requesterId, requestId)
+          if (raced) throw new Error('review request reservation changed unexpectedly')
+          next.requests.push(record)
+          return true
+        })
+      }
+
+      const controller = hostService(ctx, 'sessionController')
+      if (typeof controller?.create !== 'function' || typeof controller?.resolveAgent !== 'function') {
+        throw new Error('DSH sessionController create/resolveAgent APIs are unavailable')
+      }
+      await requirePreset(ctx)
+      let agent
+      const resolved = await resolveSessionAgent(controller, record.sessionId)
+      if (resolved.error && resolved.error.code !== 'session/not-found') throw resolutionError(resolved.error)
+      if (resolved.agent) {
+        agent = await assertLiveReviewAgent(ctx, record.sessionId, record.review, resolved.agent)
+      } else {
+        let candidateRegistered = false
+        if (archiver !== undefined) {
+          if (!archiver || typeof archiver.registerCreatedCandidate !== 'function'
+            || typeof archiver.confirmCreatedCandidate !== 'function'
+            || typeof archiver.discardCreatedCandidate !== 'function') {
+            throw new Error('review archive candidate API is incomplete')
+          }
+          try {
+            candidateRegistered = await archiver.registerCreatedCandidate(record.sessionId) === true
+          } catch (error) {
+            ctx.logger?.warn?.(`session-collab: review observer setup failed for ${record.sessionId}: ${error?.message || error}`)
+            throw new Error(`review source observer did not become ready for ${record.sessionId}`, { cause: error })
+          }
+          if (!candidateRegistered) throw new Error(`review source observer did not become ready for ${record.sessionId}`)
+        }
+        try {
+          const created = await controller.create({ sessionId: record.sessionId, ...(record.workspaceId === null ? { cwd: record.review.workspace } : { workspaceId: record.workspaceId }), agentPreset: PRESET })
+          if (created?.sessionId !== record.sessionId || created.agentPreset !== PRESET) {
+            throw new Error(`sessionController.create did not confirm the requested ${PRESET} review session`)
+          }
+          agent = await verifyReviewSession(ctx, record.sessionId, record.review)
+          if (candidateRegistered && typeof archiver?.confirmCreatedCandidate === 'function') {
+            await archiver.confirmCreatedCandidate(record.sessionId)
+          }
+        } catch (error) {
+          if (candidateRegistered && typeof archiver?.discardCreatedCandidate === 'function') {
+            try {
+              await archiver.discardCreatedCandidate(record.sessionId)
+            } catch (discardError) {
+              ctx.logger?.warn?.(`session-collab: review observer cleanup failed for ${record.sessionId}: ${discardError?.message || discardError}`)
+            }
+          }
+          throw error
+        }
+      }
+      await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
+      await service.initialize?.()
+      const previous = service.store && (await service.store.list()).find(row => row.requesterId === requesterId && row.requestId === requestId)
+      if (previous) record.review = previous.review || record.review
+      else await applyModelSelection(ctx, agent, record.review)
+
+      const delegation = service?.tools?.delegate
+      if (typeof delegation !== 'function') throw new Error('service.tools.delegate is unavailable')
+      const receipt = await delegation.call(service.tools, {
+        targetSessionId: record.sessionId,
+        repoPath: record.review.repoPath || record.review.workspace,
+        task,
+        acceptance,
+        accessMode: 'read',
+        writeScopes: [],
+        requestId,
+      }, exec, record.review)
+      if (!receipt || typeof receipt.taskId !== 'string' || typeof receipt.status !== 'string') {
+        throw new Error('review delegate returned an incomplete task receipt')
+      }
+      const result = {
+        ...receipt,
+        repoPath: record.review.repoPath || record.review.workspace,
+        review: record.review,
+        duplicateRequest: Boolean(receipt.duplicateRequest),
+      }
+      await updateReviewState(config, next => {
+        const stored = requestRecord(next, requesterId, requestId)
+        if (!stored) throw new Error('review request record disappeared before receipt persistence')
+        stored.status = 'delegated'
+        stored.receipt = result
+        stored.updatedAt = new Date().toISOString()
+        return result
+      })
+      if (archiver && typeof archiver.archiveNow === 'function') {
+        const archivedIds = hostService(ctx, 'workspaceRegistry')?.archivedSessionIds
+        const archived = new Set(Array.isArray(archivedIds) ? archivedIds : [])
+        for (const previous of state.requests) {
+          if (!previous || previous.sessionId === record.sessionId || previous.requesterId !== requesterId
+            || previous.status !== 'delegated' || archived.has(previous.sessionId)) continue
+          try {
+            await archiver.archiveNow(previous.sessionId)
+          } catch (error) {
+            ctx.logger?.warn?.(`session-collab: previous review session ${previous.sessionId} could not be archived immediately: ${error?.message || error}`)
+          }
+        }
+      }
+      return result
+    })
+  }
+
+  async function backfillReviewTitles() {
+    const controller = hostService(ctx, 'sessionController')
+    if (typeof controller?.rename !== 'function' || typeof controller?.list !== 'function') return { renamed: 0, failed: 0 }
+    const state = await loadReviewState(config)
+    let page
+    try {
+      page = await controller.list({}, new AbortController().signal)
+    } catch {
+      return { renamed: 0, failed: 0 }
+    }
+    const rows = Array.isArray(page?.items) ? page.items : []
+    const byId = new Map(rows.map(row => [row?.sessionId, row]))
+    let renamed = 0
+    let failed = 0
+    for (const record of state.requests) {
+      if (!record || typeof record.sessionId !== 'string' || record.status !== 'delegated') continue
+      const current = byId.get(record.sessionId)
+      const currentTitle = current?.projections?.values?.title
+      if (typeof currentTitle === 'string' && currentTitle.trim() && currentTitle !== record.sessionId) continue
+      const requesterTitle = byId.get(record.requesterId)?.projections?.values?.title
+      const title = record.sessionTitle || reviewSessionTitle(requesterTitle, record.requesterId, record.review?.repoPath)
+      const ok = await applyReviewSessionTitle(ctx, controller, record.sessionId, title)
+      if (!ok) {
+        failed += 1
+        continue
+      }
+      renamed += 1
+      try {
+        await updateReviewState(config, next => {
+          const stored = next.requests.find(row => row.sessionId === record.sessionId)
+          if (!stored || stored.sessionTitle === title) return false
+          stored.sessionTitle = title
+          return true
+        })
+      } catch {}
+    }
+    return { renamed, failed }
+  }
+
+  async function refreshReviewRoutes(review) {
+    if (!review || !review.provider || !review.model || !EFFORT_PRIORITY.includes(review.reasoningEffort)) return undefined
+    const catalog = await providerCatalog(ctx)
+    const settings = await loadSettings(config)
+    const pool = await routePool(ctx, catalog, fallbackCandidates(settings))
+    const primary = { provider: review.provider, model: review.model, reasoningEffort: review.reasoningEffort }
+    return fallbackFields(orderedFallbackRoutes(pool, primary))
+  }
+
+  return {
+    getSettings,
+    updateSettings,
+    create,
+    refreshReviewRoutes,
+    backfillReviewTitles,
+    listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
+    restoreReviewTarget: async (sessionId, afterRestore) => {
+      if (!archiver || typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
+      const created = await listCreatedReviewSessionIds(config)
+      if (!created.includes(sessionId)) throw new Error(`session ${sessionId} has no verified review provenance`)
+      return archiver.restore(sessionId, afterRestore)
+    },
+  }
+}

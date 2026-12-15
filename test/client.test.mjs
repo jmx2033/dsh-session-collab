@@ -1,0 +1,640 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import vm from 'node:vm'
+import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+
+const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+let stateValues = []
+let stateIndex = 0
+let plugin
+const sessionStore = new Map()
+const storageControl = { failure: false }
+const React = {
+  Fragment: Symbol('Fragment'),
+  createElement: (type, props, ...children) => ({ type, props: { ...props, children: children.flat(Infinity).filter(value => value !== null && value !== undefined && value !== false) } }),
+  useState(initial) {
+    const index = stateIndex++
+    if (index >= stateValues.length) stateValues[index] = typeof initial === 'function' ? initial() : initial
+    return [stateValues[index], value => { stateValues[index] = typeof value === 'function' ? value(stateValues[index]) : value }]
+  },
+  useEffect: () => {},
+  useRef: value => ({ current: value }),
+  useMemo: callback => callback(),
+  useCallback: callback => callback,
+}
+vm.runInNewContext(source, {
+  window: { sessionStorage: { getItem(key) { if (storageControl.failure) throw new Error('storage denied'); return sessionStore.get(key) ?? null }, setItem(key, value) { if (storageControl.failure) throw new Error('storage denied'); sessionStore.set(key, String(value)) }, removeItem(key) { if (storageControl.failure) throw new Error('storage denied'); sessionStore.delete(key) } }, __ModuleLoader__: { load(definition) { plugin = definition.factory(name => { assert.equal(name, 'react'); return React }) } } },
+  Intl, Date, Set, Map, Math, console, setTimeout, clearTimeout, crypto: { randomUUID },
+}, { filename: 'client.js' })
+const ui = plugin.__test
+const plain = value => JSON.parse(JSON.stringify(value))
+function component(fn, props, states = []) { stateIndex = 0; stateValues = states; return fn(props) }
+function find(node, predicate) {
+  if (!node || typeof node !== 'object') return undefined
+  if (predicate(node)) return node
+  for (const child of node.props?.children || []) { const result = find(child, predicate); if (result) return result }
+}
+function text(node) {
+  if (node === undefined || node === null || node === false) return ''
+  if (typeof node !== 'object') return String(node)
+  if (typeof node.type === 'function') return text(node.type(node.props))
+  return (node.props?.children || []).map(text).join(' ')
+}
+const task = {
+  id: 'task-one', requesterId: 'session-author', targetSessionId: 'session-reviewer',
+  task: '检查协作状态回传', acceptance: '给出可复现依据', repoPath: 'D:\\repo',
+  status: 'dispatched', createdAt: '2026-12-13T16:00:00Z', updatedAt: '2026-12-13T16:01:00Z',
+}
+const sessions = [{ id: 'session-author', title: '主开发会话' }, { id: 'session-reviewer', title: '审查会话' }]
+
+test('Connection RPC uses the shared API channel with slash-separated feature endpoints', async () => {
+  const calls = []
+  const responses = {
+    'session-collab/snapshot': { tasks: [], sessions: [] }, 'session-collab/settings/get': { settings: ui.DEFAULTS, providers: [] },
+    'session-collab/settings/update': { settings: ui.DEFAULTS, providers: [] }, 'session-collab/session/catalog': { workspaces: [{ id: 'workspace', title: '样本工作区', path: 'D:\\workspace' }], sessions: [], truncated: false }, 'session-collab/review/create': { taskId: task.id, status: 'queued' },
+    'session-collab/task/action': { taskId: task.id, status: 'cancelled' }, 'session-collab/styles': '.ty-root{}',
+  }
+  const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: responses[args[1]] } })
+  assert.deepEqual(plain(await api.snapshot()), { tasks: [], sessions: [] })
+  await api.snapshot('session-author')
+  await api.snapshot('session-author', 100)
+  assert.deepEqual(plain(await api.getSessionCatalog()), responses['session-collab/session/catalog'])
+  await api.getSettings()
+  await api.updateSettings({ reviewModel: 'review-model' })
+  await api.createReview({ sourceSessionId: 'session-author', task: 'review', acceptance: 'proof', requestId: 'stable' })
+  await api.taskAction({ taskId: task.id, sourceSessionId: task.requesterId, action: 'cancel' })
+  await api.styles()
+  assert.deepEqual(plain(calls), [
+    ['/api', 'session-collab/snapshot', {}],
+    ['/api', 'session-collab/snapshot', { sessionId: 'session-author' }],
+    ['/api', 'session-collab/snapshot', { sessionId: 'session-author', offset: 100 }],
+    ['/api', 'session-collab/session/catalog', null],
+    ['/api', 'session-collab/settings/get', null],
+    ['/api', 'session-collab/settings/update', { patch: { reviewModel: 'review-model' } }],
+    ['/api', 'session-collab/review/create', { sourceSessionId: 'session-author', task: 'review', acceptance: 'proof', requestId: 'stable' }],
+    ['/api', 'session-collab/task/action', { taskId: task.id, sourceSessionId: task.requesterId, action: 'cancel' }],
+    ['/api', 'session-collab/styles', null],
+  ])
+})
+
+test('RPC failures and incomplete mutation receipts cannot produce success', async () => {
+  const failed = ui.createApi(async () => ({ ok: false, error: { message: '配置无效' } }))
+  await assert.rejects(failed.getSettings(), /配置无效/)
+  for (const value of [undefined, {}, { ok: false, error: '拒绝操作' }]) {
+    const incomplete = ui.createApi(async () => ({ ok: true, value }))
+    await assert.rejects(incomplete.updateSettings({}))
+    await assert.rejects(incomplete.createReview({}))
+    await assert.rejects(incomplete.taskAction({ taskId: task.id, action: 'cancel' }))
+  }
+  const mismatch = ui.createApi(async () => ({ ok: true, value: { taskId: 'wrong-task', status: 'cancelled' } }))
+  await assert.rejects(mismatch.taskAction({ taskId: task.id, action: 'cancel' }))
+  for (const taskId of [0, {}, '   ']) {
+    const malformed = ui.createApi(async () => ({ ok: true, value: { taskId, status: 'queued' } }))
+    await assert.rejects(malformed.createReview({ requestId: 'stable' }), /回执不完整/)
+  }
+  const unknownStatus = ui.createApi(async () => ({ ok: true, value: { taskId: 'valid-id', status: 'future-state' } }))
+  await assert.rejects(unknownStatus.createReview({ requestId: 'stable' }), /回执不完整/)
+})
+
+test('snapshot keeps every collaboration task and prioritizes current participation', () => {
+  const older = { ...task, id: 'older', updatedAt: '2026-12-13T15:01:00Z' }
+  const multi = { ...task, id: 'multi', requesterId: 'session-other', targetSessionId: 'session-third', participants: [{ sessionId: 'session-author', role: 'editor' }], updatedAt: '2026-12-13T16:02:00Z' }
+  const other = { ...task, id: 'private', requesterId: 'session-other', targetSessionId: 'session-third' }
+  const snapshot = ui.normalizeSnapshot({ tasks: [older, task, task, other, multi], sessions }, 'session-author')
+  assert.deepEqual(plain(snapshot.tasks.map(row => row.id)), ['multi', 'task-one', 'older', 'private'])
+  const noRelated = ui.normalizeSnapshot({ tasks: [older, other], sessions }, 'session-absent')
+  assert.deepEqual(plain(noRelated.tasks.map(row => row.id)), ['private', 'older'])
+  assert.throws(() => ui.normalizeSnapshot({}, 'session-author'), /数据格式/)
+})
+
+test('empty current-session filter keeps the rail and can return to global tasks without fetching', () => {
+  let fetches = 0
+  const api = { snapshot() { fetches++; throw new Error('filtering must not fetch') } }
+  const unrelated = { ...task, id: 'global-other', requesterId: 'session-other', targetSessionId: 'session-third' }
+  const data = { tasks: [unrelated], sessions, capabilities: { createReview: true, taskActions: true } }
+  const states = current => ['session-author', null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current, query: '', filter: 'all' }]
+  const filtered = component(ui.CollaborationView, { api, sessionId: 'session-author' }, states(true))
+  const emptyRail = find(filtered, node => node.type === ui.TaskRail)
+  assert.ok(emptyRail, 'the task rail and its scope controls remain mounted for zero matches')
+  assert.equal(emptyRail.props.tasks.length, 0)
+  const railText = text(component(ui.TaskRail, emptyRail.props))
+  assert.match(railText, /所有会话/)
+  assert.match(railText, /当前会话/)
+  const all = component(ui.CollaborationView, { api, sessionId: 'session-author' }, states(false))
+  const fullRail = find(all, node => node.type === ui.TaskRail)
+  assert.equal(fullRail.props.tasks[0].id, 'global-other')
+  assert.equal(fetches, 0)
+})
+
+test('participant structure reserves additional participants without duplicating the principals', () => {
+  const value = ui.participantsOf({ ...task, participants: [{ sessionId: 'session-reviewer', role: 'editor', status: 'modifying' }, { sessionId: 'session-third', role: 'collaborator' }] })
+  assert.equal(value.length, 3)
+  assert.equal(value.find(row => row.sessionId === 'session-reviewer').role, 'editor')
+})
+
+test('timeline uses recorded events without inventing review progress', () => {
+  const milestones = ui.timelineOf(task)
+  assert.deepEqual(plain(milestones.map(row => row.id)), ['created'])
+  assert.equal(milestones[0].text, task.task)
+  const events = ui.timelineOf({ ...task, events: [{ id: 'review-log', type: 'review', at: '2026-12-13T16:01:00Z', text: '<script>not HTML</script>' }] })
+  assert.equal(events.length, 1)
+  assert.equal(events[0].text, '<script>not HTML</script>')
+  assert.equal(events[0].title, '审查记录')
+})
+
+test('legacy results and delivery failures are visible as actual milestones', () => {
+  const rows = ui.timelineOf({ ...task, deliveryError: '连接中断', dispatchedAt: task.updatedAt, completedAt: '2026-12-13T16:02:00Z', result: { summary: '两项已核实' } })
+  assert.deepEqual(plain(rows.map(row => row.id)), ['created', 'dispatched', 'delivery-error', 'completed'])
+  assert.equal(rows.at(-1).text, '两项已核实')
+})
+
+test('review preset is immutable in defaults, read normalization, and write payloads', () => {
+  assert.equal(ui.DEFAULTS.defaultWorkspace, 'D:\\code_review')
+  assert.equal(ui.DEFAULTS.reviewPreset, 'dsh-stack')
+  assert.equal(ui.normalizeSettings({ reviewPreset: 'other' }).reviewPreset, 'dsh-stack')
+  assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: 'other' }).reviewPreset, 'dsh-stack')
+  assert.ok(!text(component(ui.SettingsView, { api: {} }, [ui.DEFAULTS, [], '', false, false, 0])).includes('更改预设'))
+})
+
+test('settings accept nonnegative safe archive concurrency integers and a nonempty workspace', () => {
+  assert.equal(ui.DEFAULTS.archiveConcurrency, 1)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: '' }), /非负安全整数/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: -1 }), /非负安全整数/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: 1.5 }), /非负安全整数/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: Number.NaN }), /非负安全整数/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: Number.MAX_SAFE_INTEGER + 1 }), /非负安全整数/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, pollIntervalMs: 1000 }), /2–60/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, defaultWorkspace: ' ' }), /工作区/)
+  const unlimited = ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: '0' })
+  assert.equal(unlimited.archiveConcurrency, 0)
+  const patch = ui.settingsPatch({ ...ui.DEFAULTS, archiveConcurrency: '12', pollIntervalMs: 12000, defaultWorkspace: ' D:\\review ' })
+  assert.equal(patch.archiveConcurrency, 12)
+  assert.equal(patch.defaultWorkspace, 'D:\\review')
+  assert.equal(ui.stamp('invalid'), '时间未记录')
+  assert.equal(ui.statusOf('unrecognized')[0], '状态未知')
+})
+
+test('session catalog validates directory metadata independently of mutation receipts', async () => {
+  const catalog = { workspaces: [{ id: 'workspace', path: 'D:\\workspace', title: 'Workspace' }], sessions: [{ id: 'session', title: 'Session', workspaceId: 'workspace', cwd: 'D:\\workspace\\repo', status: 'idle', selectable: true }], truncated: false }
+  assert.deepEqual(plain(await ui.createApi(async (channel, endpoint, payload) => { assert.equal(channel, '/api'); assert.equal(endpoint, 'session-collab/session/catalog'); assert.equal(payload, null); return { ok: true, value: catalog } }).getSessionCatalog()), catalog)
+  for (const value of [{ workspaces: [], sessions: [], truncated: true }, { workspaces: [], sessions: [{ id: 'x', title: 'X', workspaceId: 'missing', cwd: '', status: 'idle', selectable: true }], truncated: false }]) {
+    await assert.rejects(ui.createApi(async () => ({ ok: true, value })).getSessionCatalog(), /目录不完整/)
+  }
+})
+
+test('detail renders requester, reviewer, recorded process, and acceptance', () => {
+  const detail = component(ui.TaskDetail, { task, sessions, onBack() {} })
+  const output = text(detail)
+  assert.match(output, /主开发会话/)
+  assert.match(output, /审查会话/)
+  assert.match(output, /发起委托/)
+  assert.match(output, /任务里程碑/)
+  assert.match(output, /给出可复现依据/)
+})
+
+test('recovery requires explicit confirmation and otherwise sends no action', async () => {
+  const calls = []
+  const api = { taskAction: async value => calls.push(value) }
+  let done = false
+  const dialog = checked => component(ui.ActionDialog, { api, sessionId: task.requesterId, task: { ...task, status: 'delivery-unknown' }, action: 'retry', onClose() {}, onDone() { done = true } }, [checked, false, ''])
+  await find(dialog(false), node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 0)
+  assert.equal(done, false)
+  await find(dialog(true), node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(plain(calls), [{ taskId: task.id, sourceSessionId: task.requesterId, action: 'retry', confirmedSafe: true }])
+  assert.equal(done, true)
+})
+
+test('review fails closed when pending session storage cannot be read or is corrupt', async () => {
+  sessionStore.clear()
+  const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }
+  sessionStore.set('session-collab-pending-review', JSON.stringify(original))
+  storageControl.failure = true
+  let calls = 0
+  const api = { createReview: async () => { calls++; return { taskId: 'must-not-send', status: 'queued' } } }
+  const blocked = component(ui.CreateReview, { api, sessionId: 'session-author', onClose() {}, onCreated() {} })
+  const blockedForm = find(blocked, node => node.type === 'form')
+  await blockedForm.props.onSubmit({ preventDefault() {} })
+  assert.match(text(blocked), /无法读取当前标签页的待核查委托/)
+  assert.equal(calls, 0)
+  assert.equal(sessionStore.get('session-collab-pending-review'), JSON.stringify(original))
+  storageControl.failure = false
+  sessionStore.set('session-collab-pending-review', '{invalid json')
+  const corrupt = component(ui.CreateReview, { api, sessionId: 'session-author', onClose() {}, onCreated() {} })
+  await find(corrupt, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    assert.match(text(corrupt), /待核查委托数据损坏/)
+  assert.equal(calls, 0)
+  sessionStore.clear()
+})
+
+test('rereading an unknown pending request restores the original form and key', async () => {
+  sessionStore.clear()
+  const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }
+  sessionStore.set('session-collab-pending-review', JSON.stringify(original))
+  storageControl.failure = true
+  const calls = []
+  let followups = 1
+  let completed = 0
+  const api = { createReview: async payload => { calls.push(plain(payload)); if (payload.requestId !== original.requestId) followups++; return { taskId: 'old-task', status: 'queued' } } }
+  const props = { api, sessionId: 'session-author', onClose() {}, onCreated() { completed++ } }
+  const blocked = component(ui.CreateReview, props)
+  assert.match(text(blocked), /无法读取当前标签页的待核查委托/)
+  assert.equal(calls.length, 0)
+  storageControl.failure = false
+  const reread = find(blocked, node => typeof node.props?.onClick === 'function' && text(node).includes('重读待核查请求'))
+  assert.ok(reread)
+  reread.props.onClick()
+  const restored = component(ui.CreateReview, props, stateValues)
+  assert.match(text(restored), /old unknown request/)
+  assert.match(text(restored), /old acceptance/)
+  assert.match(text(restored), /使用原请求键重试核查/)
+  assert.ok(!text(restored).includes('返回修改'))
+  await find(restored, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(calls, [original])
+  assert.equal(followups, 1)
+  assert.equal(completed, 1)
+  assert.equal(sessionStore.has('session-collab-pending-review'), false)
+  sessionStore.clear()
+})
+
+test('malformed taskId receipts retain the exact pending request', async () => {
+  const catalog = { workspaces: [{ id: 'workspace-source', title: '来源工作区', path: 'D:\\source' }], sessions: [{ id: 'session-author', title: '被审对话', workspaceId: 'workspace-source', cwd: 'D:\\source\\repo', status: 'idle', selectable: true }], truncated: false }
+  for (const taskId of [0, {}, '   ']) {
+    sessionStore.clear()
+    let received = 0
+    const api = { createReview: async () => ({ taskId, status: 'queued' }) }
+    const dialog = component(ui.CreateReview, { api, sessionId: 'session-author', onClose() {}, onCreated() { received++ } }, [
+      null, { task: 'original task', acceptance: 'original acceptance', repoPath: '' }, false, '', { data: catalog, loading: false, error: '' },
+      { sourceWorkspaceId: 'workspace-source', sourceSessionId: 'session-author', targetMode: 'new', targetWorkspaceId: 'workspace-source', targetSessionId: '' }, 0, true,
+    ])
+    await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    const pending = JSON.parse(sessionStore.get('session-collab-pending-review'))
+    assert.equal(pending.task, 'original task')
+    assert.equal(pending.acceptance, 'original acceptance')
+    assert.equal(typeof pending.requestId, 'string')
+    assert.equal(received, 0)
+  }
+  sessionStore.clear()
+})
+
+test('review retry preserves request id and selected source and target sessions', async () => {
+  sessionStore.clear()
+  const calls = []
+  const catalog = { workspaces: [{ id: 'workspace-source', title: '来源工作区', path: 'D:\\source' }, { id: 'workspace-target', title: '目标工作区', path: 'D:\\target' }], sessions: [
+    { id: 'session-author', title: '被审对话', workspaceId: 'workspace-source', cwd: 'D:\\source\\repo', status: 'running', selectable: true },
+    { id: 'session-target', title: '已有目标', workspaceId: 'workspace-target', cwd: 'D:\\target\\repo', status: 'inactive', selectable: true },
+  ], truncated: false }
+  const api = { createReview: async value => { calls.push(value); throw new Error('transport unavailable') } }
+  const dialog = component(ui.CreateReview, { api, sessionId: 'session-author', onClose() {}, onCreated() {} }, [
+    null, { task: ' 审查范围 ', acceptance: ' 依据 ', repoPath: '' }, false, '', { data: catalog, loading: false, error: '' },
+    { sourceWorkspaceId: 'workspace-source', sourceSessionId: 'session-author', targetMode: 'existing', targetWorkspaceId: 'workspace-target', targetSessionId: 'session-target' }, 0, true,
+  ])
+  assert.equal(calls.length, 0)
+  const submit = find(dialog, node => node.type === 'form').props.onSubmit
+  await submit({ preventDefault() {} })
+  await submit({ preventDefault() {} })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].requestId, calls[1].requestId)
+  assert.deepEqual(plain(calls[0]), {
+    sourceSessionId: 'session-author', targetSessionId: 'session-target', task: '审查范围', acceptance: '依据', requestId: calls[0].requestId,
+  })
+  assert.deepEqual(JSON.parse(sessionStore.get('session-collab-pending-review')), plain(calls[0]))
+  sessionStore.clear()
+})
+
+test('inspector gates actions by host capability, requester, and actual task state', () => {
+  const queued = { ...task, status: 'queued' }
+  const owner = text(component(ui.Inspector, { task: queued, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(owner, /取消排队/)
+  const other = text(component(ui.Inspector, { task: queued, sessions, sessionId: task.targetSessionId, canAct: true, onAction() {} }))
+  assert.ok(!other.includes('取消排队'))
+  assert.match(other, /发起会话管理/)
+  const denied = text(component(ui.Inspector, { task: queued, sessions, sessionId: task.requesterId, canAct: false, onAction() {} }))
+  assert.ok(!denied.includes('取消排队'))
+})
+
+test('inspector distinguishes notification pending, sent, and unknown without claiming requester handling', () => {
+  const render = notificationStatus => text(component(ui.Inspector, { task: { ...task, status: 'completed', notificationStatus, notificationError: notificationStatus === 'unknown' ? '模拟：来源回传结果不明' : undefined }, sessions, sessionId: task.requesterId, canAct: false, onAction() {} }))
+  assert.match(render('pending'), /结果已保存\/待自动回传/)
+  const sent = render('sent')
+  assert.match(sent, /已送入来源（待来源处理）/)
+  assert.ok(!sent.includes('来源已处理'))
+  const unknown = render('unknown')
+  assert.match(unknown, /回传待核实/)
+  assert.match(unknown, /模拟：来源回传结果不明/)
+})
+
+test('completed review keeps legacy delivery errors only in timeline and shows active notification errors', () => {
+  const completed = { ...task, status: 'completed', deliveryError: '旧交接错误', notificationStatus: 'sent', notificationError: '旧通知错误' }
+  const inspector = text(component(ui.Inspector, { task: completed, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(inspector, /已送入来源（待来源处理）/)
+  assert.ok(!inspector.includes('旧交接错误'))
+  assert.ok(!inspector.includes('旧通知错误'))
+  assert.equal(ui.timelineOf(completed).find(row => row.id === 'delivery-error')?.text, '旧交接错误')
+  const sentNextStep = text(component(ui.Inspector, { task: { ...completed, notificationStatus: 'sent', notificationTarget: 'next-step' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(sentNextStep, /已送入来源下一步队列（待来源处理）/)
+  const sentNextTurn = text(component(ui.Inspector, { task: { ...completed, notificationStatus: 'sent', notificationTarget: 'next-turn' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(sentNextTurn, /已送入来源下一轮队列（待来源处理）/)
+  const consumed = text(component(ui.Inspector, { task: { ...completed, notificationStatus: 'consumed', notificationTurn: 3, notificationConsumedAt: '2026-12-14T15:20:00+08:00' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(consumed, /来源已取出通知（待处理）/)
+  assert.match(consumed, /来源轮次：3/)
+  assert.match(consumed, /取出时间：/)
+  const consumedWithoutDetails = text(component(ui.Inspector, { task: { ...completed, notificationStatus: 'consumed' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.ok(!consumedWithoutDetails.includes('来源轮次：'))
+  assert.ok(!consumedWithoutDetails.includes('取出时间：'))
+  const pending = text(component(ui.Inspector, { task: { ...completed, notificationStatus: 'pending', notificationError: '自动回传暂不可用' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(pending, /结果已保存\/待自动回传/)
+  assert.match(pending, /自动回传暂不可用/)
+  const uncertain = text(component(ui.Inspector, { task: { ...completed, status: 'delivery-unknown', deliveryError: '当前交接不明', notificationStatus: 'unknown', notificationError: '回传状态不明' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(uncertain, /当前交接不明/)
+  assert.match(uncertain, /回传待核实/)
+  assert.match(uncertain, /回传状态不明/)
+})
+
+test('plain event text stays a React text child, never raw HTML', () => {
+  assert.ok(!source.includes('dangerouslySetInnerHTML'))
+  assert.ok(!source.includes('innerHTML'))
+  const detail = component(ui.TaskDetail, { task: { ...task, events: [{ title: '<img>', text: '<script>alert(1)</script>' }] }, sessions, onBack() {} })
+  const prose = find(detail, node => node.props?.className === 'ty-event-detail ty-prose')
+  assert.equal(prose.props.children[0], '<script>alert(1)</script>')
+})
+
+test('inspector shows the actual review selection and reason without replacing its preset', () => {
+  const review = { workspace: 'D:\\chosen-review', workspaceReason: 'explicit-repo', provider: 'configured-provider', model: 'configured-model', preset: 'recorded-preset', reasoningEffort: 'xhigh', fallbackReason: 'recorded-primary-error' }
+  const output = text(component(ui.Inspector, { task: { ...task, phase: 'awaiting-result', review }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  for (const value of Object.values(review)) assert.ok(output.includes(value), value)
+  assert.ok(output.includes('awaiting-result'))
+  assert.ok(!output.includes('dsh-stack'))
+})
+
+test('missing review fields and unknown status remain visibly unrecorded', () => {
+  const output = text(component(ui.Inspector, { task: { ...task, status: 'future-state' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.ok((output.match(/尚未记录/g) || []).length >= 6)
+  assert.ok(!output.includes('dsh-stack'))
+  assert.ok(!output.includes('本次协作已结束'))
+  assert.match(output, /任务状态未知/)
+  const legacy = text(component(ui.Inspector, { task: { ...task, reviewWorkspace: 'D:\\legacy' }, sessions, sessionId: task.requesterId, canAct: false, onAction() {} }))
+  assert.ok(legacy.includes('D:\\legacy'))
+})
+
+test('detail phase follows task.phase and is never inferred from the task status', () => {
+  const props = { sessions, onBack() {} }
+  const recorded = text(component(ui.TaskDetail, { ...props, task: { ...task, phase: 'checking-local-files' } }))
+  assert.match(recorded, /当前阶段 checking-local-files/)
+  const absent = text(component(ui.TaskDetail, { ...props, task }))
+  assert.match(absent, /当前阶段 尚未记录/)
+  assert.ok(!absent.includes('checking-local-files'))
+})
+
+test('all supported event kinds keep their files, commands, author and recorded time', () => {
+  const kinds = ['review', 'modification', 'check', 'blocked', 'status', 'result']
+  const events = kinds.map((type, index) => ({ type, at: task.updatedAt, sessionId: 'session-reviewer', changedFiles: [`src/${index}.js`], checks: [`node --check src/${index}.js`] }))
+  const rows = ui.timelineOf({ ...task, events })
+  assert.deepEqual(plain(rows.map(row => row.title)), ['审查记录', '修改记录', '验证记录', '受阻记录', '状态记录', '结果回传'])
+  const output = text(component(ui.TaskDetail, { task: { ...task, events }, sessions, onBack() {} }))
+  for (let index = 0; index < 6; index++) assert.ok(output.includes(`node --check src/${index}.js`))
+  assert.ok(output.includes('审查会话'))
+  assert.deepEqual(plain(rows[0].changedFiles), ['src/0.js'])
+  assert.equal(rows[0].at, task.updatedAt)
+})
+
+test('evidence preserves actual command outcomes including zero exit codes without claiming success', () => {
+  const output = text(component(ui.Evidence, { changedFiles: ['src/<literal>.js'], checks: ['node --check client.js', { command: 'node --test', exitCode: 0, status: 'unknown', output: '<literal output>' }, { command: 'npm run build', exitCode: 7 }] }))
+  for (const value of ['src/<literal>.js', 'node --check client.js', 'node --test', '退出码： 0', 'unknown', '<literal output>', '退出码： 7']) assert.ok(output.includes(value), value)
+  assert.ok(!output.includes('验证通过'))
+  assert.equal(component(ui.Evidence, { changedFiles: null, checks: null }), null)
+})
+
+test('legacy result milestones retain their recorded files and verification commands', () => {
+  const rows = ui.timelineOf({ ...task, result: { summary: '已返回', changedFiles: ['client.js'], checks: ['node --check client.js'] } })
+  assert.deepEqual(plain(rows.at(-1).checks), ['node --check client.js'])
+  assert.deepEqual(plain(rows.at(-1).changedFiles), ['client.js'])
+})
+
+
+test('fixed model strategy is a read-only note and offers no reasoning-depth control', () => {
+  const view=component(ui.SettingsView, { api: {} }, [{ ...ui.DEFAULTS, version: '1.0.0' }, [], '', false, false, 0])
+  const output=text(view)
+  assert.match(output, /同砚 v1\.0\.0/)
+  for(const value of ['gpt-6.3-astra','gpt-6.1-sol','Openmind(me)','星驰api(me)','max / xhigh']) assert.ok(output.includes(value))
+  assert.ok(find(view, node=>node.props?.role==='note'))
+  assert.ok(!find(view, node=>['input','select'].includes(node.type)&&/reasoning|effort|depth/i.test(node.props?.name||'')))
+})
+
+
+test('relationship keys fold repeated reviews and isolate not-yet-assigned targets', () => {
+  const one = { ...task, id: 'one' }, two = { ...task, id: 'two' }
+  const completed = { ...task, id: 'done', status: 'completed' }
+  const groups = ui.relationshipsOf([one, two], [one, two, completed])
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].tasks.length, 2)
+  assert.equal(groups[0].completed, 1)
+  assert.equal(groups[0].key, JSON.stringify([task.requesterId, task.targetSessionId]))
+  assert.notEqual(ui.relationshipKey({ ...one, targetSessionId: undefined }), ui.relationshipKey({ ...two, targetSessionId: undefined }))
+  assert.equal(ui.relationshipKey({ ...one, relationshipKey: 'server-key' }), 'server-key')
+})
+
+test('only settled completed or cancelled tasks move to history', () => {
+  assert.equal(ui.inHistory({ ...task, status: 'completed' }, ui.DEFAULTS), true)
+  assert.equal(ui.inHistory({ ...task, status: 'cancelled' }, ui.DEFAULTS), true)
+  for (const status of ['queued', 'reviewing', 'failed', 'delivery-unknown', 'waiting', 'future-state']) assert.equal(ui.inHistory({ ...task, status }, ui.DEFAULTS), false, status)
+  for (const notificationStatus of ['pending', 'sending', 'unknown', 'failed']) {
+    const pending = { ...task, status: 'completed', notificationStatus, isHistory: true }
+    assert.equal(ui.inHistory(pending, ui.DEFAULTS), false, notificationStatus)
+    assert.equal(ui.needsAttention(pending), true)
+  }
+  assert.equal(ui.inHistory({ ...task, status: 'completed' }, { ...ui.DEFAULTS, moveCompletedToHistory: false }), false)
+  assert.equal(ui.inHistory({ ...task, status: 'cancelled' }, { ...ui.DEFAULTS, moveCancelledToHistory: false }), false)
+  assert.equal(ui.needsAttention({ ...task, status: 'reviewing' }), false)
+  assert.equal(ui.needsAttention({ ...task, status: 'queued' }), false)
+})
+
+test('new flat settings preserve defaults and validate booleans, numbers and view before saving', () => {
+  const normalized = ui.normalizeSettings({ settings: { defaultWorkspace: 'D:\\review' } })
+  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) assert.equal(normalized[key], true)
+  assert.equal(normalized.defaultView, 'relationships')
+  assert.equal(normalized.temporaryArchiveMinutes, 30)
+  assert.equal(normalized.reusedArchiveHours, 24)
+  assert.equal(normalized.historyRetentionDays, 0)
+  assert.deepEqual(plain(normalized.pinnedCollaborations), [])
+  assert.deepEqual(plain(normalized.routePool), [])
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, defaultView: 'unknown' }), /默认视角/)
+  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, [key]: 'false' }), /布尔/)
+  for (const key of ['temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) for (const value of ['', ' ', null, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, [key]: value }), /安全整数/, key + ':' + value)
+  for (const key of ['temporaryArchiveMinutes', 'reusedArchiveHours']) assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, [key]: 0 })[key], 0, 'zero means zero wait')
+  for (const value of [null, 'not-a-route', ['bad'], ['a/b/c'], ['x'.repeat(161)], Array.from({ length: 65 }, (_, i) => `p/m${i}`)]) {
+    assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, routePool: value }), /路由池|provider\/model/, JSON.stringify(value))
+  }
+  assert.deepEqual(plain(ui.settingsPatch({ ...ui.DEFAULTS, routePool: [' openminds-me/gpt-6.1-sol ', 'openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra'] }).routePool), [
+    'openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra',
+  ])
+  const key = JSON.stringify(['source', 'target'])
+  const patch = ui.settingsPatch({ ...ui.DEFAULTS, defaultView: 'tasks', showStats: false, moveCompletedToHistory: false, moveCancelledToHistory: false, autoArchiveEnabled: false, temporaryArchiveMinutes: '45', reusedArchiveHours: '48', historyRetentionDays: '7', pinnedCollaborations: [key, key] })
+  assert.equal(patch.defaultView, 'tasks')
+  assert.equal(patch.showStats, false)
+  assert.equal(patch.temporaryArchiveMinutes, 45)
+  assert.equal(patch.reusedArchiveHours, 48)
+  assert.equal(patch.historyRetentionDays, 7)
+  assert.equal(Object.hasOwn(patch, 'pinnedCollaborations'), false, 'pin changes require the requester-validated relationship RPC')
+})
+
+test('statistics count normal work separately from exceptions and use the local completion day', () => {
+  const now = new Date('2026-12-15T12:00:00+08:00')
+  const rows = [task, { ...task, id: 'queue', status: 'queued' }, { ...task, id: 'fail', status: 'failed' }, { ...task, id: 'done', status: 'completed', completedAt: now.toISOString() }, { ...task, id: 'older', status: 'completed', completedAt: new Date(now.getTime() - 86400000).toISOString() }, { ...task, id: 'pending', status: 'completed', notificationStatus: 'pending', completedAt: now.toISOString() }]
+  assert.deepEqual(plain(ui.statisticsOf(rows, now)), { running: 1, queued: 1, attention: 2, completedToday: 2 })
+})
+
+test('reports remain visible even when task events exist and search covers the report', () => {
+  const report = { ...task, status: 'completed', events: [{ type: 'review', text: '真实过程记录' }], result: { summary: '唯一报告 <script>literal</script>', checks: [{ command: 'node --check client.js', exitCode: 0 }], openIssues: ['仍需复核'] } }
+  const detail = component(ui.TaskDetail, { task: report, sessions, onBack() {} })
+  const output = text(detail)
+  assert.match(output, /审查报告/)
+  assert.match(output, /唯一报告 <script>literal<\/script>/)
+  assert.match(output, /退出码： 0/)
+  assert.equal(ui.filterTasks([report], sessions, task.requesterId, { current: false, query: '唯一报告', filter: 'all' }).length, 1)
+  assert.equal(ui.filterTasks([report], sessions, task.requesterId, { current: false, query: '仍需复核', filter: 'all' }).length, 1)
+})
+
+test('pinning uses the requester-validated relation RPC and its persisted pin receipt', async () => {
+  const old = JSON.stringify(['other-source', 'other-target'])
+  const key = ui.relationshipKey(task)
+  const calls = []
+  const api = { relationshipAction: async input => { calls.push(plain(input)); return { taskId: task.id, relationshipKey: key, pinned: true, pinnedCollaborations: [old, key] } } }
+  const data = { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {} }
+  const states = ['session-author', null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }]
+  const view = component(ui.CollaborationView, { api, sessionId: 'session-author' }, states)
+  await find(view, node => node.type === ui.Inspector).props.onPin()
+  assert.deepEqual(calls, [{ taskId: task.id, sourceSessionId: task.requesterId, action: 'pin' }])
+  assert.deepEqual(plain(stateValues[12].pinnedCollaborations), [old, key])
+})
+
+test('failed pin saving leaves acknowledged settings unchanged and reports the error', async () => {
+  const api = { relationshipAction: async () => { throw Error('sample save rejected') } }
+  const data = { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {} }
+  const view = component(ui.CollaborationView, { api, sessionId: 'session-author' }, ['session-author', null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }])
+  await find(view, node => node.type === ui.Inspector).props.onPin()
+  assert.equal(stateValues[12], null)
+  assert.equal(stateValues[8].error, true)
+  assert.match(stateValues[8].text, /sample save rejected/)
+})
+
+test('relationship RPC rejects incomplete and mismatched pin receipts', async () => {
+  const input = { taskId: task.id, sourceSessionId: task.requesterId, action: 'pin' }
+  const key = ui.relationshipKey(task)
+  for (const value of [{}, { taskId: 'other', relationshipKey: key, pinned: true, pinnedCollaborations: [key] }, { taskId: task.id, relationshipKey: key, pinned: false, pinnedCollaborations: [] }, { taskId: task.id, relationshipKey: key, pinned: true, pinnedCollaborations: [] }]) await assert.rejects(ui.createApi(async () => ({ ok: true, value })).relationshipAction(input), /回执不完整/)
+  const good = { taskId: task.id, relationshipKey: key, pinned: true, pinnedCollaborations: [key] }
+  assert.deepEqual(plain(await ui.createApi(async () => ({ ok: true, value: good })).relationshipAction(input)), good)
+})
+
+test('redelegation prefills original principals and report scope but never supersedes a pending request', () => {
+  sessionStore.clear()
+  component(ui.CreateReview, { api: {}, sessionId: 'session-current', initialTask: task, onClose() {}, onCreated() {} })
+  assert.equal(stateValues[1].task, task.task)
+  assert.equal(stateValues[1].acceptance, task.acceptance)
+  assert.equal(stateValues[5].sourceSessionId, task.requesterId)
+  assert.equal(stateValues[5].targetSessionId, task.targetSessionId)
+  assert.equal(stateValues[5].targetMode, 'existing')
+  const original = { requestId: 'pending-original', sourceSessionId: 'original-source', targetSessionId: 'original-target', task: 'original task', acceptance: 'original acceptance' }
+  sessionStore.set('session-collab-pending-review', JSON.stringify(original))
+  component(ui.CreateReview, { api: {}, sessionId: 'session-current', initialTask: task, onClose() {}, onCreated() {} })
+  assert.equal(stateValues[1].task, original.task)
+  assert.equal(stateValues[5].sourceSessionId, original.sourceSessionId)
+  assert.equal(stateValues[5].targetSessionId, original.targetSessionId)
+  sessionStore.clear()
+})
+
+
+test('relationship current task favors actual running work over a newer queued task and reports latest status separately', () => {
+  const running = { ...task, id: 'running', status: 'reviewing', updatedAt: '2026-12-14T00:00:00Z' }
+  const queued = { ...task, id: 'queued', status: 'queued', updatedAt: '2026-12-15T00:00:00Z' }
+  const group = ui.relationshipsOf([queued, running])[0]
+  assert.equal(group.task.id, 'running')
+  assert.equal(group.latest.id, 'queued')
+  assert.deepEqual(plain(group.tasks.map(task => task.id)), ['running', 'queued'])
+})
+
+
+test('today completion statistics require a recorded completion time rather than a recent metadata update', () => {
+  const now = new Date('2026-12-15T12:00:00+08:00')
+  assert.equal(ui.statisticsOf([{ ...task, status: 'completed', updatedAt: now.toISOString() }], now).completedToday, 0)
+  assert.equal(ui.statisticsOf([{ ...task, status: 'completed', completedAt: now.toISOString() }], now).completedToday, 1)
+})
+
+
+test('archive concurrency has its own control and retired review concurrency is read only and never submitted', () => {
+  const patch = ui.settingsPatch({ ...ui.DEFAULTS, maxConcurrent: 'legacy-only', archiveConcurrency: '0' })
+  assert.equal(patch.archiveConcurrency, 0)
+  assert.equal(Object.hasOwn(patch, 'maxConcurrent'), false)
+  const view = component(ui.SettingsView, { api: {} }, [ui.DEFAULTS, [], '', false, false, 0])
+  const legacy = find(view, node => node.type === 'input' && node.props.name === 'legacyMaxConcurrent')
+  const archive = find(view, node => node.type === 'input' && node.props.name === 'archiveConcurrency')
+  assert.equal(legacy.props.readOnly, true)
+  assert.equal(legacy.props.onChange, undefined)
+  assert.equal(archive.props.min, 0)
+  assert.equal(archive.props.value, 1)
+})
+
+
+test('completion day falls back only to a valid result or completed event and keeps completedAt authoritative', () => {
+  const now = new Date('2026-12-15T12:00:00+08:00'), yesterday = new Date(now.getTime() - 86400000).toISOString()
+  for (const event of [{ type: 'result', at: now.toISOString() }, { type: 'completed', createdAt: now.toISOString() }]) assert.equal(ui.statisticsOf([{ ...task, status: 'completed', events: [event] }], now).completedToday, 1)
+  assert.equal(ui.statisticsOf([{ ...task, status: 'completed', completedAt: yesterday, events: [{ type: 'result', at: now.toISOString() }] }], now).completedToday, 0)
+  assert.equal(ui.statisticsOf([{ ...task, status: 'completed', completedAt: 'invalid', events: [{ type: 'result', at: now.toISOString() }, { type: 'result', at: 'invalid' }] }], now).completedToday, 1)
+  assert.equal(ui.statisticsOf([{ ...task, status: 'completed', updatedAt: now.toISOString(), events: [{ type: 'message', at: now.toISOString() }, { type: 'thinking', at: now.toISOString() }] }], now).completedToday, 0)
+  assert.equal(ui.statisticsOf([{ ...task, status: 'queued', events: [{ type: 'result', at: now.toISOString() }] }], now).completedToday, 0)
+})
+
+test('complete matching snapshot statistics use the server day rather than the browser day', () => {
+  const now = new Date('2026-12-15T12:00:00+08:00')
+  const rows = [{ ...task, status: 'completed', completedAt: now.toISOString() }]
+  assert.equal(ui.statisticsOf(rows, now, { total: 1, completed: 1, completedToday: 0 }).completedToday, 0)
+})
+
+test('partial filtered optimistic or malformed snapshot statistics cannot replace the full-task count', () => {
+  const now = new Date('2026-12-15T12:00:00+08:00')
+  const rows = [{ ...task, status: 'completed', completedAt: now.toISOString() }]
+  for (const stats of [{ total: 2, completed: 1, completedToday: 0 }, { total: 1, completed: 0, completedToday: 0 }, { total: 1, completed: 1, completedToday: -1 }, { total: 1, completed: 1, completedToday: 2 }, { total: 1, completed: 1, completedToday: '0' }]) assert.equal(ui.statisticsOf(rows, now, stats).completedToday, 1)
+  assert.equal(ui.statisticsOf([], now, { total: 1, completed: 1, completedToday: 1 }).completedToday, 0)
+  assert.equal(ui.statisticsOf([...rows, { ...rows[0], id: 'optimistic' }], now, { total: 1, completed: 1, completedToday: 0 }).completedToday, 2)
+})
+
+test('other observed sessions receive no pin handler or pin controls', () => {
+  const data = { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {} }
+  const view = component(ui.CollaborationView, { api: {}, sessionId: 'session-other' }, ['session-other', null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }])
+  assert.equal(find(view, node => node.type === ui.Inspector).props.onPin, undefined)
+  const inspector = component(ui.Inspector, { task, sessions, sessionId: 'session-other', onPin() {} })
+  assert.ok(!find(inspector, node => node.props?.onClick && text(node).includes('固定协作')))
+})
+
+test('a stale pin handler rechecks the observed requester before sending any RPC', async () => {
+  let calls = 0
+  const row = { ...task }, data = { tasks: [row], sessions, settings: ui.DEFAULTS, capabilities: {} }
+  const view = component(ui.CollaborationView, { api: { relationshipAction: async () => { calls++ } }, sessionId: task.requesterId }, [task.requesterId, null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }])
+  const onPin = find(view, node => node.type === ui.Inspector).props.onPin
+  assert.equal(typeof onPin, 'function')
+  row.requesterId = 'session-other'
+  await onPin()
+  assert.equal(calls, 0)
+  assert.equal(stateValues[8].error, true)
+})
+
+test('settings without the original source context cannot unpin by borrowing a task requester', async () => {
+  let calls = 0
+  const draft = { ...ui.DEFAULTS, pinnedCollaborations: [ui.relationshipKey(task)] }
+  const api = { snapshot() { calls++; throw Error('must not read snapshot for an unauthorized unpin') }, relationshipAction() { calls++ } }
+  for (const sessionId of [undefined, 'session-other']) {
+    const view = component(ui.SettingsView, { api, sessionId }, [draft, [], '', false, false, 0])
+    const button = find(view, node => node.props?.['aria-label'] === '移除固定协作 1')
+    assert.equal(button.props.disabled, true)
+    await button.props.onClick()
+  }
+  assert.equal(calls, 0)
+})
+
+test('report search covers displayed file check and public timeline fields without indexing private payloads', () => {
+  const row = { ...task, result: { summary: 'summary', changedFiles: ['changed-file-token'], checks: ['check-string-token', { command: 'check-command-token', status: 'check-status-token', output: 'check-output-token', reasoning: 'private-check-token' }] }, events: [{ type: 'review', title: 'event-title-token', text: 'event-text-token', changedFiles: ['event-file-token'], checks: [{ command: 'event-command-token', output: 'event-output-token' }], reasoning: 'private-event-token' }, { type: 'thinking', text: 'private-thinking-token' }], messages: ['private-chat-token'] }
+  const match = query => ui.filterTasks([row], sessions, task.requesterId, { current: false, query, filter: 'all' }).length
+  for (const token of ['changed-file-token', 'check-string-token', 'CHECK-COMMAND-TOKEN', 'check-status-token', 'check-output-token', 'event-title-token', 'event-text-token', 'event-file-token', 'event-command-token', 'event-output-token']) assert.equal(match(token), 1, token)
+  for (const token of ['private-check-token', 'private-event-token', 'private-thinking-token', 'private-chat-token']) assert.equal(match(token), 0, token)
+})

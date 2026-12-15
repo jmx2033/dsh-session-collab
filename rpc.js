@@ -1,0 +1,731 @@
+import { readFile } from 'node:fs/promises'
+import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
+
+function check(condition, message, code = 'invalid-input') {
+  if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
+}
+
+function fields(value, allowed) {
+  check(value && typeof value === 'object' && !Array.isArray(value)
+    && Object.getPrototypeOf(value) === Object.prototype
+    && Object.keys(value).every(key => allowed.includes(key)), '请求字段不符合要求。')
+}
+
+function text(value, key, limit, optional = false) {
+  check(typeof value === 'string' && value.length <= limit && !value.includes('\0') && (optional || value.trim()), `${key} 格式或长度不正确。`)
+  return value.trim()
+}
+
+function sessionId(value) {
+  const id = text(value, 'sessionId', 256)
+  check(/^session-[\w.-]+$/.test(id), '需要主会话 ID。')
+  return id
+}
+
+function settingsPatch(patch) {
+  if (patch && typeof patch === 'object' && Object.hasOwn(patch, 'pinnedCollaborations')) {
+    check(false, '固定关系必须通过关系动作修改。')
+  }
+  fields(patch, [
+    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'defaultWorkspace', 'smartWorkspace',
+    'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
+    'autoArchiveEnabled', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
+    'historyRetentionDays', 'schedulingPolicy',
+  ])
+  check(Object.keys(patch).length, '请提供需要更新的设置。')
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'reviewPreset') check(value === 'dsh-stack', '审查预设固定为 dsh-stack。')
+    else if (key === 'schedulingPolicy') check(value === 'target-session', '调度策略固定为 target-session。')
+    else if (key === 'defaultView') check(value === 'relationships' || value === 'tasks', '默认视图需为 relationships 或 tasks。')
+    else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled'].includes(key)) {
+      check(typeof value === 'boolean', `${key} 需要布尔值。`)
+    } else if (['archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays'].includes(key)) {
+      check(Number.isSafeInteger(value) && value >= 0, `${key} 应为非负安全整数。`)
+    } else if (key === 'pollIntervalMs') check(Number.isInteger(value) && value >= 2000 && value <= 60000, '刷新间隔应为 2–60 秒。')
+    else if (key === 'defaultWorkspace') text(value, key, 4096)
+    else if (key === 'routePool') check(Array.isArray(value) && value.length <= 64 && value.every(entry => typeof entry === 'string' && entry.length <= 160), 'routePool 须为 provider/model 字符串数组。')
+    else text(value, key, 256, true)
+  }
+  return patch
+}
+
+function participants(task) {
+  return [task.requesterId, task.targetSessionId, ...(task.participants ?? []).map(row => row.sessionId)]
+}
+
+async function summaries(ctx, signal) {
+  const controller = ctx.get('sessionController')
+  return controller ? (await controller.list({}, signal)).items : []
+}
+
+const CATALOG_BUDGET = 400_000
+const CATALOG_TEXT_LIMIT = 4096
+
+function hostService(ctx, key) {
+  try { return ctx.get(key) } catch { return undefined }
+}
+
+const UNASSIGNED_WORKSPACE_ID = '__unassigned__'
+
+function loadWorkspaceDirectory(ctx) {
+  const registry = hostService(ctx, 'workspaceRegistry')
+  check(typeof registry?.list === 'function', '工作区目录不可用。')
+  const rows = registry.list()
+  check(Array.isArray(rows), '工作区目录返回格式不正确。')
+  const archived = registry.archivedSessionIds
+  check(Array.isArray(archived), '归档会话目录不可用。')
+  const workspaces = []
+  const workspaceBySession = new Map()
+  let truncated = false
+  for (const row of rows) {
+    const id = typeof row?.id === 'string' && row.id ? row.id : typeof row?.workspaceId === 'string' ? row.workspaceId : ''
+    const workspacePath = typeof row?.path === 'string' ? row.path : ''
+    if (!id || id.length > 256 || !workspacePath) {
+      truncated = true
+      continue
+    }
+    const title = typeof row.title === 'string' && row.title ? row.title : id
+    const workspace = { id, path: workspacePath.slice(0, CATALOG_TEXT_LIMIT), title: title.slice(0, CATALOG_TEXT_LIMIT) }
+    if (workspace.path.length !== workspacePath.length || workspace.title.length !== title.length) truncated = true
+    workspaces.push(workspace)
+    if (Array.isArray(row.sessionIds)) {
+      for (const sessionId of row.sessionIds) {
+        if (typeof sessionId === 'string' && !workspaceBySession.has(sessionId)) workspaceBySession.set(sessionId, id)
+      }
+    }
+  }
+  return { archived: new Set(archived), workspaces, workspaceBySession, truncated }
+}
+
+function currentWorkingDirectory(ctx, row) {
+  if (typeof row?.sessionId !== 'string') return ''
+  try {
+    const agent = hostService(ctx, 'agents')?.get(row.sessionId)
+    const live = agent?.session && hostService(ctx, 'workingDirectory')?.get?.(agent.session)
+    if (typeof live === 'string' && live.trim()) return live
+  } catch {}
+  const projected = row.projections?.values?.workingDirectory
+  if (typeof projected === 'string' && projected.trim()) return projected
+  return typeof row.cwd === 'string' ? row.cwd : ''
+}
+
+function unavailableReason(row, workspaceId, archived, cwd = '', allowArchived = false) {
+  if (typeof row?.sessionId !== 'string' || !row.sessionId.startsWith('session-')) return '只支持主会话。'
+  if (row.origin === 'subagent' || row.parentSessionId) return '子会话不能作为审查会话。'
+  if (archived.has(row.sessionId) && !allowArchived) return '已归档会话不能用于审查。'
+  if (row.formatStatus === 'migration-required') return '会话格式需要先迁移。'
+  if (typeof cwd !== 'string' || !cwd.trim()) return '会话没有可核实的工作目录。'
+  if (!workspaceId) return '无法确认会话工作区归属。'
+}
+
+async function createdReviewSessionIds(reviews) {
+  if (typeof reviews?.listCreatedReviewSessionIds !== 'function') return new Set()
+  const ids = await reviews.listCreatedReviewSessionIds()
+  check(Array.isArray(ids) && ids.every(id => typeof id === 'string' && id), '审查会话来源不可用。')
+  return new Set(ids)
+}
+
+function sessionWorkspaceId(row, directory) {
+  return directory.workspaceBySession.get(row?.sessionId) || UNASSIGNED_WORKSPACE_ID
+}
+
+async function sessionCatalog(ctx, signal, reviews) {
+  const controller = hostService(ctx, 'sessionController')
+  check(typeof controller?.list === 'function', '会话目录不可用。')
+  const [page, directory, createdIds] = await Promise.all([
+    controller.list({}, signal),
+    Promise.resolve(loadWorkspaceDirectory(ctx)),
+    createdReviewSessionIds(reviews),
+  ])
+  check(Array.isArray(page?.items), '会话目录返回格式不正确。')
+  const sessionRows = []
+  for (const row of page.items) {
+    const id = row?.sessionId
+    if (typeof id !== 'string' || id.length > 256) {
+      directory.truncated = true
+      continue
+    }
+    const workspaceId = sessionWorkspaceId(row, directory)
+    const title = typeof row.projections?.values?.title === 'string' && row.projections.values.title || id
+    const cwd = currentWorkingDirectory(ctx, row)
+    sessionRows.push({ row, id, workspaceId, title, cwd })
+  }
+  const hasUnassigned = sessionRows.some(row => row.workspaceId === UNASSIGNED_WORKSPACE_ID)
+  const result = { workspaces: [], sessions: [], truncated: directory.truncated }
+  let remaining = CATALOG_BUDGET - JSON.stringify(result).length - 4
+  function append(rows, item) {
+    const size = JSON.stringify(item).length + 1
+    if (size > remaining) {
+      result.truncated = true
+      return false
+    }
+    remaining -= size
+    rows.push(item)
+    return true
+  }
+  for (const row of directory.workspaces) {
+    if (!append(result.workspaces, row)) return result
+  }
+  if (hasUnassigned && !append(result.workspaces, {
+    id: UNASSIGNED_WORKSPACE_ID,
+    title: '未分配工作区',
+    path: '',
+    kind: 'unassigned',
+  })) return result
+  const returnedWorkspaceIds = new Set(result.workspaces.map(row => row.id))
+  for (const { row, id, workspaceId, title, cwd } of sessionRows) {
+    const archived = directory.archived.has(id)
+    const archivedReview = archived && createdIds.has(id)
+    const reason = workspaceId !== UNASSIGNED_WORKSPACE_ID && !returnedWorkspaceIds.has(workspaceId)
+      ? '所在工作区未能完整返回。'
+      : unavailableReason(row, workspaceId, directory.archived, cwd, archivedReview)
+    const session = {
+      id,
+      title: title.slice(0, CATALOG_TEXT_LIMIT),
+      workspaceId,
+      cwd: cwd.slice(0, CATALOG_TEXT_LIMIT),
+      status: row.running ? 'running' : row.agentAvailable ? 'idle' : 'inactive',
+      selectable: !reason && cwd.length <= CATALOG_TEXT_LIMIT && title.length <= CATALOG_TEXT_LIMIT,
+      ...(archived ? { archived: true } : {}),
+      ...(workspaceId === UNASSIGNED_WORKSPACE_ID ? { workspaceKind: 'unassigned' } : {}),
+      ...reason ? { unavailableReason: reason } : {},
+    }
+    if (session.title.length !== title.length || session.cwd.length !== cwd.length) result.truncated = true
+    if (!session.selectable && !session.unavailableReason) session.unavailableReason = '会话元数据超过安全字段长度。'
+    if (!append(result.sessions, session)) break
+  }
+  return result
+}
+
+const SNAPSHOT_TASK_TEXT_LIMITS = {
+  id: 256,
+  sequence: 0,
+  requestId: 160,
+  requesterId: 256,
+  targetSessionId: 256,
+  repoPath: 4096,
+  task: 8000,
+  acceptance: 8000,
+  accessMode: 64,
+  status: 64,
+  phase: 64,
+  createdAt: 64,
+  updatedAt: 64,
+  dispatchedAt: 64,
+  completedAt: 64,
+  cancelledAt: 64,
+  recoveredAt: 64,
+  notificationMessageId: 256,
+  notificationTarget: 256,
+  notificationConsumedAt: 64,
+  notificationTurn: 0,
+  failureStage: 64,
+  deliveryError: 2048,
+  notificationStatus: 64,
+  notificationError: 2048,
+}
+const SNAPSHOT_REVIEW_FIELDS = [
+  'existingSession', 'workspace', 'workspaceReason', 'provider', 'model', 'reasoningEffort',
+  'fallbackProvider', 'fallbackModel', 'fallbackReasoningEffort', 'fallbackReason', 'preset',
+]
+
+function clippedText(value, limit, state) {
+  if (typeof value !== 'string') return undefined
+  if (value.length > limit) state.clipped = true
+  return value.slice(0, limit)
+}
+
+function projectedStrings(value, limit, state, countLimit = Infinity) {
+  if (!Array.isArray(value)) return undefined
+  if (value.length > countLimit) state.clipped = true
+  return value.slice(0, countLimit).flatMap(item => {
+    const text = clippedText(item, limit, state)
+    return text === undefined ? [] : [text]
+  })
+}
+
+function projectChecks(value, state) {
+  if (!Array.isArray(value)) return undefined
+  if (value.length > 30) state.clipped = true
+  return value.slice(0, 30).flatMap(row => {
+    if (typeof row === 'string') return [clippedText(row, 512, state)]
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return []
+    const check = {}
+    for (const key of ['command', 'status', 'output']) {
+      const text = clippedText(row[key], key === 'output' ? 2048 : 512, state)
+      if (text !== undefined) check[key] = text
+    }
+    if (Number.isSafeInteger(row.exitCode)) check.exitCode = row.exitCode
+    return [check]
+  })
+}
+
+function projectReview(value, state) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const review = {}
+  for (const key of SNAPSHOT_REVIEW_FIELDS) {
+    const item = value[key]
+    if (typeof item === 'boolean') review[key] = item
+    else {
+      const text = clippedText(item, key === 'workspace' ? 4096 : 1024, state)
+      if (text !== undefined) review[key] = text
+    }
+  }
+  if (Array.isArray(value.fallbackRoutes)) {
+    if (value.fallbackRoutes.length > 10) state.clipped = true
+    review.fallbackRoutes = value.fallbackRoutes.slice(0, 10).flatMap(route => {
+      if (!route || typeof route !== 'object' || Array.isArray(route)) return []
+      const projected = {}
+      for (const key of ['provider', 'model', 'reasoningEffort']) {
+        const text = clippedText(route[key], 256, state)
+        if (text !== undefined) projected[key] = text
+      }
+      return [projected]
+    })
+  }
+  return review
+}
+
+function projectResult(value, state) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const result = {}
+  const summary = clippedText(value.summary, 2048, state)
+  if (summary !== undefined) result.summary = summary
+  const changedFiles = projectedStrings(value.changedFiles, 256, state, 100)
+  if (changedFiles !== undefined) result.changedFiles = changedFiles
+  const openIssues = projectedStrings(value.openIssues, 512, state, 50)
+  if (openIssues !== undefined) result.openIssues = openIssues
+  return result
+}
+
+function projectParticipant(value, state) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const participant = {}
+  const sessionId = clippedText(value.sessionId, 256, state)
+  const role = clippedText(value.role, 64, state)
+  if (sessionId !== undefined) participant.sessionId = sessionId
+  if (role !== undefined) participant.role = role
+  return participant.sessionId ? participant : undefined
+}
+
+function projectTask(task, state, settings = {}) {
+  const projected = { events: [] }
+  for (const [key, limit] of Object.entries(SNAPSHOT_TASK_TEXT_LIMITS)) {
+    if (key === 'sequence' || key === 'notificationTurn') {
+      if (Number.isSafeInteger(task[key])) projected[key] = task[key]
+      continue
+    }
+    const value = clippedText(task[key], limit, state)
+    if (value !== undefined) projected[key] = value
+  }
+  if (Array.isArray(task.participants)) {
+    if (task.participants.length > 40) state.clipped = true
+    projected.participants = task.participants.slice(0, 40).flatMap(row => {
+      const item = projectParticipant(row, state)
+      return item ? [item] : []
+    })
+  }
+  const review = projectReview(task.review, state)
+  if (review !== undefined) projected.review = review
+  const result = projectResult(task.result, state)
+  if (result !== undefined) projected.result = result
+  const access = normalizeAccessControl(task.accessMode, task.writeScopes)
+  projected.accessMode = access.accessMode
+  projected.writeScopes = projectedStrings(access.writeScopes, 1024, state, 50) ?? []
+  const key = relationshipKey(task)
+  const classification = classifyTask(task, settings)
+  projected.relationshipKey = key
+  projected.isPinned = Array.isArray(settings.pinnedCollaborations) && settings.pinnedCollaborations.includes(key)
+  projected.isHistory = classification.isHistory
+  projected.needsAttention = classification.needsAttention
+  return projected
+}
+
+function projectEvent(event, state) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return undefined
+  const projected = {}
+  for (const key of ['id', 'at', 'type', 'title', 'sessionId']) {
+    const text = clippedText(event[key], 256, state)
+    if (text !== undefined) projected[key] = text
+  }
+  for (const key of ['text', 'content']) {
+    const text = clippedText(event[key], 8000, state)
+    if (text !== undefined) projected[key] = text
+  }
+  const changedFiles = projectedStrings(event.changedFiles, 256, state, 40)
+  if (changedFiles !== undefined) projected.changedFiles = changedFiles
+  const checks = projectChecks(event.checks, state)
+  if (checks !== undefined) projected.checks = checks
+  return projected
+}
+
+function fitSnapshotTask(item, state, maxChars) {
+  const textFields = [
+    [item, 'task'], [item, 'acceptance'], [item, 'repoPath'], [item, 'deliveryError'], [item, 'notificationError'],
+    [item.result, 'summary'],
+    [item.review, 'workspace'], [item.review, 'workspaceReason'], [item.review, 'provider'], [item.review, 'model'],
+    [item.review, 'reasoningEffort'], [item.review, 'fallbackProvider'], [item.review, 'fallbackModel'],
+    [item.review, 'fallbackReasoningEffort'], [item.review, 'fallbackReason'], [item.review, 'preset'],
+  ]
+  const arrays = [item.result?.openIssues, item.result?.changedFiles, item.review?.fallbackRoutes, item.participants]
+  while (JSON.stringify(item).length > maxChars) {
+    let longest
+    for (const [row, key] of textFields) {
+      if (typeof row?.[key] === 'string' && row[key].length > (longest?.value.length ?? 64)) longest = { row, key, value: row[key] }
+    }
+    if (longest) {
+      longest.row[longest.key] = longest.value.slice(0, Math.max(64, Math.floor(longest.value.length / 2)))
+      state.clipped = true
+      continue
+    }
+    const array = arrays.find(value => Array.isArray(value) && value.length)
+    if (!array) return false
+    array.splice(Math.floor(array.length / 2))
+    state.clipped = true
+  }
+  return true
+}
+
+function projectSessionSummary(ctx, row, state) {
+  const title = row.projections?.values?.title
+  const cwd = currentWorkingDirectory(ctx, row)
+  const session = {
+    id: clippedText(row.sessionId, 256, state),
+    title: clippedText(typeof title === 'string' && title || row.sessionId, 1024, state),
+    ...(cwd ? { workspace: clippedText(cwd, 4096, state) } : {}),
+    status: row.running ? 'running' : row.agentAvailable ? 'idle' : 'inactive',
+  }
+  while (JSON.stringify(session).length > 4096) {
+    const key = typeof session.workspace === 'string' && session.workspace.length > (session.title?.length ?? 64) ? 'workspace' : 'title'
+    const value = session[key]
+    if (typeof value !== 'string' || value.length <= 64) break
+    session[key] = value.slice(0, Math.max(64, Math.floor(value.length / 2)))
+    state.clipped = true
+  }
+  return session
+}
+
+async function snapshot(ctx, service, reviews, payload, signal) {
+  fields(payload, ['sessionId', 'offset'])
+  if (payload.sessionId !== undefined) sessionId(payload.sessionId)
+  const offset = payload.offset === undefined ? 0 : payload.offset
+  check(Number.isSafeInteger(offset) && offset >= 0, '分页offset应为非负安全整数。')
+  const candidates = await service.store.list()
+  const { settings } = await reviews.getSettings()
+  const result = { tasks: [], sessions: [], settings, stats: taskStats(candidates, settings), truncated: false, nextOffset: null, capabilities: {
+    createReview: typeof reviews.create === 'function',
+    taskActions: typeof service.tools.cancel === 'function' && typeof service.tools.recover === 'function',
+    relationshipActions: true,
+  } }
+  const nextOffsetReserve = String(Number.MAX_SAFE_INTEGER).length - 'null'.length
+  let remaining = 400000 - JSON.stringify(result).length - nextOffsetReserve
+  function append(rows, item) {
+    const size = JSON.stringify(item).length + 1
+    if (size > remaining) return false
+    remaining -= size
+    rows.push(item)
+    return true
+  }
+  const sessionRows = candidates.length > offset ? await summaries(ctx, signal) : []
+  const linkedSessionIds = new Set()
+  let cursor = offset
+  let stopAfterTask = false
+  for (; cursor < candidates.length && result.tasks.length < 100; cursor++) {
+    const task = candidates[cursor]
+    const state = { clipped: false }
+    const item = projectTask(task, state, settings)
+    const needed = new Set(participants(item).filter(value => typeof value === 'string'))
+    const projectedSessions = []
+    const plannedSessionIds = new Set(linkedSessionIds)
+    for (const row of sessionRows) {
+      if (!needed.has(row.sessionId) || plannedSessionIds.has(row.sessionId)) continue
+      plannedSessionIds.add(row.sessionId)
+      const sessionState = { clipped: false }
+      projectedSessions.push({ value: projectSessionSummary(ctx, row, sessionState), state: sessionState })
+    }
+    const sessionCost = projectedSessions.reduce((size, row) => size + JSON.stringify(row.value).length + 1, 0)
+    if (!fitSnapshotTask(item, state, remaining - sessionCost - 1)) {
+      result.truncated = true
+      break
+    }
+    if (!append(result.tasks, item)) {
+      result.truncated = true
+      break
+    }
+    if (state.clipped) result.truncated = true
+    const firstSessionIndex = result.sessions.length
+    let metadataAccepted = true
+    for (const row of projectedSessions) {
+      if (!append(result.sessions, row.value)) {
+        metadataAccepted = false
+        break
+      }
+      linkedSessionIds.add(row.value.id)
+      if (row.state.clipped) result.truncated = true
+    }
+    if (!metadataAccepted) {
+      while (result.sessions.length > firstSessionIndex) {
+        const removed = result.sessions.pop()
+        remaining += JSON.stringify(removed).length + 1
+        linkedSessionIds.delete(removed.id)
+      }
+      result.tasks.pop()
+      remaining += JSON.stringify(item).length + 1
+      result.truncated = true
+      break
+    }
+    const sourceEvents = Array.isArray(task.events) ? task.events : []
+    if (sourceEvents.length > 50) result.truncated = true
+    const recent = item.events
+    for (const event of sourceEvents.slice(-50).reverse()) {
+      if (/thinking|reasoning/i.test(event?.type)) continue
+      const eventState = { clipped: false }
+      const projected = projectEvent(event, eventState)
+      if (projected === undefined) continue
+      if (!append(recent, projected)) {
+        result.truncated = true
+        stopAfterTask = true
+        break
+      }
+      if (eventState.clipped) result.truncated = true
+    }
+    recent.reverse()
+    if (stopAfterTask) {
+      cursor++
+      break
+    }
+  }
+  result.nextOffset = cursor < candidates.length ? cursor : null
+  if (result.nextOffset !== null) result.truncated = true
+  return result
+}
+
+async function createReview(ctx, service, reviews, payload, signal) {
+  fields(payload, ['sourceSessionId', 'targetSessionId', 'repoPath', 'task', 'acceptance', 'requestId'])
+  const id = sessionId(payload.sourceSessionId)
+  const targetId = payload.targetSessionId === undefined ? undefined : sessionId(payload.targetSessionId)
+  const args = {
+    sourceSessionId: id,
+    task: text(payload.task, 'task', 24000),
+    acceptance: text(payload.acceptance, 'acceptance', 24000),
+    requestId: text(payload.requestId, 'requestId', 160),
+    ...(payload.repoPath === undefined ? {} : { repoPath: text(payload.repoPath, 'repoPath', 4096) }),
+  }
+  signal?.throwIfAborted()
+  let rows
+  let row
+  let agent = hostService(ctx, 'agents')?.get(id)
+  if (!agent || targetId) {
+    rows = await summaries(ctx, signal)
+    row = rows.find(item => item.sessionId === id)
+  }
+  if (targetId) {
+    check(targetId !== id, '来源与审查会话必须不同。')
+    const directory = loadWorkspaceDirectory(ctx)
+    const sourceWorkspaceId = sessionWorkspaceId(row, directory)
+    const sourceCwd = currentWorkingDirectory(ctx, row)
+    check(!unavailableReason(row, sourceWorkspaceId, directory.archived, sourceCwd), '来源会话不可用。', 'source-unavailable')
+    const target = rows.find(item => item.sessionId === targetId)
+    const targetWorkspaceId = sessionWorkspaceId(target, directory)
+    const targetCwd = currentWorkingDirectory(ctx, target)
+    const archivedTarget = directory.archived.has(targetId)
+    const archivedReview = archivedTarget && (await createdReviewSessionIds(reviews)).has(targetId)
+    check(!unavailableReason(target, targetWorkspaceId, directory.archived, targetCwd, archivedReview), '审查会话不可用。', 'target-unavailable')
+    const existingRequest = args.requestId && (await service.store.list()).find(task => task.requesterId === id && task.requestId === args.requestId)
+    check(!target.running || existingRequest, '目标审查会话正在忙碌，请刷新目录后重试。', 'target-busy')
+    if (!agent) agent = { id, session: { id, header: { id, cwd: row.cwd || sourceCwd } } }
+    const header = agent.session?.header
+    check(agent.id === id && header && (header.id ?? id) === id && (agent.session.id ?? id) === id
+      && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
+    const review = {
+      existingSession: true,
+      workspace: targetCwd,
+      workspaceReason: `手动选择已有审查对话 ${targetId}，沿用目标当前工作目录 ${targetCwd}`,
+    }
+    try {
+      const preset = hostService(ctx, 'agentPresets')?.composedPreset(hostService(ctx, 'agents')?.get(targetId)?.ctx)
+      if (typeof preset === 'string' && preset) review.preset = preset
+    } catch {}
+    try {
+      const current = hostService(ctx, 'agents')?.get(targetId)?.model?.current?.()
+      if (typeof current?.provider === 'string' && current.provider && typeof current.model === 'string' && current.model) {
+        review.provider = current.provider
+        review.model = current.model
+        if (typeof current.reasoningEffort === 'string' && current.reasoningEffort) review.reasoningEffort = current.reasoningEffort
+      }
+    } catch {}
+    if (archivedReview) review.preset = 'dsh-stack'
+    const delegation = {
+      targetSessionId: targetId,
+      repoPath: args.repoPath ?? sourceCwd,
+      task: args.task,
+      acceptance: args.acceptance,
+      requestId: args.requestId,
+    }
+    if (archivedReview && !existingRequest) {
+      if (typeof reviews.restoreReviewTarget !== 'function') {
+        throw Object.assign(new Error('归档审查会话恢复接口不可用。'), { rpcCode: 'restore-unavailable' })
+      }
+      try {
+        await reviews.restoreReviewTarget(targetId, async () => {
+          await service.tools.delegate(delegation, { agent, signal }, review, { deferDelivery: true })
+        })
+      } catch (error) {
+        if (error?.message === 'requestId was already used for a different task payload') {
+          throw Object.assign(new Error('此 requestId 已用于不同任务内容。'), { rpcCode: 'conflict' })
+        }
+        throw Object.assign(new Error(`恢复归档审查会话失败：${error?.message || error}`), { rpcCode: 'restore-unavailable' })
+      }
+    }
+    try {
+      return await service.tools.delegate(delegation, { agent, signal }, review)
+    } catch (error) {
+      if (error?.message === 'requestId was already used for a different task payload') {
+        throw Object.assign(new Error('此 requestId 已用于不同任务内容。'), { rpcCode: 'conflict' })
+      }
+      throw error
+    }
+  }
+  if (!agent) {
+    check(row && row.origin !== 'subagent' && row.formatStatus !== 'migration-required', '来源会话不可用。', 'source-unavailable')
+    agent = { id, session: { id, header: { id, cwd: row.cwd } } }
+  }
+  const header = agent.session?.header
+  check(agent.id === id && header && (header.id ?? id) === id && (agent.session.id ?? id) === id
+    && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
+  signal?.throwIfAborted()
+  return reviews.create(args, { agent, signal })
+}
+
+async function relationshipAction(service, reviews, payload, serializeWrite) {
+  fields(payload, ['taskId', 'sourceSessionId', 'action'])
+  const taskId = text(payload.taskId, 'taskId', 256)
+  const requesterId = sessionId(payload.sourceSessionId)
+  check(payload.action === 'pin' || payload.action === 'unpin', '关系动作需为 pin 或 unpin。')
+  const task = (await service.store.list()).find(row => row.id === taskId)
+  check(task && task.requesterId === requesterId, '仅任务发起会话可修改固定关系。', 'forbidden')
+  const key = relationshipKey(task)
+  const shouldPin = payload.action === 'pin'
+  return serializeWrite(async () => {
+    const { settings } = await reviews.getSettings()
+    const pins = [...new Set(Array.isArray(settings.pinnedCollaborations) ? settings.pinnedCollaborations : [])]
+    const alreadyPinned = pins.includes(key)
+    if (alreadyPinned !== shouldPin) {
+      const nextPins = shouldPin ? [...pins, key] : pins.filter(value => value !== key)
+      const saved = await reviews.updateSettings({ pinnedCollaborations: nextPins })
+      check(Array.isArray(saved?.settings?.pinnedCollaborations)
+        && saved.settings.pinnedCollaborations.includes(key) === shouldPin,
+      '固定关系设置未能持久保存。')
+      return {
+        taskId,
+        relationshipKey: key,
+        pinned: shouldPin,
+        pinnedCollaborations: saved.settings.pinnedCollaborations,
+      }
+    }
+    return { taskId, relationshipKey: key, pinned: shouldPin, pinnedCollaborations: pins }
+  })
+}
+
+async function taskAction(service, payload, signal) {
+  fields(payload, ['taskId', 'sourceSessionId', 'action', 'confirmedSafe'])
+  const taskId = text(payload.taskId, 'taskId', 256)
+  const id = sessionId(payload.sourceSessionId)
+  const { action, confirmedSafe } = payload
+  check(['cancel', 'retry', 'abandon'].includes(action), '不支持此任务操作。')
+  const task = (await service.store.list()).find(row => row.id === taskId)
+  check(task && task.requesterId === id, '仅任务发起会话可操作。', 'forbidden')
+  const exec = { agent: { id }, signal }
+  signal?.throwIfAborted()
+  if (action === 'cancel') {
+    check(task.status === 'queued', '仅排队任务可以取消。', 'conflict')
+    return service.tools.cancel({ taskId }, exec)
+  }
+  check(['delivery-unknown', 'failed'].includes(task.status), '任务不处于可恢复状态。', 'conflict')
+  check(confirmedSafe === true, '请先核实协作者已停止处理。')
+  return service.tools.recover({ taskId, action, confirmedSafe }, exec)
+}
+
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'task/action', 'relationship/action', 'styles']
+const INVALID_RPC_ID = 'invalid-request'
+
+function response(rpcId, result) {
+  return Response.json({ type: 'server-response', rpcId, result })
+}
+
+function failure(rpcId, code, message, details = {}) {
+  return response(rpcId, { ok: false, error: { code, message, details } })
+}
+
+function requestId(body) {
+  return typeof body?.rpcId === 'string' && body.rpcId ? body.rpcId : INVALID_RPC_ID
+}
+
+async function handleFetch(endpoint, dispatch, ready, request) {
+  const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+  if (mediaType !== 'application/json') return new Response('content type must be application/json', { status: 415 })
+  let body
+  try {
+    body = await request.json()
+  } catch {
+    return new Response('body is not JSON', { status: 400 })
+  }
+  const id = requestId(body)
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || body.type !== 'client-request' || typeof body.rpcId !== 'string' || !body.rpcId
+    || typeof body.method !== 'string' || !Object.hasOwn(body, 'payload')) {
+    return failure(id, 'gateway/bad-request', 'invalid client-request message')
+  }
+  const method = `session-collab/${endpoint}`
+  if (body.method !== method) {
+    return failure(body.rpcId, 'gateway/bad-request', 'request method does not match endpoint')
+  }
+  try {
+    await ready
+    request.signal.throwIfAborted()
+    return response(body.rpcId, { ok: true, value: await dispatch(endpoint, body.payload, request.signal) })
+  } catch (error) {
+    const code = error?.rpcCode ?? 'operation-failed'
+    const message = error?.rpcCode ? error.message : '操作未能确认，请刷新核对状态。'
+    return failure(body.rpcId, code, message)
+  }
+}
+export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
+  const scoped = ctx
+  let relationshipWriteTail = Promise.resolve()
+  function serializeRelationshipWrite(operation) {
+    const current = relationshipWriteTail.then(operation, operation)
+    relationshipWriteTail = current.then(() => undefined, () => undefined)
+    return current
+  }
+  async function dispatch(endpoint, payload, signal) {
+    switch (endpoint) {
+      case 'snapshot': return snapshot(scoped, service, reviews, payload, signal)
+      case 'session/catalog':
+        check(payload === null, '读取会话目录无需参数。')
+        return sessionCatalog(scoped, signal, reviews)
+      case 'settings/get':
+        check(payload === null, '读取设置无需参数。')
+        return reviews.getSettings()
+      case 'settings/update': {
+        fields(payload, ['patch'])
+        const result = await reviews.updateSettings(settingsPatch(payload.patch))
+        await service.pump()
+        return result
+      }
+      case 'review/create': return createReview(scoped, service, reviews, payload, signal)
+      case 'task/action': return taskAction(service, payload, signal)
+      case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
+      case 'styles':
+        check(payload === null, '读取样式无需参数。')
+        return readFile(new URL('./client.css', import.meta.url), 'utf8')
+      default: check(false, '未知的同砚接口。', 'unknown-endpoint')
+    }
+  }
+  return ENDPOINTS.map(endpoint => ctx.connection.fetch.register({
+    path: `/api/session-collab/${endpoint}`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: request => handleFetch(endpoint, dispatch, ready, request),
+  }))
+}

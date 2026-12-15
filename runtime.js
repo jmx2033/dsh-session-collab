@@ -1,0 +1,921 @@
+import { randomUUID } from 'node:crypto'
+import { readFile, realpath, stat } from 'node:fs/promises'
+import path from 'node:path'
+import { ACTIVE_TASK_STATES, TaskStore, defaultStateFile } from './store.js'
+import { normalizeWriteAccess } from './write-safety.js'
+import { withTargetSessionLease } from './archive.js'
+import { PLUGIN_VERSION } from './version.js'
+
+const MAX_TEXT = 24_000
+const PRIMARY_SESSION_PREFIX = 'session-'
+
+function text(value, name, { required = true, max = MAX_TEXT } = {}) {
+  if (typeof value !== 'string') throw new TypeError(`${name} must be text`)
+  const normalized = value.trim()
+  if (required && !normalized) throw new TypeError(`${name} must not be empty`)
+  if (normalized.length > max) throw new RangeError(`${name} exceeds ${max} characters`)
+  return normalized
+}
+
+function callerId(exec) {
+  const id = exec?.agent?.id
+  if (typeof id !== 'string' || !id) throw new Error('cannot identify the calling DSH session')
+  return id
+}
+
+function repoKey(repoPath) {
+  const normalized = path.normalize(repoPath)
+  return process.platform === 'win32' ? normalized.toLocaleLowerCase('en-US') : normalized
+}
+
+function taskSort(a, b) {
+  return a.sequence - b.sequence || a.id.localeCompare(b.id)
+}
+
+function hasCompleteReviewRoute(review) {
+  return Boolean(review && !review.existingSession
+    && review.preset === 'dsh-stack'
+    && review.provider && review.model
+    && (review.reasoningEffort === 'max' || review.reasoningEffort === 'xhigh'))
+}
+
+function requiresManualAutoResume(task) {
+  const text = `${task?.task || ''}\n${task?.acceptance || ''}`
+  const uncertainDelivery = /(未知投递|投递不明|无法确认投递|结果不明|delivery[- ]unknown|uncertain delivery)/i.test(text)
+  const explicitStop = /(立即停止|停止并报告|停止并交回|不得继续|不要继续|不得重试|不要重试|禁止重试|不得自动重试|不要自动重试|人工确认|人工核实|留待人工)/.test(text)
+  return uncertainDelivery && explicitStop
+}
+
+const LEGACY_REVIEW_PRESET_MISMATCH = /is not physically mounted with dsh-stack/
+
+async function resolveRepository(candidate, exec, allowPlain = false) {
+  let requested = candidate
+  if (typeof requested !== 'string' || !requested.trim()) requested = exec?.agent?.session?.header?.cwd
+  if (typeof requested !== 'string' || !requested.trim()) {
+    throw new TypeError('repoPath is required when the current session has no workspace path')
+  }
+  const resolved = await realpath(path.resolve(requested.trim()))
+  if (!(await stat(resolved)).isDirectory()) throw new TypeError('repoPath must point to a directory')
+
+  let directory = resolved
+  while (true) {
+    const gitEntry = path.join(directory, '.git')
+    try {
+      const info = await stat(gitEntry)
+      let commonGitDir
+      if (info.isDirectory()) {
+        commonGitDir = await realpath(gitEntry)
+      } else if (info.isFile()) {
+        const pointer = /^gitdir:\s*(.+)$/im.exec(await readFile(gitEntry, 'utf8'))
+        if (!pointer) throw new TypeError(`invalid Git worktree pointer: ${gitEntry}`)
+        const gitDir = await realpath(path.resolve(directory, pointer[1].trim()))
+        let commonDirectory = gitDir
+        try {
+          const relativeCommon = (await readFile(path.join(gitDir, 'commondir'), 'utf8')).trim()
+          if (relativeCommon) commonDirectory = path.resolve(gitDir, relativeCommon)
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+        }
+        commonGitDir = await realpath(commonDirectory)
+      } else {
+        throw new TypeError(`invalid Git metadata path: ${gitEntry}`)
+      }
+      return {
+        repoPath: resolved,
+        repositoryKey: repoKey(commonGitDir),
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    const parent = path.dirname(directory)
+    if (parent === directory) {
+      if (allowPlain) return { repoPath: resolved, repositoryKey: repoKey(resolved) }
+      throw new TypeError(`repoPath is not inside a Git repository: ${resolved}`)
+    }
+    directory = parent
+  }
+}
+
+function modelSelection(snapshot) {
+  const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event?.type !== 'model/selection') continue
+    const data = event.data || {}
+    if (typeof data.provider === 'string' && typeof data.model === 'string') {
+      return { provider: data.provider, model: data.model, ...(typeof data.reasoningEffort === 'string' && data.reasoningEffort ? { reasoningEffort: data.reasoningEffort } : {}) }
+    }
+  }
+  return undefined
+}
+
+export function makeUserMessage(messageText, senderSessionId) {
+  const clean = text(messageText, 'message', { max: MAX_TEXT * 2 + 8000 })
+  const sender = text(senderSessionId, 'senderSessionId', { max: 256 })
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([{ type: 'text', text: clean }]),
+    source: Object.freeze({ kind: 'agent-message', form: 'relay', senderSessionId: sender }),
+  })
+}
+
+export function resolveStateFile(config = {}, env = process.env) {
+  const configured = typeof config.stateFile === 'string' && config.stateFile.trim()
+    ? config.stateFile.trim()
+    : defaultStateFile(env)
+  return path.resolve(configured)
+}
+
+export function createCollaborationService(ctx, config = {}) {
+  const store = new TaskStore(resolveStateFile(config))
+  const ownedAgents = new Map()
+  let injectedQuery
+  let disposed = false
+  let pumpPromise
+  let pumpRequested = false
+  let initPromise
+  let disposePromise
+  let reviewAcquirer
+  let reviewRouteRefresher
+  let fallbackAttacher
+  let writeSafetyInstaller
+  const fallbackHandles = new Map()
+  const dispatchingTargets = new Map()
+  const notificationRuns = new Map()
+  const activeNotificationSends = new Map()
+  const notificationReceipts = new Map()
+  const notificationConsumptionTimers = new Map()
+  let archiveLifecycle = {}
+  async function notifyArchive(event, sessionId, taskId) {
+    try {
+      await archiveLifecycle[event]?.(sessionId, taskId)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: archive ${event} hook failed for ${taskId}: ${error?.message || error}`)
+    }
+  }
+  async function persistNotificationConsumption(messageId, receipt, turn, attempt = 0, manual = false) {
+    if (!manual && disposed) return false
+    if (notificationReceipts.get(messageId) !== receipt) return true
+    try {
+      const result = await store.transition(receipt.taskId, ['completed'], task => (
+        task.notificationMessageId === messageId && task.notificationStatus !== 'consumed' ? {
+          notificationStatus: 'consumed',
+          notificationConsumedAt: new Date().toISOString(),
+          notificationTurn: turn,
+          notificationError: undefined,
+        } : undefined
+      ))
+      if (result?.changed) await notifyArchive('onTaskNotificationConsumed', result.task.targetSessionId, receipt.taskId)
+      if (notificationReceipts.get(messageId) === receipt) notificationReceipts.delete(messageId)
+      const timer = notificationConsumptionTimers.get(messageId)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        notificationConsumptionTimers.delete(messageId)
+      }
+      return true
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: notification claim could not be saved: ${error?.message || error}`)
+      if (!disposed && !manual && notificationReceipts.get(messageId) === receipt && !notificationConsumptionTimers.has(messageId)) {
+        const delay = attempt === 0 ? 10 : Math.min(1000 * 2 ** Math.min(attempt - 1, 6), 60_000)
+        const timer = setTimeout(() => {
+          notificationConsumptionTimers.delete(messageId)
+          if (!disposed) void persistNotificationConsumption(messageId, receipt, turn, attempt + 1)
+        }, delay)
+        timer.unref?.()
+        notificationConsumptionTimers.set(messageId, timer)
+      }
+      return false
+    }
+  }
+  async function flushClaimedNotifications() {
+    while (true) {
+      const pending = [...notificationReceipts.entries()].filter(([, receipt]) => Number.isInteger(receipt?.claimedTurn))
+      if (pending.length === 0) {
+        stopNotificationClaims?.()
+        return
+      }
+      for (const [messageId, receipt] of pending) {
+        let saved = notificationReceipts.get(messageId) !== receipt
+        for (let attempt = 0; !saved && attempt < 6; attempt += 1) {
+          saved = await persistNotificationConsumption(messageId, receipt, receipt.claimedTurn, attempt, true)
+          if (saved) break
+          if (attempt < 5) await new Promise(resolve => setTimeout(resolve, Math.min(10 * 2 ** attempt, 250)))
+        }
+        if (!saved) throw new Error(`session-collab: could not persist consumption for notice ${messageId} before disposal`)
+      }
+    }
+  }
+  const stopNotificationClaims = ctx.on?.('agent/inbox/claimed', ({ agent, message, turn }) => {
+    const receipt = notificationReceipts.get(message?.id)
+    if (!receipt || agent?.id !== receipt.sourceId) return
+    if (!Number.isInteger(receipt.claimedTurn)) receipt.claimedTurn = turn
+    void persistNotificationConsumption(message.id, receipt, receipt.claimedTurn)
+  })
+  let maxConcurrent = config.maxConcurrent ?? 0
+
+  const getService = (key) => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get(key) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const getAgents = () => getService('agents')
+  const getQuery = () => injectedQuery || getService('sessionQuery')
+
+  async function recoverInterruptedTasks() {
+    const registry = getService('workspaceRegistry')
+    if (!registry || !Array.isArray(registry.archivedSessionIds)) return
+    const archived = new Set(registry.archivedSessionIds)
+    const tasks = await store.list()
+    for (const task of tasks) {
+      if (!task || typeof task.id !== 'string') continue
+      const completeReviewRoute = hasCompleteReviewRoute(task.review)
+      const readOnlyUnknown = task.status === 'delivery-unknown'
+        && (task.accessMode === 'read' || (task.accessMode === undefined && completeReviewRoute))
+      const preDeliveryFailure = task.status === 'failed' && (task.failureStage === 'resume' || task.failureStage === 'write-safety')
+      if (!readOnlyUnknown && !preDeliveryFailure) continue
+      if (task.autoResume === false || (readOnlyUnknown && requiresManualAutoResume(task))) {
+        ctx.logger?.warn?.(`session-collab: task ${task.id} requires manual handling; not auto-resuming`)
+        continue
+      }
+      const agents = getService('agents')
+      if (typeof agents?.get === 'function' && agents.get(task.targetSessionId)?.status === 'running') continue
+      if (archived.has(task.targetSessionId)) {
+        if (task.accessMode === 'write') continue
+        const restore = service.reviews?.restoreReviewTarget
+        if (typeof restore !== 'function') continue
+        try {
+          await restore(task.targetSessionId)
+        } catch (error) {
+          ctx.logger?.warn?.(`session-collab: archived target ${task.targetSessionId} could not be restored for task ${task.id}: ${error?.message || error}`)
+          continue
+        }
+      }
+      try {
+        const recovered = await store.transition(task.id, [task.status], {
+          status: 'queued',
+          failureStage: undefined,
+          deliveryError: undefined,
+          autoRecoveredAt: new Date().toISOString(),
+        })
+        if (recovered?.changed) ctx.logger?.info?.(`session-collab: auto-requeued interrupted task ${task.id}`)
+      } catch (error) {
+        ctx.logger?.warn?.(`session-collab: could not auto-requeue task ${task.id}: ${error?.message || error}`)
+      }
+    }
+  }
+
+  const initialize = () => {
+    if (!initPromise) {
+      initPromise = (async () => {
+        const state = await store.init()
+        for (const task of state.tasks) {
+          if (task.status === 'completed' && task.notificationMessageId && ['sent', 'unknown', 'sending'].includes(task.notificationStatus)) {
+            notificationReceipts.set(task.notificationMessageId, { taskId: task.id, sourceId: task.requesterId })
+          }
+          if (task.repositoryKey) continue
+          try {
+            const repository = await resolveRepository(task.repoPath)
+            await store.update(task.id, {
+              repoPath: repository.repoPath,
+              repositoryKey: repository.repositoryKey,
+            })
+          } catch {
+            await store.update(task.id, { repositoryKey: repoKey(task.repoPath) })
+          }
+        }
+        await recoverInterruptedTasks()
+        return store.list()
+      })()
+    }
+    return initPromise
+  }
+
+  async function readSelection(sessionId) {
+    const query = getQuery()
+    if (typeof query?.readSession !== 'function') return undefined
+    try {
+      return modelSelection(await query.readSession(sessionId))
+    } catch {
+      return undefined
+    }
+  }
+
+  async function acquireAgent(sessionId, fallbackSessionId) {
+    const agents = getAgents()
+    if (!agents || typeof agents.get !== 'function') throw new Error('DSH agents service is unavailable')
+    let agent
+    try {
+      agent = agents.get(sessionId)
+    } catch {
+      agent = undefined
+    }
+    if (agent && typeof agent.followup === 'function') return agent
+    if (typeof agents.resume !== 'function') throw new Error('DSH host cannot resume an inactive session')
+
+    const selection = (await readSelection(sessionId)) || (fallbackSessionId ? await readSelection(fallbackSessionId) : undefined)
+    if (!selection && fallbackSessionId) throw new Error(`cannot wake ${sessionId}: no prior model selection was found`)
+    const handle = await agents.resume({
+      resumeSessionId: sessionId,
+      ...(selection ? { agentOptions: selection } : {}),
+    })
+    if (disposed) {
+      await handle?.dispose?.()
+      throw new Error('session-collab was disposed while resuming the session')
+    }
+    if (!handle?.agent || typeof handle.agent.followup !== 'function') {
+      await handle?.dispose?.().catch?.(() => {})
+      throw new Error('DSH resume returned no deliverable agent')
+    }
+    ownedAgents.set(sessionId, handle)
+    return handle.agent
+  }
+
+  function buildTaskPrompt(task) {
+    return [
+      `[DSH 跨对话协作任务 ${task.id}]`,
+      `仓库：${task.repoPath}`,
+      `发起会话：${task.requesterId}`,
+      `访问模式：${task.accessMode === 'write' ? '范围内可写' : '只读'}`,
+      `写入范围：${task.accessMode === 'write' ? task.writeScopes.join('、') : '无'}`,
+      '',
+      '这是来源会话已规划、用户已授权的委派任务，不是新的人类项目规划。直接按任务范围执行，自行判断步骤，可用内部轻量待办；不要询问是否使用 TODO 板、是否开始或重复确认本任务权限，不写入或派发用户跨会话 TODO 板，也不要递归委派审查者。遵守本任务的只读及其他限制，不扩大授权范围。',
+      '缺少影响结论的信息时，先完成可独立执行的部分；必要时用 collab_progress 的 blocked 阶段记录，并在 collab_finish 的 openIssues 中回传来源会话。',
+      '只读审查任务只能检查并报告，不得修改文件；但允许使用 grep/glob（或 ops_grep/ops_glob）搜索，以及运行脚本/测试（pwsh/bash/shell、ops_bash 或 run_code）做实测。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。修改任务只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。只读任务的 write/edit 直写工具与写任务的路径边界由主会话执行守卫校验；但只读任务放行的 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。不要尝试绕过。',
+      '开始工作前，用 working_directory 将当前执行目录切到上面指定的代码仓库；代码仓库路径不改变会话的工作区归属。',
+      '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，只修改完成任务所需的文件。完成后运行合适的检查。',
+      '',
+      '任务：',
+      task.task,
+      '',
+      '验收标准：',
+      task.acceptance,
+      '',
+      '每完成一个审查、修改或检查步骤，调用 collab_progress 记录具体发现、改动文件及实测检查结果。不要记录隐含思维或凭据。',
+      '完成或确认无法继续时，必须调用 collab_finish，传入此任务编号、结果摘要、改动文件和未解决问题。不要只在普通回复里报告完成。',
+    ].join('\n')
+  }
+
+  function buildCompletionNotice(task) {
+    const result = task.result || {}
+    const files = Array.isArray(result.changedFiles) && result.changedFiles.length
+      ? result.changedFiles.map((item) => `- ${item}`).join('\n')
+      : '- （未列出）'
+    const issues = Array.isArray(result.openIssues) && result.openIssues.length
+      ? result.openIssues.map((item) => `- ${item}`).join('\n')
+      : '- 无'
+    return [
+      `[DSH 协作任务完成 ${task.id}]`,
+      `仓库：${task.repoPath}`,
+      `协作会话：${task.targetSessionId}`,
+      '',
+      '结果：',
+      result.summary || '协作者没有提供摘要。',
+      '',
+      '改动文件：',
+      files,
+      '',
+      '未解决问题：',
+      issues,
+      '',
+      '请检查协作者结果，并决定后续步骤。',
+    ].join('\n')
+  }
+
+  async function markNotification(taskId, patch) {
+    await store.update(taskId, patch)
+  }
+
+  let notificationRetryTimer
+  let notificationRetryDelay = 5000
+
+  function retryPendingNotifications() {
+    if (disposed || notificationRetryTimer) return
+    notificationRetryTimer = setTimeout(() => {
+      notificationRetryTimer = undefined
+      void pump().then(async () => {
+        if (!disposed && (await store.list()).some(task => task.status === 'completed' && task.notificationStatus === 'pending')) retryPendingNotifications()
+      }).catch(error => ctx.logger?.warn?.(`session-collab: notification retry failed: ${error?.message || error}`))
+    }, notificationRetryDelay)
+    notificationRetryTimer.unref?.()
+    notificationRetryDelay = Math.min(notificationRetryDelay * 2, 60000)
+  }
+
+  async function notifyRequester(task) {
+    if (disposed) return
+    const claimed = await store.transition(task.id, ['completed'], (current) => {
+      if (current.notificationStatus !== 'pending') return undefined
+      return { notificationStatus: 'sending', notificationError: undefined }
+    })
+    if (!claimed.changed) return
+    const current = claimed.task
+    let requester
+    try {
+      requester = await acquireAgent(current.requesterId, current.targetSessionId)
+    } catch (error) {
+      await markNotification(task.id, {
+        notificationStatus: 'pending',
+        notificationError: error instanceof Error ? error.message : String(error),
+      })
+      ctx.logger?.warn?.(`session-collab: completion notification failed for ${task.id}: ${error?.message || error}`)
+      retryPendingNotifications()
+      return
+    }
+    let releaseSend
+    const sendDone = new Promise(resolve => { releaseSend = resolve })
+    activeNotificationSends.set(task.id, sendDone)
+    try {
+      try {
+        const message = makeUserMessage(buildCompletionNotice(current), current.targetSessionId)
+        const notificationTarget = requester.status === 'running' && typeof requester.steer === 'function' ? 'next-step' : 'next-turn'
+        await markNotification(task.id, { notificationMessageId: message.id, notificationTarget })
+        if (disposed) {
+          await markNotification(task.id, { notificationStatus: 'pending' })
+          return
+        }
+        notificationReceipts.set(message.id, { taskId: task.id, sourceId: current.requesterId })
+        if (notificationTarget === 'next-step') await requester.steer(message)
+        else await requester.followup(message)
+      } catch (error) {
+        await markNotification(task.id, task => task.notificationStatus === 'consumed' ? undefined : {
+          notificationStatus: 'unknown',
+          notificationError: error instanceof Error ? error.message : String(error),
+        })
+        ctx.logger?.warn?.(`session-collab: completion notification delivery is unknown for ${task.id}: ${error?.message || error}`)
+        return
+      }
+      await markNotification(task.id, task => ({
+        notificationStatus: task.notificationStatus === 'consumed' ? 'consumed' : 'sent',
+        notificationSentAt: new Date().toISOString(),
+        notificationError: undefined,
+      }))
+      notificationRetryDelay = 5000
+    } finally {
+      if (activeNotificationSends.get(task.id) === sendDone) activeNotificationSends.delete(task.id)
+      releaseSend()
+    }
+  }
+
+  async function dispatch(taskId) {
+    const before = (await store.list()).find((task) => task.id === taskId)
+    if (!before) return
+    return withTargetSessionLease(before.targetSessionId, async () => {
+      const claim = await store.transition(taskId, ['queued'], { status: 'dispatching', deliveryError: undefined })
+      if (!claim.changed) return
+      const task = claim.task
+      let target
+      const completeReviewRoute = hasCompleteReviewRoute(task.review)
+      const taskKind = typeof task.taskKind === 'string' ? task.taskKind : undefined
+      const legacyReview = taskKind === undefined && completeReviewRoute
+      const refreshableReview = completeReviewRoute && (taskKind === 'review' || legacyReview)
+      if (refreshableReview && reviewRouteRefresher) {
+        try {
+          const refreshed = await reviewRouteRefresher(task.review)
+          if (refreshed?.fallbackRoutes) {
+            task.review = { ...task.review, ...refreshed }
+            await store.update(taskId, { review: task.review })
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`session-collab: review fallback routes could not be refreshed for ${taskId}: ${error?.message || error}`)
+        }
+      }
+      try {
+        if (task.review?.existingSession) {
+          target = await acquireAgent(task.targetSessionId)
+        } else if (taskKind === 'review') {
+          if (!completeReviewRoute) throw new Error('review task metadata is incomplete')
+          if (!reviewAcquirer) throw new Error('review preset verifier is unavailable')
+          target = await reviewAcquirer(task.targetSessionId, task.review)
+        } else if (legacyReview) {
+          if (!reviewAcquirer) throw new Error('review preset verifier is unavailable')
+          try {
+            target = await reviewAcquirer(task.targetSessionId, task.review)
+          } catch (error) {
+            const legacyReadOnly = task.accessMode === 'read' || task.accessMode === undefined
+            if (!legacyReadOnly || !LEGACY_REVIEW_PRESET_MISMATCH.test(String(error?.message || error))) throw error
+            ctx.logger?.warn?.(`session-collab: legacy review target ${task.targetSessionId} is not mounted with dsh-stack; resuming as read-only generic task ${taskId}`)
+            target = await acquireAgent(task.targetSessionId, task.requesterId)
+          }
+        } else {
+          target = await acquireAgent(task.targetSessionId, task.requesterId)
+        }
+      } catch (error) {
+        await store.update(taskId, {
+          status: 'failed',
+          failureStage: 'resume',
+          deliveryError: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
+      const message = makeUserMessage(buildTaskPrompt(task), task.requesterId)
+      try {
+        if (typeof writeSafetyInstaller?.ensureAgent !== 'function') throw new Error('write safety guard installer is unavailable')
+        await writeSafetyInstaller.ensureAgent(target)
+      } catch (error) {
+        await store.update(taskId, {
+          status: 'failed',
+          failureStage: 'write-safety',
+          deliveryError: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
+      let stopFallback
+      try {
+        if (fallbackAttacher) {
+          stopFallback = fallbackAttacher({ ctx, service, task, agent: target, message })
+          fallbackHandles.set(taskId, stopFallback)
+        }
+        await target.followup(message)
+        const delivery = await store.transition(taskId, ['dispatching'], { status: 'dispatched', dispatchedAt: new Date().toISOString() })
+        if (delivery.changed) stopFallback?.dispatched?.()
+        else { stopFallback?.(); fallbackHandles.delete(taskId) }
+      } catch (error) {
+        stopFallback?.()
+        fallbackHandles.delete(taskId)
+        await store.transition(taskId, ['dispatching'], {
+          status: 'delivery-unknown',
+          deliveryError: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  }
+
+  function trackNotification(task) {
+    const existing = notificationRuns.get(task.id)
+    if (existing) return existing
+    const run = notifyRequester(task).catch(error => {
+      ctx.logger?.warn?.(`session-collab: notification retry failed: ${error?.message || error}`)
+    }).finally(() => {
+      if (notificationRuns.get(task.id) === run) notificationRuns.delete(task.id)
+    })
+    notificationRuns.set(task.id, run)
+    return run
+  }
+
+  async function runPumpPass() {
+    await initialize()
+    const tasks = (await store.list()).sort(taskSort)
+    for (const task of tasks) {
+      if (task.status !== 'completed' || task.notificationStatus !== 'pending' || notificationRuns.has(task.id)) continue
+      trackNotification(task)
+    }
+
+    const activeTargets = new Set(tasks
+      .filter((task) => ACTIVE_TASK_STATES.has(task.status))
+      .map((task) => task.targetSessionId))
+    for (const targetSessionId of dispatchingTargets.keys()) activeTargets.add(targetSessionId)
+    for (const task of tasks) {
+      if (task.status !== 'queued' || activeTargets.has(task.targetSessionId)) continue
+      activeTargets.add(task.targetSessionId)
+      const dispatching = { taskId: task.id, promise: undefined }
+      dispatching.promise = dispatch(task.id).catch(error => {
+        ctx.logger?.error?.(`session-collab: task dispatch failed: ${error?.stack || error}`)
+      }).finally(() => {
+        if (dispatchingTargets.get(task.targetSessionId) === dispatching) dispatchingTargets.delete(task.targetSessionId)
+        void pump()
+      })
+      dispatchingTargets.set(task.targetSessionId, dispatching)
+    }
+  }
+
+  async function runPump() {
+    await initialize()
+    do {
+      pumpRequested = false
+      await runPumpPass()
+    } while (pumpRequested && !disposed)
+  }
+
+  function pump() {
+    if (disposed) return Promise.resolve()
+    pumpRequested = true
+    if (!pumpPromise) {
+      pumpPromise = runPump().catch((error) => {
+        ctx.logger?.error?.(`session-collab: queue pump failed: ${error?.stack || error}`)
+      }).finally(() => {
+        pumpPromise = undefined
+        if (pumpRequested && !disposed) void pump()
+      })
+    }
+    return pumpPromise
+  }
+
+  async function pumpTask(taskId) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const task = await getTask(taskId)
+      if (!task || task.status !== 'queued') return task
+      await pump()
+      const active = dispatchingTargets.get(task.targetSessionId)
+      if (active?.taskId === taskId) {
+        await active.promise
+        return getTask(taskId)
+      }
+      if (active || (await listTasks()).some(row => row.targetSessionId === task.targetSessionId && ACTIVE_TASK_STATES.has(row.status))) {
+        return getTask(taskId)
+      }
+    }
+    return getTask(taskId)
+  }
+
+  async function pumpNextForTarget(targetSessionId) {
+    await pump()
+    const next = (await listTasks())
+      .filter(task => task.targetSessionId === targetSessionId && task.status === 'queued')
+      .sort(taskSort)[0]
+    if (next) await pumpTask(next.id)
+  }
+
+  async function delegate(args, exec, review, options = {}) {
+    const requester = callerId(exec)
+    const targetSessionId = text(args?.targetSessionId, 'targetSessionId', { max: 256 })
+    if (!targetSessionId.startsWith(PRIMARY_SESSION_PREFIX)) {
+      throw new TypeError('targetSessionId must identify a primary session beginning with "session-"')
+    }
+    if (targetSessionId === requester) throw new TypeError('targetSessionId must be a different session')
+    if (review && !review.existingSession && (review.preset !== 'dsh-stack' || !reviewAcquirer)) {
+      throw new Error('a verified dsh-stack review agent is required')
+    }
+    const { repoPath, repositoryKey } = await resolveRepository(args?.repoPath, exec, Boolean(review))
+    const access = normalizeWriteAccess({
+      repoPath,
+      accessMode: review ? 'read' : args?.accessMode,
+      writeScopes: review ? [] : args?.writeScopes,
+    })
+    const task = text(args?.task, 'task')
+    const acceptance = text(args?.acceptance, 'acceptance')
+    const requestId = text(args?.requestId ?? '', 'requestId', { required: false, max: 160 })
+    const created = await (async () => {
+      await initialize()
+      return store.create({
+        requesterId: requester,
+        targetSessionId,
+        repoPath,
+        repositoryKey,
+        accessMode: access.accessMode,
+        writeScopes: access.writeScopes,
+        taskKind: review ? 'review' : 'delegate',
+        ...(review && { review, participants: [{ sessionId: requester, role: 'requester' }, { sessionId: targetSessionId, role: 'reviewer' }] }),
+        task,
+        acceptance,
+        requestId: requestId || undefined,
+      })
+    })()
+    if (options?.deferDelivery !== true) await pumpTask(created.task.id)
+    const tasks = await store.list()
+    const current = tasks.find((row) => row.id === created.task.id) || created.task
+    const ordered = tasks.filter((row) => row.targetSessionId === current.targetSessionId && (row.status === 'queued' || ACTIVE_TASK_STATES.has(row.status))).sort(taskSort)
+    const position = ordered.findIndex((row) => row.id === current.id)
+    return {
+      taskId: current.id,
+      status: current.status,
+      duplicateRequest: created.duplicate,
+      queuePosition: current.status === 'queued' ? position + 1 : 0,
+      repoPath: current.repoPath,
+      message: {
+        queued: '任务已加入目标会话队列。',
+        dispatching: '正在投递，尚未确认。',
+        dispatched: '任务已提交给协作会话，等待结果。',
+        'delivery-unknown': '无法确认投递结果，请先核实目标会话，系统不会自动重发。',
+        failed: '唤醒协作会话失败，任务未投递。',
+        completed: '协作者已提交结果。',
+        cancelled: '任务已取消。',
+      }[current.status],
+    }
+  }
+
+  async function status(args, exec) {
+    const actor = callerId(exec)
+    await initialize()
+    const tasks = await store.list()
+    const visible = tasks.filter((task) => task.requesterId === actor || task.targetSessionId === actor)
+    const requestedId = typeof args?.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined
+    const selected = requestedId ? visible.filter((task) => task.id === requestedId) : visible
+    const ordered = [...tasks].sort(taskSort)
+    const items = selected.slice(-50).map((task) => {
+      const targetTasks = ordered.filter((row) => row.targetSessionId === task.targetSessionId && (row.status === 'queued' || ACTIVE_TASK_STATES.has(row.status)))
+      const index = targetTasks.findIndex((row) => row.id === task.id)
+      return {
+        id: task.id,
+        status: task.status,
+        targetSessionId: task.targetSessionId,
+        repoPath: task.repoPath,
+        accessMode: task.accessMode ?? 'read',
+        writeScopes: task.writeScopes ?? [],
+        task: task.task,
+        ...(task.phase && { phase: task.phase }),
+        events: task.events || [],
+        ...(task.review && { review: task.review }),
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+        queuePosition: task.status === 'queued' ? index + 1 : 0,
+        ...(task.result && { result: task.result }),
+        ...(task.deliveryError && { deliveryError: task.deliveryError }),
+        notificationStatus: task.notificationStatus,
+        ...(task.notificationMessageId && { notificationMessageId: task.notificationMessageId }),
+        ...(task.notificationTarget && { notificationTarget: task.notificationTarget }),
+        ...(task.notificationConsumedAt && { notificationConsumedAt: task.notificationConsumedAt, notificationTurn: task.notificationTurn }),
+        ...(task.notificationError && { notificationError: task.notificationError }),
+      }
+    })
+    return JSON.parse(JSON.stringify({ version: PLUGIN_VERSION, tasks: items, truncated: selected.length > items.length }))
+  }
+
+  async function progress(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    const phase = text(args?.phase, 'phase', { max: 32 })
+    const titles = { review: '审查发现', modification: '修改记录', check: '验证结果', blocked: '遇到阻碍' }
+    if (!Object.hasOwn(titles, phase)) throw new TypeError('invalid progress phase')
+    const summary = text(args?.summary, 'summary', { max: 8000 })
+    const changedFiles = (args?.changedFiles ?? []).slice(0, 100).map((v, i) => text(v, 'changedFiles['+i+']', { max: 1000 }))
+    const checks = (args?.checks ?? []).slice(0, 30).map((v, i) => text(v, 'checks['+i+']', { max: 2000 }))
+    await initialize()
+    const changed = await store.transition(taskId, [...ACTIVE_TASK_STATES], task => {
+      if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator can record progress')
+      const event = { id: randomUUID(), at: new Date().toISOString(), type: phase, title: titles[phase], text: summary, sessionId: actor, changedFiles, checks }
+      return { phase, events: [...(task.events || []), event].slice(-200) }
+    })
+    if (!changed.changed) throw new Error('progress requires an active assigned collaboration task')
+    return { taskId, phase, recorded: true }
+  }
+
+  async function finish(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    const summary = text(args?.summary, 'summary')
+    const changedFiles = Array.isArray(args?.changedFiles)
+      ? args.changedFiles.slice(0, 100).map((item, index) => text(item, `changedFiles[${index}]`, { max: 1000 }))
+      : []
+    const openIssues = Array.isArray(args?.openIssues)
+      ? args.openIssues.slice(0, 50).map((item, index) => text(item, `openIssues[${index}]`, { max: 2000 }))
+      : []
+    await initialize()
+    const task = (await store.list()).find((row) => row.id === taskId)
+    if (!task) throw new Error(`unknown collaboration task: ${taskId}`)
+    if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator session can submit this task result')
+    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+      result: { summary, changedFiles, openIssues },
+      failureStage: undefined,
+      deliveryError: undefined,
+      notificationStatus: 'pending',
+      notificationError: undefined,
+    })
+    if (!completion.changed) throw new Error(`task ${taskId} cannot be completed from status ${completion.task?.status}`)
+    await notifyArchive('onTaskCompleted', task.targetSessionId, taskId)
+    fallbackHandles.get(taskId)?.()
+    fallbackHandles.delete(taskId)
+    await trackNotification(completion.task)
+    await pumpNextForTarget(task.targetSessionId)
+    return {
+      taskId,
+      status: 'completed',
+      notificationStatus: (await store.list()).find((row) => row.id === taskId)?.notificationStatus,
+      message: '结果已保存，已尝试唤醒发起会话。',
+    }
+  }
+
+  async function cancel(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    await initialize()
+    const task = (await store.list()).find((row) => row.id === taskId)
+    if (!task) throw new Error(`unknown collaboration task: ${taskId}`)
+    if (task.requesterId !== actor) throw new Error('only the requesting session can cancel this task')
+    const cancelled = await store.transition(taskId, ['queued'], { status: 'cancelled', cancelledAt: new Date().toISOString() })
+    if (!cancelled.changed) throw new Error('only queued tasks can be cancelled; use collab_recover for an uncertain delivery')
+    await notifyArchive('onTaskCancelled', task.targetSessionId, taskId)
+    await pumpNextForTarget(task.targetSessionId)
+    return { taskId, status: 'cancelled' }
+  }
+
+  async function recover(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    const action = text(args?.action, 'action', { max: 32 })
+    if (action !== 'retry' && action !== 'abandon') throw new TypeError('action must be retry or abandon')
+    await initialize()
+    const task = (await store.list()).find((row) => row.id === taskId)
+    if (!task) throw new Error(`unknown collaboration task: ${taskId}`)
+    if (task.requesterId !== actor) throw new Error('only the requesting session can resolve this task')
+    if (task.status !== 'delivery-unknown' && task.status !== 'failed') {
+      throw new Error(`task ${taskId} cannot be recovered from status ${task.status}`)
+    }
+    const definiteResumeFailure = task.status === 'failed' && task.failureStage === 'resume'
+    if (!definiteResumeFailure && args?.confirmedSafe !== true) {
+      throw new Error('check the target session and repository first; set confirmedSafe=true only after confirming the collaborator is no longer working')
+    }
+    if (action === 'retry') {
+      const retried = await store.transition(taskId, ['delivery-unknown', 'failed'], {
+        status: 'queued',
+        failureStage: undefined,
+        deliveryError: undefined,
+        recoveredAt: new Date().toISOString(),
+      })
+      if (!retried.changed) throw new Error(`task ${taskId} was already recovered`)
+      fallbackHandles.get(taskId)?.()
+      fallbackHandles.delete(taskId)
+      await pumpTask(taskId)
+      return { taskId, status: (await getTask(taskId))?.status }
+    }
+    const abandoned = await store.transition(taskId, ['delivery-unknown', 'failed'], {
+      status: 'cancelled',
+      cancelledAt: new Date().toISOString(),
+      recoveryNote: 'Manually abandoned after checking the target session and repository state.',
+    })
+    if (!abandoned.changed) throw new Error(`task ${taskId} was already recovered`)
+    await notifyArchive('onTaskCancelled', task.targetSessionId, taskId)
+    fallbackHandles.get(taskId)?.()
+    fallbackHandles.delete(taskId)
+    await pumpNextForTarget(task.targetSessionId)
+    return { taskId, status: 'cancelled' }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessionQuery'], (scoped) => {
+      injectedQuery = scoped.sessionQuery
+      return () => {
+        if (injectedQuery === scoped.sessionQuery) injectedQuery = undefined
+      }
+    })
+  }
+
+  function dispose() {
+    if (!disposePromise) {
+      disposed = true
+      for (const timer of notificationConsumptionTimers.values()) clearTimeout(timer)
+      notificationConsumptionTimers.clear()
+      clearTimeout(notificationRetryTimer)
+      notificationRetryTimer = undefined
+      for (const stop of fallbackHandles.values()) stop?.()
+      fallbackHandles.clear()
+      disposePromise = (async () => {
+        if (pumpPromise) await pumpPromise
+        await Promise.allSettled([...dispatchingTargets.values()].map(({ promise }) => promise))
+        await Promise.allSettled([...activeNotificationSends.values()])
+        await flushClaimedNotifications()
+        notificationReceipts.clear()
+        await writeSafetyInstaller?.()
+        await Promise.allSettled([...ownedAgents.values()].map(async (handle) => handle?.dispose?.()))
+        ownedAgents.clear()
+      })()
+    }
+    return disposePromise
+  }
+
+  ctx.effect?.(() => dispose)
+
+  async function getTask(taskId) {
+    return (await listTasks()).find((task) => task.id === taskId)
+  }
+
+  async function listTasks() {
+    await initialize()
+    return store.list()
+  }
+
+  function setMaxConcurrent(value) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new TypeError('maxConcurrent must be a non-negative safe integer')
+    maxConcurrent = value
+  }
+
+  const service = {
+    store,
+    initialize,
+    schedulingPolicy: 'target-session',
+    getTask,
+    listTasks,
+    getMaxConcurrent: () => maxConcurrent,
+    setMaxConcurrent,
+    setConcurrency: setMaxConcurrent,
+    getWriteSafetyInstaller: () => writeSafetyInstaller,
+    setWriteSafetyInstaller(value) {
+      if (value !== undefined && (typeof value !== 'function' || typeof value.ensureAgent !== 'function')) {
+        throw new TypeError('write safety installer must be a disposer with ensureAgent(agent)')
+      }
+      writeSafetyInstaller = value
+    },
+    setArchiveLifecycleListener(value = {}) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+        || ['onTaskCompleted', 'onTaskCancelled', 'onTaskNotificationConsumed'].some(key => value[key] !== undefined && typeof value[key] !== 'function')) {
+        throw new TypeError('archive lifecycle listener must contain lifecycle callback functions')
+      }
+      archiveLifecycle = {
+        onTaskCompleted: value.onTaskCompleted,
+        onTaskCancelled: value.onTaskCancelled,
+        onTaskNotificationConsumed: value.onTaskNotificationConsumed,
+      }
+    },
+    setReviewAcquirer(value) { reviewAcquirer = value },
+    setReviewRouteRefresher(value) { reviewRouteRefresher = value },
+    setFallbackAttacher(value) { fallbackAttacher = value },
+    tools: { delegate, status, progress, finish, cancel, recover },
+    pump,
+    dispose,
+  }
+  return service
+}

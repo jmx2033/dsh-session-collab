@@ -1,0 +1,487 @@
+import path from 'node:path'
+import { normalizeAccessControl } from './collaboration.js'
+import { ACTIVE_TASK_STATES } from './store.js'
+
+const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'failed'])
+const READ_TOOLS = new Set(['read', 'read_image'])
+const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
+const READ_EXEC_TOOLS = new Set([
+  'bash', 'pwsh', 'shell', 'ops_bash', 'ops_shell', 'run_code',
+  'ops_discover_tools', 'ops_inspect_local_file',
+])
+const MUTATION_TOOLS = new Set(['write', 'edit'])
+const CONFIG_FILES = new Set([
+  '.editorconfig', '.gitattributes', '.gitignore', '.npmrc', '.yarnrc', '.yarnrc.yml',
+  'bun.lock', 'bun.lockb', 'lerna.json', 'nx.json', 'package-lock.json', 'package.json',
+  'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'turbo.json', 'tsconfig.json', 'yarn.lock',
+])
+const CONFIG_DIRECTORIES = new Set(['.dsh', '.github', '.husky', '.vscode'])
+const ALL_AGENT_INSTALLATIONS = new WeakMap()
+
+function pathIsAbsolute(value) {
+  return path.isAbsolute(value) || path.win32.isAbsolute(value)
+}
+
+function normalizedAbsolute(value, name) {
+  if (typeof value !== 'string' || !value.trim() || !pathIsAbsolute(value)) {
+    throw new TypeError(`${name} must be an absolute path`)
+  }
+  return path.normalize(value)
+}
+
+function foldPath(value) {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLocaleLowerCase('en-US') : resolved
+}
+
+function relativePath(root, target) {
+  return path.relative(foldPath(root), foldPath(target))
+}
+
+function containsPath(root, target) {
+  const relative = relativePath(root, target)
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+function safeScopeSegments(scope) {
+  if (typeof scope !== 'string' || !scope.trim() || scope.includes('\0')) {
+    throw new TypeError('writeScopes entries must be non-empty relative paths')
+  }
+  const slashPath = scope.trim().replaceAll('\\', '/')
+  if (slashPath.startsWith('/') || /^[a-z]:/i.test(slashPath) || slashPath.startsWith('//')) {
+    throw new TypeError(`write scope must be repo-relative: ${scope}`)
+  }
+  const segments = slashPath.split('/')
+  if (segments.some(segment => !segment || segment === '.' || segment === '..' || segment.includes(':'))) {
+    throw new TypeError(`write scope is not a normalized relative path: ${scope}`)
+  }
+  if (isProtectedRelative(segments.join('/'))) {
+    throw new TypeError(`write scope is protected shared configuration or repository metadata: ${scope}`)
+  }
+  return segments
+}
+
+function isProtectedRelative(relative) {
+  const segments = relative.replaceAll('\\', '/').split('/').filter(Boolean)
+  const folded = segments.map(segment => segment.toLocaleLowerCase('en-US'))
+  const base = folded.at(-1) || ''
+  return folded.includes('.git')
+    || folded.some(segment => CONFIG_DIRECTORIES.has(segment))
+    || CONFIG_FILES.has(base)
+    || /^tsconfig(?:\..+)?\.json$/.test(base)
+    || /^package(?:-lock)?\.json$/.test(base)
+}
+
+function resolveScopes(task, scopes) {
+  const root = normalizedAbsolute(task.repoPath, 'repoPath')
+  return scopes.map(scope => {
+    const absolute = path.resolve(root, ...safeScopeSegments(scope))
+    if (!containsPath(root, absolute) || foldPath(root) === foldPath(absolute)) {
+      throw new TypeError(`write scope must stay below repoPath: ${scope}`)
+    }
+    return { relative: scope.replaceAll('\\', '/'), absolute }
+  })
+}
+
+export function normalizeWriteAccess({ repoPath, accessMode, writeScopes } = {}) {
+  const root = normalizedAbsolute(repoPath, 'repoPath')
+  const access = normalizeAccessControl(accessMode, writeScopes)
+  resolveScopes({ repoPath: root }, access.writeScopes)
+  return access
+}
+
+function reviewTask(task) {
+  if (task.taskKind === 'review') return true
+  if (task.taskKind !== undefined) return false
+  const review = task.review
+  return Boolean(review && !review.existingSession
+    && review.preset === 'dsh-stack' && review.provider && review.model
+    && (review.reasoningEffort === 'max' || review.reasoningEffort === 'xhigh'))
+}
+
+function taskAccess(task) {
+  if (reviewTask(task)) return normalizeWriteAccess({ repoPath: task.repoPath, accessMode: 'read', writeScopes: [] })
+  return normalizeWriteAccess({
+    repoPath: task.repoPath,
+    accessMode: task.accessMode,
+    writeScopes: task.writeScopes ?? [],
+  })
+}
+
+function taskPolicy(tasks, agentId, previouslyKnown) {
+  if (!Array.isArray(tasks)) return { kind: 'unknown' }
+  const matching = tasks.filter(task => task?.targetSessionId === agentId)
+  if (matching.some(task => typeof task.status !== 'string' || !TASK_STATUSES.has(task.status))) return { kind: 'unknown' }
+  const active = matching.filter(task => ACTIVE_TASK_STATES.has(task.status))
+  if (active.length > 1) return { kind: 'unknown' }
+  if (active.length === 1) {
+    const task = active[0]
+    try {
+      return { kind: 'active', task, ...taskAccess(task) }
+    } catch {
+      return { kind: 'unknown' }
+    }
+  }
+  if (previouslyKnown && matching.length === 0) return { kind: 'unknown' }
+  return { kind: 'none' }
+}
+
+function policyIsRelevant(policy) {
+  return policy.kind !== 'none'
+}
+
+function denial(reason) {
+  return { reason: `session-collab write safety: ${reason}` }
+}
+
+function resolveTaskPath(ctx, exec, field = 'file_path', fallback) {
+  return Promise.resolve().then(async () => {
+    const requested = typeof exec.arguments?.[field] === 'string' && exec.arguments[field].trim()
+      ? exec.arguments[field]
+      : fallback
+    if (typeof requested !== 'string' || !requested.trim()) throw new Error(`${field} is required`)
+    const fs = hostService(ctx, 'fs')
+    const workingDirectory = hostService(ctx, 'workingDirectory')
+    if (typeof fs?.resolve !== 'function' || typeof fs?.processPath !== 'function') {
+      throw new Error('Host filesystem path resolution is unavailable')
+    }
+    const cwd = exec.agent && typeof workingDirectory?.ensure === 'function'
+      ? await workingDirectory.ensure(exec.agent, exec.signal)
+      : undefined
+    const target = await fs.resolve(requested, {
+      ...(cwd !== undefined ? { cwd } : {}),
+      signal: exec.signal,
+    })
+    const actual = await fs.processPath(target)
+    return normalizedAbsolute(actual, 'Host-resolved target')
+  })
+}
+
+function readPathAllowed(task, actualPath) {
+  const root = normalizedAbsolute(task.repoPath, 'repoPath')
+  if (!containsPath(root, actualPath) || foldPath(root) === foldPath(actualPath)) return false
+  const relative = path.relative(foldPath(root), foldPath(actualPath))
+  return !relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
+}
+
+function searchPathAllowed(task, actualPath) {
+  const root = normalizedAbsolute(task.repoPath, 'repoPath')
+  if (!containsPath(root, actualPath)) return false
+  const relative = path.relative(foldPath(root), foldPath(actualPath))
+  return !relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
+}
+
+function actualPathAllowed(task, actualPath) {
+  if (!readPathAllowed(task, actualPath)) return false
+  const root = normalizedAbsolute(task.repoPath, 'repoPath')
+  const relative = path.relative(foldPath(root), foldPath(actualPath))
+  return !isProtectedRelative(relative)
+}
+
+function writePathAllowed(task, actualPath) {
+  if (!actualPathAllowed(task, actualPath)) return false
+  const scopes = resolveScopes(task, taskAccess(task).writeScopes)
+  return scopes.some(scope => containsPath(scope.absolute, actualPath))
+}
+
+function decideTool(exec, policy, actualPath) {
+  if (policy.kind === 'none') return undefined
+  if (exec.name === 'collab_status') return undefined
+  if (policy.kind !== 'active') return denial('task state is unknown; execution is denied')
+  if (exec.name === 'working_directory' || exec.name === 'todo_write') return undefined
+  if (['collab_progress', 'collab_finish'].includes(exec.name)) {
+    return exec.arguments?.taskId === policy.task.id ? undefined : denial('collaboration task ID does not match the active task')
+  }
+  if (READ_TOOLS.has(exec.name)) {
+    if (!actualPath) return denial('Host-resolved file path is unavailable')
+    if (!readPathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside repoPath')
+    return undefined
+  }
+  if (SEARCH_TOOLS.has(exec.name)) {
+    if (policy.accessMode !== 'read') return denial('search tools are available only for read-only tasks')
+    if (!actualPath) return denial('Host-resolved search path is unavailable')
+    if (!searchPathAllowed(policy.task, actualPath)) return denial('Host-resolved search path is outside repoPath or is .git')
+    return undefined
+  }
+  if (policy.accessMode === 'read' && READ_EXEC_TOOLS.has(exec.name)) return undefined
+  if (MUTATION_TOOLS.has(exec.name)) {
+    if (policy.accessMode !== 'write') return denial('task is read-only; write authorization is required')
+    if (!actualPath) return denial('Host-resolved file path is unavailable')
+    if (!actualPathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside repoPath or is protected')
+    if (!writePathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside the explicit writeScopes')
+    return undefined
+  }
+  return denial(`tool ${exec.name} is not in the verified read/write allowlist`)
+}
+
+function latestPolicyFrom(tasks, agentId, knownTargets) {
+  return taskPolicy(tasks, agentId, knownTargets.has(agentId))
+}
+
+function hostService(ctx, key) {
+  try {
+    return typeof ctx?.get === 'function' ? ctx.get(key) : ctx?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
+  if (typeof listTasks !== 'function') throw new TypeError('listTasks must be a function')
+  if (typeof ctx?.on !== 'function' || !ctx.tools) throw new TypeError('Host context must provide event and tools services')
+
+  const previous = ALL_AGENT_INSTALLATIONS.get(ctx)
+  if (previous) throw new Error('write safety is already installed for this Host context')
+
+  const knownTargets = new Set()
+  const installations = new Map()
+  const policiesByExecution = new WeakMap()
+  const resolvedPathsByExecution = new WeakMap()
+  const boundTasks = new WeakMap()
+  const pathLeases = new Map()
+  let disposed = false
+
+  async function readTasks() {
+    const tasks = await listTasks()
+    if (!Array.isArray(tasks)) throw new TypeError('TaskStore listTasks did not return an array')
+    for (const task of tasks) if (typeof task?.targetSessionId === 'string') knownTargets.add(task.targetSessionId)
+    return tasks
+  }
+
+  function installAgent(agent) {
+    if (disposed) throw new Error('session-collab write safety is disposed')
+    const agentId = agent?.id
+    if (typeof agentId !== 'string' || !agentId) throw new TypeError('write safety requires an Agent with an id')
+    const existing = installations.get(agentId)
+    if (existing?.agent === agent) return
+    if (existing) {
+      existing.disposeGuard?.()
+      installations.delete(agentId)
+    }
+    if (!agent.ctx?.tools || typeof agent.ctx.tools.guard !== 'function') {
+      throw new Error(`Agent ${agentId} has no scoped tools.guard context`)
+    }
+    const disposeGuard = agent.ctx.tools.guard(exec => {
+      if (exec.agent?.id !== agentId) return undefined
+      const policy = policiesByExecution.get(exec)
+      if (!policy) return denial('task state is unknown; execution is denied')
+      return decideTool(exec, policy, resolvedPathsByExecution.get(exec))
+    })
+    installations.set(agentId, { agent, disposeGuard })
+  }
+
+  async function freshPolicy(agentId) {
+    try {
+      const tasks = await readTasks()
+      return latestPolicyFrom(tasks, agentId, knownTargets)
+    } catch {
+      return knownTargets.has(agentId) ? { kind: 'unknown' } : { kind: 'none' }
+    }
+  }
+
+  async function ensureAgent(agent) {
+    if (disposed) throw new Error('write safety is disposed')
+    const policy = await freshPolicy(agent?.id)
+    if (disposed) throw new Error('write safety is disposed')
+    if (policy.kind !== 'active') {
+      throw new Error(`Agent ${agent?.id || '(unknown)'} has no unique active collaboration task`)
+    }
+    installAgent(agent)
+    return {
+      taskId: policy.task.id,
+      accessMode: policy.accessMode,
+      writeScopes: [...policy.writeScopes],
+    }
+  }
+
+  async function withPathLease(actualPath, operation) {
+    const key = foldPath(actualPath)
+    const previous = pathLeases.get(key) || Promise.resolve()
+    let release
+    const current = new Promise(resolve => { release = resolve })
+    const tail = previous.then(() => current)
+    pathLeases.set(key, tail)
+    await previous
+    try {
+      return await operation()
+    } finally {
+      release()
+      if (pathLeases.get(key) === tail) pathLeases.delete(key)
+    }
+  }
+
+  const disposeCreated = ctx.on('agent/created', async ({ agent }) => {
+    if (disposed) return
+    const policy = await freshPolicy(agent?.id)
+    if (disposed) return
+    if (policyIsRelevant(policy)) installAgent(agent)
+  }, { global: true })
+  const disposeRemoved = ctx.on('agent/disposed', ({ agent }) => {
+    const installation = installations.get(agent?.id)
+    if (installation && (!agent || installation.agent === agent)) {
+      installations.delete(agent.id)
+      void Promise.resolve(installation.disposeGuard?.()).catch(() => {})
+    }
+  }, { global: true })
+  const disposePreExecute = ctx.on('tools/pre-execute', async (exec, next) => {
+    const agent = exec?.agent
+    if (typeof agent?.id !== 'string') return next()
+    const policy = await freshPolicy(agent.id)
+    if (disposed) throw new Error('session-collab write safety is disposed')
+    if (policyIsRelevant(policy)) installAgent(agent)
+    if (installations.has(agent.id)) {
+      policiesByExecution.set(exec, policy)
+      if (policy.kind === 'active') boundTasks.set(exec, policy.task.id)
+      else boundTasks.delete(exec)
+    } else {
+      policiesByExecution.delete(exec)
+      boundTasks.delete(exec)
+    }
+
+    const needsTaskPath = READ_TOOLS.has(exec.name) || MUTATION_TOOLS.has(exec.name) || SEARCH_TOOLS.has(exec.name)
+    if (policy.kind === 'active' && needsTaskPath) {
+      try {
+        resolvedPathsByExecution.set(exec, await resolveTaskPath(
+          ctx,
+          exec,
+          SEARCH_TOOLS.has(exec.name) ? 'path' : 'file_path',
+          SEARCH_TOOLS.has(exec.name) ? '.' : undefined,
+        ))
+      } catch {
+        resolvedPathsByExecution.delete(exec)
+      }
+    } else {
+      resolvedPathsByExecution.delete(exec)
+    }
+    return next()
+  }, { global: true })
+
+  const disposeExecute = ctx.on('tools/execute', async (exec, next) => {
+    const boundTaskId = boundTasks.get(exec)
+    if (boundTaskId === undefined) return next()
+    const agentId = exec?.agent?.id
+    if (typeof agentId !== 'string') throw new Error('session-collab write safety: execution has no target agent')
+    const policy = await freshPolicy(agentId)
+    if (policy.kind !== 'active' || policy.task.id !== boundTaskId) {
+      throw new Error('session-collab write safety: task authorization ended before execution')
+    }
+    policiesByExecution.set(exec, policy)
+    if (READ_TOOLS.has(exec.name) || MUTATION_TOOLS.has(exec.name) || SEARCH_TOOLS.has(exec.name)) {
+      resolvedPathsByExecution.set(exec, await resolveTaskPath(
+        ctx,
+        exec,
+        SEARCH_TOOLS.has(exec.name) ? 'path' : 'file_path',
+        SEARCH_TOOLS.has(exec.name) ? '.' : undefined,
+      ))
+    }
+    const blocked = decideTool(exec, policy, resolvedPathsByExecution.get(exec))
+    if (blocked) throw new Error(blocked.reason)
+    const actualPath = resolvedPathsByExecution.get(exec)
+    if (MUTATION_TOOLS.has(exec.name) && actualPath) {
+      return withPathLease(actualPath, async () => {
+        const latest = await freshPolicy(agentId)
+        if (latest.kind !== 'active' || latest.task.id !== boundTaskId) {
+          throw new Error('session-collab write safety: task authorization ended while waiting for the path lease')
+        }
+        policiesByExecution.set(exec, latest)
+        const blockedAfterLease = decideTool(exec, latest, resolvedPathsByExecution.get(exec))
+        if (blockedAfterLease) throw new Error(blockedAfterLease.reason)
+        return next()
+      })
+    }
+    return next()
+  }, { global: true })
+
+  async function checkFilesystemIntent(target, exec, next) {
+    const agentId = exec?.agent?.id
+    if (typeof agentId !== 'string') return next()
+    const boundTaskId = boundTasks.get(exec)
+    const policy = await freshPolicy(agentId)
+    if (policy.kind === 'none') {
+      if (boundTaskId !== undefined) {
+        throw new Error('session-collab write safety: task authorization ended before filesystem mutation')
+      }
+      return next()
+    }
+    if (policy.kind !== 'active') {
+      throw new Error('session-collab write safety: task state is unknown; filesystem mutation is denied')
+    }
+    if (boundTaskId !== undefined && policy.task.id !== boundTaskId) {
+      throw new Error('session-collab write safety: task authorization changed before filesystem mutation')
+    }
+    if (policy.accessMode !== 'write') {
+      throw new Error('session-collab write safety: no active write authorization for this filesystem mutation')
+    }
+    const fs = hostService(ctx, 'fs')
+    if (typeof fs?.processPath !== 'function') {
+      throw new Error('session-collab write safety: Host-resolved filesystem path is unavailable')
+    }
+    const actualPath = normalizedAbsolute(await fs.processPath(target), 'Host-resolved target')
+    if (!writePathAllowed(policy.task, actualPath)) {
+      throw new Error('session-collab write safety: Host-resolved path is outside explicit writeScopes or is protected')
+    }
+    return next()
+  }
+
+  const disposeIntents = [
+    ctx.on('fs/write-intent', checkFilesystemIntent, { global: true }),
+    ctx.on('fs/edit-intent', checkFilesystemIntent, { global: true }),
+    ctx.on('fs/delete-intent', checkFilesystemIntent, { global: true }),
+  ]
+
+  try {
+    await readTasks()
+    const agents = typeof hostService(ctx, 'agents')?.list === 'function' ? hostService(ctx, 'agents').list() : []
+    if (Array.isArray(agents)) {
+      for (const agent of agents) {
+        const policy = await freshPolicy(agent?.id)
+        if (policyIsRelevant(policy)) installAgent(agent)
+      }
+    }
+  } catch (error) {
+    disposeCreated?.()
+    disposeRemoved?.()
+    disposePreExecute?.()
+    disposeExecute?.()
+    for (const remove of disposeIntents) remove?.()
+    for (const installation of installations.values()) installation.disposeGuard?.()
+    ALL_AGENT_INSTALLATIONS.delete(ctx)
+    throw error
+  }
+
+  let disposePromise
+  const dispose = async () => {
+    if (disposed) return
+    if (disposePromise) return disposePromise
+    disposePromise = (async () => {
+      for (const [agentId, installation] of installations) {
+        const policy = await freshPolicy(agentId)
+        if (!policyIsRelevant(policy)) continue
+        const agent = installation.agent
+        if (typeof agent?.whenIdle === 'function') await agent.whenIdle()
+        else if (agent?.status === 'running') {
+          throw new Error('session-collab write safety: cannot dispose while an active target agent is still running')
+        }
+      }
+      disposed = true
+      disposeCreated?.()
+      disposeRemoved?.()
+      disposePreExecute?.()
+      disposeExecute?.()
+      for (const remove of disposeIntents) remove?.()
+      await Promise.allSettled([...installations.values()].map(({ disposeGuard }) => disposeGuard?.()))
+      installations.clear()
+      pathLeases.clear()
+      ALL_AGENT_INSTALLATIONS.delete(ctx)
+    })()
+    try {
+      await disposePromise
+    } catch (error) {
+      disposePromise = undefined
+      throw error
+    }
+  }
+  dispose.ensureAgent = ensureAgent
+  ALL_AGENT_INSTALLATIONS.set(ctx, dispose)
+  return dispose
+}

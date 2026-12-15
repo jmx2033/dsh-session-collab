@@ -1,0 +1,896 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-session-collab',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useState, useEffect, useRef, useCallback } = React
+    const PRESET = 'dsh-stack'
+    const THEME_KEY = 'session-collab-theme'
+    const THEMES = [{ id: 'night', label: '墨蓝书房' }, { id: 'paper', label: '宣纸青墨' }, { id: 'mist', label: '烟青磨砂' }]
+    function validTheme(value) { return THEMES.some(theme => theme.id === value) ? value : 'night' }
+    function readTheme() {
+      try { return validTheme(window.localStorage.getItem(THEME_KEY)) } catch { return 'night' }
+    }
+    function useTheme() {
+      const [theme, setTheme] = useState(readTheme)
+      useEffect(() => {
+        const update = event => setTheme(validTheme(event.detail))
+        const restore = event => { if (event.key === THEME_KEY || event.key === null) setTheme(readTheme()) }
+        window.addEventListener(THEME_KEY, update)
+        window.addEventListener('storage', restore)
+        return () => { window.removeEventListener(THEME_KEY, update); window.removeEventListener('storage', restore) }
+      }, [])
+      function cycle() {
+        const next = THEMES[(THEMES.findIndex(item => item.id === theme) + 1) % THEMES.length].id
+        try { window.localStorage.setItem(THEME_KEY, next) } catch {}
+        setTheme(next)
+        window.dispatchEvent(new window.CustomEvent(THEME_KEY, { detail: next }))
+      }
+      return [theme, cycle]
+    }
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const STATES = {
+      queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
+      reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
+      'delivery-unknown': ['交接待核实', 'error'], completed: ['已完成', 'muted'],
+      cancelled: ['已取消', 'muted'], failed: ['遇到问题', 'error'],
+    }
+    const ACTIVE = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'delivery-unknown'])
+    const PATHS = {
+      book: 'M4 5.5c4-1 7-.3 12 2.5 5-2.8 8-3.5 12-2.5v19c-4-1-7-.3-12 2.5-5-2.8-8-3.5-12-2.5z M16 8v19 M8 11l4 1.2 M20 12.2l4-1.2 M8 16l4 1.2 M20 17.2l4-1.2',
+      refresh: 'M26 12a10 10 0 1 0 0 8 M26 5v7h-7',
+      plus: 'M16 6v20 M6 16h20', arrow: 'M6 16h20 M19 9l7 7-7 7',
+      pin: 'M11 5h10l-2 8 5 5H8l5-5-2-8 M16 18v10', archive: 'M5 6h22v6H5z M7 12v15h18V12 M12 17h8', back: 'M26 16H6 M13 9l-7 7 7 7', settings: 'M16 12a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M14 4h4l1 4 3 2 4-1 2 4-3 3v3l3 3-2 4-4-1-3 2-1 3h-4l-1-3-3-2-4 1-2-4 3-3v-3l-3-3 2-4 4 1 3-2z',
+    }
+    function Icon({ name = 'book', ...props }) {
+      return h('svg', { viewBox: '0 0 32 32', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, ...props }, h('path', { d: PATHS[name] || PATHS.book }))
+    }
+    function statusOf(value) { return Object.hasOwn(STATES, value) ? STATES[value] : ['状态未知', 'muted'] }
+    function stamp(value, full = false) {
+      if (!value) return '时间未记录'
+      const date = new Date(value)
+      if (!Number.isFinite(date.getTime())) return '时间未记录'
+      return new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', ...(full ? { year: 'numeric' } : {}) }).format(date)
+    }
+    function taskTitle(task) { return task.title || task.task?.split(/\r?\n/)[0]?.slice(0, 80) || '未命名协作任务' }
+    function sessionName(sessions, id) { return sessions.find(row => row.id === id)?.title || id || '尚未分配会话' }
+    function participantsOf(task) {
+      const rows = Array.isArray(task.participants) ? task.participants : []
+      const base = [
+        { sessionId: task.requesterId, role: 'requester' },
+        { sessionId: task.targetSessionId, role: 'reviewer' }, ...rows,
+      ]
+      const result = new Map()
+      for (const row of base) if (row?.sessionId) result.set(row.sessionId, { ...result.get(row.sessionId), ...row })
+      return [...result.values()]
+    }
+    function preferSessionTasks(tasks, sessionId) {
+      if (!sessionId) return tasks
+      const related = []
+      const other = []
+      for (const task of tasks) (participantsOf(task).some(row => row.sessionId === sessionId) ? related : other).push(task)
+      return related.length ? [...related, ...other] : tasks
+    }
+    function normalizeSnapshot(value, sessionId) {
+      if (!value || !Array.isArray(value.tasks)) throw new Error('同砚返回的数据格式不完整，请刷新重试。')
+      const seen = new Set()
+      const tasks = value.tasks.filter(task => {
+        if (!task || typeof task.id !== 'string' || seen.has(task.id)) return false
+        seen.add(task.id)
+        return true
+      }).sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))
+      return { ...value, tasks: preferSessionTasks(tasks, sessionId), sessions: Array.isArray(value.sessions) ? value.sessions : [] }
+    }
+    function timelineOf(task) {
+      if (Array.isArray(task.events) && task.events.length) {
+        return task.events.filter(row => row && !/reasoning|thinking/i.test(row.type)).map((row, index) => ({ ...row, id: row.id || `event-${index}`, at: row.at || row.createdAt, title: row.title || ({ review: '审查记录', modification: '修改记录', check: '验证记录', blocked: '受阻记录', status: '状态记录', message: '协作记录', result: '结果回传' }[row.type]) || '过程记录', text: row.text || row.content || '' }))
+      }
+      const rows = []
+      if (task.createdAt) rows.push({ id: 'created', at: task.createdAt, title: '发起委托', text: task.task, sessionId: task.requesterId })
+      if (task.dispatchedAt) rows.push({ id: 'dispatched', at: task.dispatchedAt, title: '已交给协作会话', sessionId: task.targetSessionId })
+      if (task.deliveryError) rows.push({ id: 'delivery-error', at: task.updatedAt, title: '交接需要核实', text: task.deliveryError })
+      if (task.recoveredAt) rows.push({ id: 'recovered', at: task.recoveredAt, title: '人工处理交接状态' })
+      if (task.completedAt || task.result) rows.push({ id: 'completed', at: task.completedAt, title: '协作结果', text: task.result?.summary || '', sessionId: task.targetSessionId, changedFiles: task.result?.changedFiles, checks: task.result?.checks })
+      if (task.cancelledAt) rows.push({ id: 'cancelled', at: task.cancelledAt, title: '已取消委托' })
+      return rows
+    }
+    const PENDING_REVIEW_KEY = 'session-collab-pending-review'
+    function readPendingReview() {
+      let value
+      try { value = window.sessionStorage.getItem(PENDING_REVIEW_KEY) }
+      catch { return { state: 'error', error: '无法读取当前标签页的待核查委托。为避免重复发送，已禁止新建；请重试读取。' } }
+      if (value === null) return { state: 'empty' }
+      let pending
+      try { pending = JSON.parse(value) }
+      catch { return { state: 'error', error: '待核查委托数据损坏。为避免重复发送，已禁止新建；请刷新后重读原请求。' } }
+      const valid = pending && typeof pending.requestId === 'string' && pending.requestId.trim() && typeof pending.sourceSessionId === 'string' && pending.sourceSessionId.trim() && typeof pending.task === 'string' && pending.task.trim() && typeof pending.acceptance === 'string' && pending.acceptance.trim() && (pending.repoPath === undefined || typeof pending.repoPath === 'string') && (pending.targetSessionId === undefined || typeof pending.targetSessionId === 'string')
+      return valid ? { state: 'pending', payload: pending } : { state: 'error', error: '待核查委托数据损坏。为避免重复发送，已禁止新建；请刷新后重读原请求。' }
+    }
+    function savePendingReview(payload) {
+      try { window.sessionStorage.setItem(PENDING_REVIEW_KEY, JSON.stringify(payload)); return true } catch { return false }
+    }
+    function clearPendingReview(requestId) {
+      try {
+        const pending = readPendingReview()
+        if (pending.state === 'pending' && pending.payload.requestId === requestId) window.sessionStorage.removeItem(PENDING_REVIEW_KEY)
+      } catch {}
+    }
+    function normalizeSettings(value) {
+      const settings = value?.settings || value || {}
+      const normalized = { ...DEFAULTS, ...settings, reviewPreset: PRESET }
+      if (typeof normalized.routePool === 'string') normalized.routePool = normalized.routePool.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
+      return normalized
+    }
+    function routePoolPatch(value) {
+      if (!Array.isArray(value) && typeof value !== 'string') throw new Error('自动重跑路由池须每行一个 provider/model，例如 xingchiapi-me/gpt-6.3-astra。')
+      const rows = Array.isArray(value) ? value : String(value ?? '').split(/\r?\n/)
+      const routes = []
+      for (const row of rows) {
+        const entry = typeof row === 'string' ? row.trim() : ''
+        if (!entry) continue
+        if (entry.length > 160 || !/^[^\s/]+\/[^\s/]+$/.test(entry)) throw new Error('自动重跑路由池须每行一个 provider/model，例如 xingchiapi-me/gpt-6.3-astra。')
+        if (!routes.includes(entry)) routes.push(entry)
+      }
+      if (routes.length > 64) throw new Error('自动重跑路由池最多 64 条。')
+      return routes
+    }
+    function settingsPatch(draft) {
+      const settings = normalizeSettings(draft)
+      const archiveConcurrencyValue = settings.archiveConcurrency
+      const archiveConcurrency = Number(archiveConcurrencyValue)
+      const pollIntervalMs = Number(settings.pollIntervalMs)
+      if (archiveConcurrencyValue === null || archiveConcurrencyValue === undefined || (typeof archiveConcurrencyValue === 'string' && !archiveConcurrencyValue.trim()) || !Number.isSafeInteger(archiveConcurrency) || archiveConcurrency < 0) throw new Error('后台归档并发须为非负安全整数，0 为不限制。')
+      if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 2000 || pollIntervalMs > 60000) throw new Error('刷新间隔须为 2–60 秒。')
+      const defaultWorkspace = String(settings.defaultWorkspace || '').trim()
+      if (!defaultWorkspace) throw new Error('请填写默认审查工作区。')
+      if (!['relationships', 'tasks'].includes(settings.defaultView)) throw new Error('请选择有效的默认视角。')
+      const booleans = {}
+      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) {
+        if (typeof settings[key] !== 'boolean') throw new Error('显示和归档开关须为布尔值。')
+        booleans[key] = settings[key]
+      }
+      const numbers = {}
+      for (const key of ['temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) {
+        const raw = settings[key], value = Number(raw)
+        if (raw === null || raw === '' || (typeof raw === 'string' && !raw.trim()) || !Number.isSafeInteger(value) || value < 0) throw new Error('归档时间与历史默认展示天数须为非负安全整数。')
+        numbers[key] = value
+      }
+      if (!Array.isArray(settings.pinnedCollaborations) || settings.pinnedCollaborations.some(key => typeof key !== 'string' || !key.trim())) throw new Error('固定协作列表无效，请重新读取设置。')
+      const routePool = routePoolPatch(settings.routePool)
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: PRESET, defaultView: settings.defaultView, ...booleans, ...numbers }
+    }
+    function relationshipKey(task) {
+      return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
+    }
+    function needsAttention(task) {
+      return task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status) || !Object.hasOwn(STATES, task.status) || ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)
+    }
+    function inHistory(task, settings) {
+      if (needsAttention(task)) return false
+      if (typeof task.isHistory === 'boolean') return task.isHistory
+      return (task.status === 'completed' && settings.moveCompletedToHistory) || (task.status === 'cancelled' && settings.moveCancelledToHistory)
+    }
+    function relationshipsOf(tasks, allTasks = tasks) {
+      const groups = new Map()
+      for (const task of tasks) {
+        const key = relationshipKey(task)
+        if (!groups.has(key)) groups.set(key, { key, task, tasks: [], completed: 0 })
+        groups.get(key).tasks.push(task)
+      }
+      const time = task => new Date(task.updatedAt || task.createdAt).getTime() || 0
+      const priority = task => ['reviewing', 'modifying', 'dispatching', 'dispatched'].includes(task.status) ? 0 : task.status === 'queued' ? 1 : needsAttention(task) ? 2 : 3
+      for (const task of allTasks) {
+        const group = groups.get(relationshipKey(task))
+        if (!group) continue
+        if (task.status === 'completed') group.completed++
+        if (!group.latest || time(task) > time(group.latest)) group.latest = task
+      }
+      for (const group of groups.values()) {
+        group.tasks.sort((a, b) => priority(a) - priority(b) || time(b) - time(a))
+        group.task = group.tasks[0]
+        group.latest ||= group.task
+      }
+      return [...groups.values()]
+    }
+    function statisticsOf(tasks, now = new Date(), globalStats) {
+      const date = new Date(now)
+      const timestamp = value => typeof value === 'string' ? Date.parse(value) : Number.NaN
+      const completionTime = task => {
+        const explicit = timestamp(task.completedAt)
+        if (Number.isFinite(explicit)) return explicit
+        const events = Array.isArray(task.events) ? task.events : []
+        for (let index = events.length - 1; index >= 0; index--) {
+          const event = events[index]
+          if (!['result', 'completed'].includes(event?.type)) continue
+          const at = timestamp(event.at)
+          if (Number.isFinite(at)) return at
+          const created = timestamp(event.createdAt)
+          if (Number.isFinite(created)) return created
+        }
+      }
+      const today = value => {
+        const at = new Date(value)
+        return Number.isFinite(at.getTime()) && at.getFullYear() === date.getFullYear() && at.getMonth() === date.getMonth() && at.getDate() === date.getDate()
+      }
+      const completed = tasks.filter(task => task.status === 'completed')
+      const completeGlobalStats = globalStats && globalStats.total === tasks.length && globalStats.completed === completed.length && Number.isSafeInteger(globalStats.completedToday) && globalStats.completedToday >= 0 && globalStats.completedToday <= completed.length
+      return {
+        running: tasks.filter(task => ['dispatching', 'dispatched', 'reviewing', 'modifying'].includes(task.status)).length,
+        queued: tasks.filter(task => task.status === 'queued').length,
+        attention: tasks.filter(needsAttention).length,
+        completedToday: completeGlobalStats ? globalStats.completedToday : completed.filter(task => today(completionTime(task))).length,
+      }
+    }
+    function createApi(call) {
+      async function request(endpoint, payload) {
+        const result = await call('/api', `session-collab/${endpoint}`, payload)
+        const value = result?.value
+        if (result?.ok !== true || value?.ok === false || value?.error) {
+          const error = result?.error || value?.error
+          throw new Error(typeof error === 'string' ? error : error?.message || '同砚请求失败，请刷新核对。')
+        }
+        if (endpoint === 'styles') {
+          if (typeof value !== 'string' || !value.trim()) throw new Error('未能读取同砚样式。')
+        } else if (endpoint === 'session/catalog') {
+          if (!Array.isArray(value?.workspaces) || !Array.isArray(value?.sessions) || value.truncated !== false ||
+            !value.workspaces.every(row => row && typeof row.id === 'string' && row.id && typeof row.path === 'string' && typeof row.title === 'string') ||
+            !value.sessions.every(row => row && typeof row.id === 'string' && row.id && typeof row.title === 'string' && typeof row.workspaceId === 'string' && typeof row.cwd === 'string' && typeof row.status === 'string' && typeof row.selectable === 'boolean' && value.workspaces.some(workspace => workspace.id === row.workspaceId))) throw new Error('工作区与对话目录不完整，请重试。')
+        } else if (endpoint === 'relationship/action') {
+          if (value?.taskId !== payload.taskId || typeof value.relationshipKey !== 'string' || !value.relationshipKey || typeof value.pinned !== 'boolean' || value.pinned !== (payload.action === 'pin') || !Array.isArray(value.pinnedCollaborations) || value.pinnedCollaborations.some(key => typeof key !== 'string') || value.pinnedCollaborations.includes(value.relationshipKey) !== value.pinned) throw new Error('固定协作回执不完整，请刷新核对。')
+        } else if (endpoint.startsWith('settings/')) {
+          if (!value?.settings?.defaultWorkspace || !Array.isArray(value.providers)) throw new Error('设置回执不完整，请重新读取。')
+        } else if (endpoint !== 'snapshot') {
+          if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
+        }
+        return value
+      }
+      return {
+        snapshot: (sessionId, offset) => request('snapshot', { ...(sessionId ? { sessionId } : {}), ...(offset ? { offset } : {}) }),
+        getSessionCatalog: () => request('session/catalog', null),
+        getSettings: () => request('settings/get', null),
+        updateSettings: patch => request('settings/update', { patch }),
+        createReview: input => request('review/create', input),
+        taskAction: input => request('task/action', input),
+        relationshipAction: input => request('relationship/action', input),
+        styles: () => request('styles', null),
+      }
+    }
+    async function loadSnapshot(api, sessionId) {
+      let offset = 0
+      let firstPage
+      const tasks = []
+      const sessions = new Map()
+      while (true) {
+        const page = await api.snapshot(sessionId, offset || undefined)
+        if (!page || !Array.isArray(page.tasks)) throw new Error('同砚返回的数据格式不完整，请刷新重试。')
+        firstPage ||= page
+        tasks.push(...page.tasks)
+        for (const session of Array.isArray(page.sessions) ? page.sessions : []) {
+          if (session?.id) sessions.set(session.id, { ...sessions.get(session.id), ...session })
+        }
+        const nextOffset = page.nextOffset
+        if (nextOffset === undefined || nextOffset === null) break
+        if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) throw new Error('协作任务分页游标无效，请刷新重试。')
+        offset = nextOffset
+      }
+      return normalizeSnapshot({ ...firstPage, tasks, sessions: [...sessions.values()] }, sessionId)
+    }
+    function useSnapshot(api, sessionId) {
+      const [state, setState] = useState({ data: null, error: '', loading: true })
+      const [revision, setRevision] = useState(0)
+      const interval = Math.max(2000, Math.min(60000, Number(state.data?.settings?.pollIntervalMs) || 5000))
+      useEffect(() => {
+        let alive = true
+        let timer
+        setState(old => ({ ...old, loading: !old.data }))
+        async function refresh() {
+          try {
+            const data = await loadSnapshot(api, sessionId)
+            if (alive) setState({ data, error: '', loading: false })
+          } catch (error) {
+            if (alive) setState(old => ({ ...old, error: error?.message || '暂时无法读取协作关系。', loading: false }))
+          }
+          if (alive) timer = setTimeout(tick, interval)
+        }
+        function tick() {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') timer = setTimeout(tick, interval)
+          else void refresh()
+        }
+        void refresh()
+        return () => { alive = false; clearTimeout(timer) }
+      }, [api, revision, interval, sessionId])
+      return { ...state, refresh: useCallback(() => setRevision(value => value + 1), []) }
+    }
+    function useDialogFocus(ref, close) {
+      useEffect(() => {
+        const previous = document.activeElement
+        const root = ref.current
+        const controls = () => [...root.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),a[href]')]
+        controls()[0]?.focus()
+        function onKey(event) {
+          if (event.key === 'Escape') { event.preventDefault(); close() }
+          if (event.key !== 'Tab') return
+          const items = controls()
+          const first = items[0]
+          const last = items.at(-1)
+          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+        }
+        root.addEventListener('keydown', onKey)
+        return () => { root.removeEventListener('keydown', onKey); if (previous?.isConnected) previous.focus() }
+      }, [ref, close])
+    }
+    function Status({ value }) {
+      const [label, tone] = statusOf(value)
+      return h('span', { className: 'ty-status', 'data-tone': tone }, label)
+    }
+    function Button({ icon, children, className = '', ...props }) {
+      return h('button', { type: 'button', className: `ty-button ${className}`, ...props }, icon && h(Icon, { name: icon }), children)
+    }
+    function Empty({ title, text, loading, children }) {
+      return h('div', { className: `ty-empty${loading ? ' ty-loading' : ''}`, role: loading ? 'status' : undefined }, h(Icon), h('h3', null, title), h('p', null, text), children)
+    }
+    function Shell({ children, className = '' }) {
+      const [theme] = useTheme()
+      return h('div', { className: `ty-root ${className}`, 'data-theme': theme }, children)
+    }
+    function ThemeSwitch() {
+      const [theme, cycle] = useTheme()
+      return h(Button, { onClick: cycle, 'aria-label': '切换同砚主题', title: '点击切换背景风格，自动记住选择' }, '主题 · ', THEMES.find(item => item.id === theme).label)
+    }
+    function Header({ subtitle, children }) {
+      return h('header', { className: 'ty-top' }, h('div', { className: 'ty-brand' }, h(Icon), h('div', null, h('h2', null, '同砚'), h('p', { className: 'ty-subtitle' }, subtitle))), h('div', { className: 'ty-toolbar' }, h(ThemeSwitch), children))
+    }
+    function filterTasks(tasks, sessions, sessionId, { current, query, filter }) {
+      const needle = query.trim().toLowerCase()
+      return tasks.filter(task => {
+        if (filter === 'active' && !ACTIVE.has(task.status)) return false
+        if (filter === 'finished' && !['completed', 'cancelled', 'failed'].includes(task.status)) return false
+        if (filter === 'attention' && !needsAttention(task)) return false
+        const participants = participantsOf(task)
+        if (current && !participants.some(row => row.sessionId === sessionId)) return false
+        if (!needle) return true
+        const list = value => Array.isArray(value) ? value : []
+        const result = task.result || {}
+        const events = timelineOf(task)
+        const checks = [...list(result.checks), ...events.flatMap(event => list(event.checks))]
+        const values = [task.title, task.task, task.acceptance, task.repoPath, task.review?.workspace, result.summary, ...list(result.openIssues), ...list(result.changedFiles),
+          ...participants.map(row => sessionName(sessions, row.sessionId)),
+          ...events.flatMap(event => [event.title, event.text, ...list(event.changedFiles)]),
+          ...checks.flatMap(check => typeof check === 'string' ? [check] : [check?.command, check?.status, check?.output, check?.exitCode === undefined ? undefined : String(check.exitCode)])]
+        return values.some(value => typeof value === 'string' && value.toLowerCase().includes(needle))
+      })
+    }
+    function TaskRail({ tasks, allTasks = tasks, sessions, sessionId, selected, onSelect, filters, onFilter, viewMode = 'tasks', area = 'current', pinned = [] }) {
+      const groups = relationshipsOf(tasks, allTasks)
+      const selectedTask = allTasks.find(task => task.id === selected)
+      const rows = viewMode === 'relationships' ? groups : tasks.map(task => ({ key: task.id, task }))
+      return h('aside', { className: 'ty-rail', 'aria-label': '协作任务列表' },
+        h('div', { className: 'ty-rail-heading' }, area === 'history' ? '历史档案' : area === 'pinned' ? '固定协作' : '当前协作', h('span', { className: 'ty-count', 'data-list-count': true }, rows.length)),
+        h('div', { className: 'ty-filters ty-scope', role: 'group', 'aria-label': '协作范围' },
+          h('button', { type: 'button', className: 'ty-filter', 'aria-pressed': !filters.current, onClick: () => onFilter({ current: false }) }, '所有会话'),
+          h('button', { type: 'button', className: 'ty-filter', 'aria-pressed': filters.current, disabled: !sessionId, onClick: () => onFilter({ current: true }) }, '当前会话')),
+        h('input', { className: 'ty-search', type: 'search', 'aria-label': '搜索协作任务', placeholder: area === 'history' ? '搜索全部历史与报告' : '任务、会话或工作区', value: filters.query, onChange: event => onFilter({ query: event.target.value }) }),
+        h('div', { className: 'ty-filters', role: 'group', 'aria-label': '筛选任务' }, [['all', '全部'], ['active', '进行中'], ['attention', '待处理']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-filter', 'aria-pressed': filters.filter === id, onClick: () => onFilter({ filter: id }) }, label))),
+        h('nav', { className: 'ty-task-list', 'aria-label': '选择协作任务' }, rows.map(row => {
+          const task = row.task
+          const grouped = viewMode === 'relationships'
+          const latest = grouped ? row.latest : task
+          const attention = grouped ? row.tasks.filter(needsAttention) : needsAttention(task) ? [task] : []
+          const current = grouped ? selectedTask && relationshipKey(selectedTask) === row.key : selected === task.id
+          return h('button', { key: row.key, type: 'button', className: 'ty-task' + (grouped ? ' ty-relationship' : ''), 'data-task-id': task.id, 'data-relationship-key': relationshipKey(task), 'aria-current': current ? 'true' : undefined, onClick: () => onSelect(task.id) },
+            h('span', { className: 'ty-task-title' }, grouped ? sessionName(sessions, task.requesterId) + ' → ' + sessionName(sessions, task.targetSessionId) : taskTitle(task)),
+            h('span', { className: 'ty-task-relation', title: grouped ? taskTitle(task) : undefined }, grouped ? (area === 'history' ? '最近任务：' : '当前任务：') + taskTitle(task) : sessionName(sessions, task.requesterId) + ' → ' + sessionName(sessions, task.targetSessionId)),
+            h('span', { className: 'ty-task-meta' }, h('span', { className: 'ty-task-meta-state' }, grouped && '最近 · ', h(Status, { value: latest.status })), h('time', { dateTime: latest.updatedAt || latest.createdAt }, stamp(latest.updatedAt || latest.createdAt))),
+            grouped && h('span', { className: 'ty-task-counts' }, h('span', null, '完成 ', h('strong', { 'data-completed-count': true }, row.completed), ' 次'), h('span', null, row.tasks.length, ' 项', pinned.includes(row.key) ? ' · 已固定' : '')),
+            attention.length > 0 && h('span', { className: 'ty-attention' }, grouped ? attention.length + ' 项待处理' : ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus) ? '结果回传待处理' : '需要核实'))
+        })),
+        !tasks.length && h('p', { className: 'ty-note' }, '没有匹配的任务。', h(Button, { onClick: () => onFilter(emptyFilters) }, '清除筛选')))
+    }
+    function Evidence({ changedFiles, checks }) {
+      const files = Array.isArray(changedFiles) ? changedFiles.filter(file => typeof file === 'string' && file) : []
+      const commands = Array.isArray(checks) ? checks.filter(check => typeof check === 'string' || (check && typeof check === 'object')) : []
+      if (!files.length && !commands.length) return null
+      return h('div', { className: 'ty-evidence', 'aria-label': '记录证据' },
+        files.length > 0 && h('div', null, h('h4', null, '变动文件'), h('ul', { className: 'ty-evidence-list' }, files.map((file, index) => h('li', { key: index }, h('code', null, file))))),
+        commands.length > 0 && h('div', null, h('h4', null, '验证命令与记录'), h('ul', { className: 'ty-evidence-list' }, commands.map((check, index) => h('li', { key: index },
+          typeof check === 'string' ? h('code', null, check) : h(React.Fragment, null,
+            typeof check.command === 'string' && h('code', null, check.command),
+            check.exitCode !== undefined && check.exitCode !== null && h('span', { className: 'ty-check-meta' }, '退出码：', String(check.exitCode)),
+            typeof check.status === 'string' && h('span', { className: 'ty-check-meta' }, '状态：', check.status),
+            typeof check.output === 'string' && h('pre', { className: 'ty-prose' }, check.output)))))))
+    }
+    function ResultDetails({ result }) {
+      if (!result) return null
+      return h('div', { className: 'ty-acceptance' },
+        result.changedFiles?.length > 0 && h('details', null, h('summary', null, `变动文件 · ${result.changedFiles.length}`), h('ul', { className: 'ty-prose' }, result.changedFiles.map((file, index) => h('li', { key: index }, file)))),
+        result.openIssues?.length > 0 && h('details', { open: true }, h('summary', null, '待处理事项'), h('ul', { className: 'ty-prose' }, result.openIssues.map((issue, index) => h('li', { key: index }, issue)))))
+    }
+    function TaskDetail({ task, sessions, onBack, relationTasks = [], onSelect }) {
+      if (!task) return h('main', { className: 'ty-main' }, h(Empty, { title: '把委托与回声放在一处', text: '从左侧选一项协作，查看交接、审查与修改的记录。' }))
+      const events = timelineOf(task)
+      return h('main', { className: 'ty-main', 'aria-label': '协作详细过程' },
+        h(Button, { className: 'ty-back', icon: 'back', onClick: onBack }, '返回任务列表'),
+        h('header', { className: 'ty-detail-header' }, h('div', { className: 'ty-detail-title' }, h('h3', null, taskTitle(task)), h('p', { className: 'ty-detail-sub' }, `建立于 ${stamp(task.createdAt, true)}`)), h(Status, { value: task.status })),
+        relationTasks.length > 1 && h('section', { className: 'ty-relation-history', 'aria-label': '本协作的任务' }, h('h4', null, '本协作的任务'), h('div', { className: 'ty-relation-task-list' }, relationTasks.map(row => h('button', { key: row.id, type: 'button', className: 'ty-button', 'aria-pressed': row.id === task.id, onClick: () => onSelect(row.id) }, h('span', null, taskTitle(row)), h(Status, { value: row.status }))))),
+        h('p', { className: 'ty-phase' }, '当前阶段', h('code', null, typeof task.phase === 'string' && task.phase ? task.phase : '尚未记录')),
+        h('div', { className: 'ty-relation', 'aria-label': '委托关系' }, h('span', { className: 'ty-relation-label' }, '委托'), h('strong', null, sessionName(sessions, task.requesterId)), h('span', { className: 'ty-relation-arrow', 'aria-hidden': true }, '→'), h('strong', null, sessionName(sessions, task.targetSessionId))),
+        h('div', { className: 'ty-section-header' }, h('h3', null, '协作过程'), h('span', null, `${events.length} 条记录`)),
+        events.length ? h('ol', { className: 'ty-timeline' }, events.map(event => h('li', { key: event.id, className: 'ty-event' },
+          h('div', { className: 'ty-event-meta' }, h('h4', null, event.title), h('time', { dateTime: event.at }, stamp(event.at))),
+          event.sessionId && h('p', { className: 'ty-event-author' }, sessionName(sessions, event.sessionId)),
+          event.text && h('div', { className: 'ty-event-detail ty-prose' }, String(event.text)),
+          h(Evidence, { changedFiles: event.changedFiles, checks: event.checks })))) : h('p', { className: 'ty-note' }, '这项任务尚未记录详细过程。'),
+        !task.events?.length && h('p', { className: 'ty-note' }, '以上为任务里程碑；有过程记录时会显示在这里。'),
+        task.acceptance && h('details', { className: 'ty-acceptance' }, h('summary', null, '验收标准'), h('p', { className: 'ty-prose' }, task.acceptance)),
+        task.result && h('section', { className: 'ty-report', 'aria-label': '审查报告' }, h('h3', null, '审查报告'), h('div', { className: 'ty-prose' }, task.result.summary || '尚未记录报告正文。'), h(Evidence, { checks: task.result.checks })),
+        h(ResultDetails, { result: task.result }))
+    }
+    function Inspector({ task, sessions, sessionId, canAct, onAction, navigate, onPin, pinned, pinBusy, onRedelegate }) {
+      if (!task) return null
+      const participants = participantsOf(task)
+      const mine = task.requesterId === sessionId
+      const recoverable = ['delivery-unknown', 'failed'].includes(task.status)
+      const currentDeliveryError = ['delivery-unknown', 'failed'].includes(task.status) ? task.deliveryError : ''
+      const notificationError = ['pending', 'unknown', 'failed'].includes(task.notificationStatus) ? task.notificationError : ''
+      const hasNotificationTurn = (typeof task.notificationTurn === 'number' && Number.isFinite(task.notificationTurn)) || (typeof task.notificationTurn === 'string' && task.notificationTurn.trim())
+      const notification = task.notificationStatus === 'sent' && task.notificationTarget === 'next-step' ? '已送入来源下一步队列（待来源处理）' : task.notificationStatus === 'sent' && task.notificationTarget === 'next-turn' ? '已送入来源下一轮队列（待来源处理）' : ({
+        pending: '结果已保存/待自动回传', sending: '正在自动回传', failed: '结果回传失败',
+        sent: '已送入来源（待来源处理）', consumed: '来源已取出通知（待处理）', unknown: '回传待核实',
+      })[task.notificationStatus] || '尚未记录'
+      return h('aside', { className: 'ty-inspector', 'aria-label': '参与会话与操作' },
+        h('section', null, h('h3', null, '参与会话'), participants.map(row => h('div', { key: row.sessionId, className: 'ty-person' },
+          h('span', { className: 'ty-avatar', 'aria-hidden': true }, row.role === 'requester' ? '委' : '审'),
+          h('div', { className: 'ty-person-info' }, h('span', { className: 'ty-person-name' }, sessionName(sessions, row.sessionId)), h('span', { className: 'ty-person-role' }, ({ requester: '发起会话', reviewer: '审查会话', collaborator: '协作会话', editor: '修改会话' }[row.role] || '参与会话'), row.sessionId === sessionId ? ' · 当前' : '', row.status ? ` · ${statusOf(row.status)[0]}` : '')),
+          navigate && h(Button, { 'aria-label': `打开${sessionName(sessions, row.sessionId)}`, onClick: () => navigate(row.sessionId) }, '打开')))),
+        h('section', null, h('h3', null, '工作区与状态'), h('dl', { className: 'ty-facts' },
+          h('dt', null, '任务工作区'), h('dd', null, task.repoPath || '尚未指定'),
+          h('dt', null, '审查工作区'), h('dd', null, task.review?.workspace || task.reviewWorkspace || '尚未记录'),
+          h('dt', null, '选择原因'), h('dd', null, task.review?.workspaceReason || '尚未记录'),
+          h('dt', null, '审查供应商'), h('dd', null, task.review?.provider || '尚未记录'),
+          h('dt', null, '审查模型'), h('dd', null, task.review?.model || '尚未记录'),
+          h('dt', null, '思考深度'), h('dd', null, task.review?.reasoningEffort || '尚未记录'),
+          h('dt', null, '回退原因'), h('dd', null, task.review?.fallbackReason || '尚未记录'),
+          h('dt', null, '当前阶段'), h('dd', null, typeof task.phase === 'string' && task.phase ? task.phase : '尚未记录'),
+          h('dt', null, '审查预设'), h('dd', null, h('code', null, task.review?.preset || '尚未记录')),
+          h('dt', null, '当前状态'), h('dd', null, h(Status, { value: task.status })),
+          h('dt', null, '来源回传'), h('dd', { 'data-notification-status': task.notificationStatus || 'none', ...(notificationError ? { role: 'alert', className: 'ty-form-error' } : {}) }, notification, notificationError && h('span', null, notificationError), hasNotificationTurn && h('span', null, `来源轮次：${task.notificationTurn}`), task.notificationConsumedAt && h('span', null, `取出时间：${stamp(task.notificationConsumedAt, true)}`)),
+           currentDeliveryError && h(React.Fragment, null, h('dt', null, '当前交接错误'), h('dd', { role: 'alert', className: 'ty-form-error', 'data-current-delivery-error': true }, currentDeliveryError)),
+           task.queuePosition > 0 && h(React.Fragment, null, h('dt', null, '审查对话队列'), h('dd', null, `第 ${task.queuePosition} 位`)),
+          h('dt', null, '最近更新'), h('dd', null, stamp(task.updatedAt, true)),
+          h('dt', null, '任务编号'), h('dd', null, task.id))),
+        h('section', null, h('h3', null, '协作与任务'),
+          onPin && sessionId && mine && h('div', { className: 'ty-actions' }, h(Button, { icon: 'pin', disabled: pinBusy, 'aria-pressed': Boolean(pinned), onClick: onPin }, pinBusy ? '正在保存固定…' : pinned ? '取消固定' : '固定协作')),
+          pinned && h('p', { className: 'ty-note' }, '长期固定；此协作不会自动归档。'),
+          onRedelegate && h('div', { className: 'ty-actions' }, h(Button, { icon: 'plus', onClick: onRedelegate }, '再委派')),
+          canAct && mine && task.status === 'queued' && h('div', { className: 'ty-actions' }, h(Button, { className: 'ty-button-danger', onClick: () => onAction('cancel') }, '取消排队')),
+          canAct && mine && recoverable && h('div', { className: 'ty-actions' }, h(Button, { onClick: () => onAction('retry') }, '核实后重新交接'), h(Button, { className: 'ty-button-danger', onClick: () => onAction('abandon') }, '核实后结束委托')),
+          h('p', { className: 'ty-note' }, !canAct ? '此连接尚未开放任务操作。' : !mine ? '任务操作由发起会话管理。' : recoverable ? '先检查协作会话和仓库，确认没有仍在执行的任务。' : task.status === 'queued' ? '取消将移出该审查对话的队列。' : ACTIVE.has(task.status) ? '当前任务状态见上方；完成后可查看回传记录。' : ['completed', 'cancelled', 'failed'].includes(task.status) ? '本次协作已结束。' : '任务状态未知，请刷新核对。')))
+    }
+    function workspaceLabel(workspace) {
+      if (!workspace) return '工作区元数据未记录'
+      if (workspace.kind === 'unassigned') return `${workspace.title || '未分配工作区'}（未登记）`
+      return `${workspace.title || '未命名工作区'} · ${workspace.path || '路径未记录'}`
+    }
+    function sessionState(session) {
+      if (session?.archived) return session.selectable ? '已归档（委派时恢复）' : '已归档'
+      return ({ running: '忙碌', idle: '空闲', inactive: '未运行' })[session?.status] || '状态未知'
+    }
+    function sessionReason(session, sourceId, target = false) {
+      if (!session) return '请选择对话'
+      if (target && session.id === sourceId) return '不能选择被审对话本身'
+      if (!target && session.archived) return '已归档会话不能作为被审来源'
+      if (!session.selectable) return session.unavailableReason || '此对话当前不可选'
+      if (target && session.status === 'running') return '目标正在忙碌，请稍后刷新'
+      if (target && !['idle', 'inactive'].includes(session.status)) return '目标状态未知，请刷新核对'
+      return ''
+    }
+    function CreateReview({ api, sessionId, onClose, onCreated, initialTask }) {
+      const pendingState = readPendingReview()
+      const restoredReview = pendingState.state === 'pending' ? pendingState.payload : null
+      const pendingError = pendingState.state === 'error' ? pendingState.error : ''
+      const [pendingRequest, setPendingRequest] = useState(restoredReview)
+      const pendingRequestRef = useRef(restoredReview)
+      const [form, setForm] = useState(() => restoredReview ? { task: restoredReview.task, acceptance: restoredReview.acceptance, repoPath: restoredReview.repoPath || '' } : { task: initialTask?.task || initialTask?.title || '', acceptance: initialTask?.acceptance || '', repoPath: initialTask?.repoPath || '' })
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [catalog, setCatalog] = useState({ data: null, loading: true, error: '' })
+      const [selection, setSelection] = useState(() => ({ sourceWorkspaceId: '', sourceSessionId: restoredReview?.sourceSessionId || initialTask?.requesterId || sessionId || '', targetMode: (restoredReview?.targetSessionId || initialTask?.targetSessionId) ? 'existing' : 'new', targetWorkspaceId: '', targetSessionId: restoredReview?.targetSessionId || initialTask?.targetSessionId || '' }))
+      const [revision, reload] = useState(0)
+      const [confirming, setConfirming] = useState(Boolean(restoredReview))
+      const ref = useRef(null)
+      const requestId = useRef(restoredReview?.requestId || globalThis.crypto?.randomUUID?.() || `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+      const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
+      useDialogFocus(ref, close)
+      useEffect(() => {
+        let alive = true
+        setCatalog(old => ({ ...old, loading: true, error: '' }))
+        api.getSessionCatalog().then(data => {
+          if (!alive) return
+          setCatalog({ data, loading: false, error: '' })
+          setSelection(old => {
+            const source = data.sessions.find(row => row.id === old.sourceSessionId)
+            const target = data.sessions.find(row => row.id === old.targetSessionId)
+            const sourceWorkspaceId = source?.workspaceId || (data.workspaces.some(row => row.id === old.sourceWorkspaceId) ? old.sourceWorkspaceId : '')
+            const targetWorkspaceId = target?.workspaceId || (data.workspaces.some(row => row.id === old.targetWorkspaceId) ? old.targetWorkspaceId : sourceWorkspaceId)
+            return {
+              ...old, sourceWorkspaceId,
+              sourceSessionId: source?.id || restoredReview?.sourceSessionId || '',
+              targetWorkspaceId,
+              targetSessionId: restoredReview?.targetSessionId || (target && !sessionReason(target, source?.id, true) ? target.id : ''),
+            }
+          })
+        }).catch(err => { if (alive) setCatalog(old => ({ ...old, loading: false, error: err?.message || '无法读取工作区与对话目录。' })) })
+        return () => { alive = false }
+      }, [api, revision])
+      const workspaces = catalog.data?.workspaces || []
+      const sessions = catalog.data?.sessions || []
+      const sourceWorkspace = workspaces.find(row => row.id === selection.sourceWorkspaceId)
+      const targetWorkspace = workspaces.find(row => row.id === selection.targetWorkspaceId)
+      const source = sessions.find(row => row.id === selection.sourceSessionId && row.workspaceId === selection.sourceWorkspaceId)
+      const target = sessions.find(row => row.id === selection.targetSessionId && row.workspaceId === selection.targetWorkspaceId)
+      const sourceSessions = sessions.filter(row => row.workspaceId === selection.sourceWorkspaceId)
+      const targetSessions = sessions.filter(row => row.workspaceId === selection.targetWorkspaceId)
+      const existing = selection.targetMode === 'existing'
+      const locked = Boolean(pendingRequest || restoredReview || pendingError)
+      const ready = locked || (!catalog.loading && !catalog.error && sourceWorkspace && !sessionReason(source) && (!existing || (targetWorkspace && !sessionReason(target, source?.id, true))))
+      const codeDirectory = form.repoPath.trim() || source?.cwd || restoredReview?.repoPath || '按被审对话 source.cwd'
+      function rereadPendingReview() {
+        const pending = readPendingReview()
+        if (pending.state === 'pending') {
+          const payload = pending.payload
+          pendingRequestRef.current = payload
+          requestId.current = payload.requestId
+          setPendingRequest(payload)
+          setForm({ task: payload.task, acceptance: payload.acceptance, repoPath: payload.repoPath || '' })
+          const source = sessions.find(row => row.id === payload.sourceSessionId)
+          const target = sessions.find(row => row.id === payload.targetSessionId)
+          setSelection({ sourceSessionId: payload.sourceSessionId, sourceWorkspaceId: source?.workspaceId || '', targetMode: payload.targetSessionId ? 'existing' : 'new', targetSessionId: payload.targetSessionId || '', targetWorkspaceId: target?.workspaceId || source?.workspaceId || '' })
+          setConfirming(true)
+          setError('')
+        } else if (pending.state === 'error') setError(pending.error)
+        reload(value => value + 1)
+      }
+      function update(key, value) { setForm(old => ({ ...old, [key]: value })); setError('') }
+      function choose(key, value) {
+        setError('')
+        setSelection(old => {
+          const next = { ...old, [key]: value }
+          if (key === 'sourceWorkspaceId') { next.sourceSessionId = sessions.find(row => row.workspaceId === value && !sessionReason(row))?.id || ''; next.targetWorkspaceId = value }
+          if (key === 'targetWorkspaceId') next.targetSessionId = ''
+          if (next.sourceSessionId === next.targetSessionId) next.targetSessionId = ''
+          return next
+        })
+      }
+      function sessionOptions(rows, isTarget) {
+        return rows.map(row => {
+          const reason = sessionReason(row, source?.id, isTarget)
+          return h('option', { key: row.id, value: row.id, disabled: Boolean(reason) }, `${row.title || '未命名对话'}${row.id === sessionId ? '（当前会话）' : ''} · ${sessionState(row)} · ${row.cwd || '路径未记录'}${reason ? ` · 不可选：${reason}` : ''}`)
+        })
+      }
+      const summary = h('section', { className: 'ty-review-summary', 'aria-label': '审查双方与交接方式' }, h('h4', null, confirming ? '请核对交接双方' : '本次交接'),
+        h('dl', { className: 'ty-facts' }, h('dt', null, '被审对话'), h('dd', { 'data-review-source': true }, source ? h(React.Fragment, null, h('strong', null, source.title || '未命名对话'), ` · ${sessionState(source)}`, h('span', { 'data-review-source-workspace': true }, `对话所属工作区：${workspaceLabel(sourceWorkspace)}`), h('span', null, `源对话cwd（实际工作目录）：${source.cwd || '未记录'}`), h('span', { 'data-review-source-code-directory': true }, `被审代码目录：${codeDirectory}`), sessionReason(source) && h('span', { className: 'ty-form-error' }, sessionReason(source))) : restoredReview ? h(React.Fragment, null, h('strong', null, restoredReview.sourceSessionId), h('span', { 'data-review-source-code-directory': true }, `被审代码目录：${codeDirectory}`)) : '尚未选择被审对话'),
+          h('dt', null, '审查方式'), h('dd', null, existing ? '选择已有审查对话' : '自动新建审查对话'),
+          h('dt', null, '审查对话'), h('dd', { 'data-review-target': true }, existing ? target ? h(React.Fragment, null, h('strong', null, target.title || '未命名对话'), ` · ${sessionState(target)}`, h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(targetWorkspace)}`), h('span', { 'data-review-target-cwd': true }, `目标对话cwd（该会话工作目录）：${target.cwd || '未记录'}`)) : restoredReview?.targetSessionId ? h(React.Fragment, null, h('strong', null, restoredReview.targetSessionId), h('span', null, '已有审查会话；工作区元数据暂不可用')) : '尚未选择审查对话' : h(React.Fragment, null, '新建独立审查对话', h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(sourceWorkspace)}`), h('span', null, `固定预设：${PRESET}`)))),
+        h('p', { className: 'ty-note' }, existing ? '被审代码目录默认使用source.cwd；留空会省略repoPath。目标对话沿用该会话自身的工作区归属和cwd，不会更改其配置。' : '被审代码目录默认使用source.cwd；仓库字段留空会省略repoPath。新建审查对话跟随来源会话所属工作区，固定使用 dsh-stack。'))
+      async function submit(event) {
+        event.preventDefault()
+        if (busy) return
+        if (pendingError) { setError(pendingError); return }
+        if (!locked && !ready) { setError('请从已加载的目录选择有效的被审对话和审查对话。'); return }
+        if (!locked && (!form.task.trim() || !form.acceptance.trim())) { setError('请填写审查任务和验收标准。'); return }
+        if (!locked && !confirming) { setConfirming(true); return }
+        setBusy(true); setError('')
+        let payload = pendingRequestRef.current
+        try {
+          if (!payload) {
+            const repoPath = form.repoPath.trim()
+            payload = {
+              sourceSessionId: source.id,
+              task: form.task.trim(),
+              acceptance: form.acceptance.trim(),
+              ...(repoPath ? { repoPath } : {}),
+              ...(existing ? { targetSessionId: target.id } : {}),
+              requestId: requestId.current,
+            }
+            if (!savePendingReview(payload)) throw new Error('浏览器无法保存本次请求核查信息，因此未发送委托。')
+            pendingRequestRef.current = payload
+            setPendingRequest(payload)
+          }
+          const result = await api.createReview(payload)
+          if (typeof result.taskId !== 'string' || !result.taskId.trim()) throw new Error('尚未收到有效taskId；原请求已保留，请使用同一请求核查。')
+          clearPendingReview(payload.requestId)
+          pendingRequestRef.current = null
+          setPendingRequest(null)
+          onCreated({ ...result, requesterId: payload.sourceSessionId, task: result.task || { id: result.taskId, title: payload.task.trim().slice(0, 80), task: payload.task, acceptance: payload.acceptance, requesterId: payload.sourceSessionId, targetSessionId: payload.targetSessionId, repoPath: payload.repoPath, status: result.status, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } })
+        } catch (err) {
+          setError(`${err?.message || '没有收到回执，请核查原委托。'} 原请求和请求键已保留；重试将使用相同内容。`)
+          setBusy(false)
+        }
+      }
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, className: 'ty-dialog ty-create-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-create-title' },
+        h('h3', { id: 'ty-create-title' }, pendingError ? '待核查请求不可读取' : locked ? '委托状态待核实' : confirming ? '确认审查委托' : '发起审查'), h('p', null, pendingError ? '为避免重复发送，本次已停止委托操作。' : locked ? '上次没有收到明确taskId。原请求已保存在当前标签页，字段已锁定。' : '选择被审对话与接手审查的对话，过程和结果会回到同砚。'),
+        h('form', { className: 'ty-form', onSubmit: submit },
+          confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '审查任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), form.repoPath.trim() && h('p', { className: 'ty-prose' }, `任务仓库：${form.repoPath.trim()}`)) : h(React.Fragment, null,
+            h('label', null, '审查任务', h('textarea', { required: true, maxLength: 24000, value: form.task, disabled: busy || locked, onChange: event => update('task', event.target.value), placeholder: '说明需要审查的范围与关注点' })),
+            h('label', null, '验收标准', h('textarea', { required: true, maxLength: 24000, value: form.acceptance, disabled: busy || locked, onChange: event => update('acceptance', event.target.value), placeholder: '例如：指出可复现问题，附文件位置和验证命令' })),
+            h('div', { className: 'ty-catalog-heading' }, h('h4', null, '从全部工作区选择对话'), h(Button, { disabled: busy || catalog.loading, onClick: () => reload(value => value + 1) }, '刷新对话目录')),
+            catalog.loading && h('p', { role: 'status', className: 'ty-note' }, '正在读取全部工作区与对话…'),
+            pendingError && h('div', { role: 'alert', className: 'ty-form-error' }, pendingError, h(Button, { disabled: busy, onClick: rereadPendingReview }, '重读待核查请求')),
+            catalog.error && h('div', { role: 'alert', className: 'ty-form-error' }, catalog.error, h(Button, { disabled: busy || catalog.loading, onClick: () => reload(value => value + 1) }, '重试加载目录')),
+            !catalog.loading && !catalog.error && !workspaces.length && h('p', { className: 'ty-note' }, '还没有可用工作区，请在宿主添加工作区后刷新目录。'),
+            h('div', { className: 'ty-review-selectors' },
+              h('fieldset', null, h('legend', null, '被审对话 · 来源'),
+                h('label', { htmlFor: 'ty-source-workspace' }, '来源工作区'), h('select', { id: 'ty-source-workspace', value: selection.sourceWorkspaceId, disabled: busy || locked || catalog.loading || Boolean(catalog.error), onChange: event => choose('sourceWorkspaceId', event.target.value) }, h('option', { value: '' }, '选择来源工作区'), workspaces.map(row => h('option', { key: row.id, value: row.id }, workspaceLabel(row)))),
+                h('label', { htmlFor: 'ty-source-session' }, '被审对话'), h('select', { id: 'ty-source-session', value: selection.sourceSessionId, disabled: busy || locked || catalog.loading || Boolean(catalog.error) || !sourceSessions.length, onChange: event => choose('sourceSessionId', event.target.value) }, h('option', { value: '' }, '选择被审对话'), sessionOptions(sourceSessions, false)),
+                sourceWorkspace && h('p', { className: 'ty-note' }, workspaceLabel(sourceWorkspace)),
+                sourceWorkspace && !sourceSessions.length && h('p', { className: 'ty-note' }, '此工作区没有对话，请选择其他工作区。')),
+              h('fieldset', null, h('legend', null, '审查对话 · 目标'),
+                h('label', { htmlFor: 'ty-target-mode' }, '审查对话方式'), h('select', { id: 'ty-target-mode', value: selection.targetMode, disabled: busy || locked, onChange: event => choose('targetMode', event.target.value) }, h('option', { value: 'new' }, '自动新建审查对话'), h('option', { value: 'existing' }, '选择已有审查对话')),
+                existing ? h(React.Fragment, null,
+                  h('label', { htmlFor: 'ty-target-workspace' }, '目标工作区'), h('select', { id: 'ty-target-workspace', value: selection.targetWorkspaceId, disabled: busy || locked || catalog.loading || Boolean(catalog.error), onChange: event => choose('targetWorkspaceId', event.target.value) }, h('option', { value: '' }, '选择目标工作区'), workspaces.map(row => h('option', { key: row.id, value: row.id }, workspaceLabel(row)))),
+                  h('label', { htmlFor: 'ty-target-session' }, '已有审查对话'), h('select', { id: 'ty-target-session', value: selection.targetSessionId, disabled: busy || locked || catalog.loading || Boolean(catalog.error) || !targetSessions.length, onChange: event => choose('targetSessionId', event.target.value) }, h('option', { value: '' }, '选择已有审查对话'), sessionOptions(targetSessions, true)),
+                  targetWorkspace && h('p', { className: 'ty-note' }, workspaceLabel(targetWorkspace)),
+                  targetWorkspace && !targetSessions.length && h('p', { className: 'ty-note' }, '此工作区没有对话，请选择其他工作区。'),
+                  h('p', { className: 'ty-note' }, '忙碌、不可恢复或与来源相同的对话不可选；可刷新目录核对。')) : h('p', { className: 'ty-note' }, `跟随来源工作目录；固定使用 ${PRESET}。`))),
+            h('label', null, '任务仓库（可选）', h('input', { value: form.repoPath, disabled: busy || locked, onChange: event => update('repoPath', event.target.value), placeholder: '留空时省略repoPath，后端按被审对话source.cwd' }))),
+          summary,
+          error && h('p', { className: 'ty-form-error', role: 'alert' }, error),
+          h('div', { className: 'ty-savebar' }, h(Button, { disabled: busy, onClick: close }, '关闭'), confirming && !locked && h(Button, { disabled: busy, onClick: () => { setConfirming(false); setError('') } }, '返回修改'), h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy || Boolean(pendingError) || (!locked && !ready) }, busy ? '正在核查…' : locked ? '使用原请求键重试核查' : confirming ? existing ? '确认委派已有对话' : '确认创建审查委托' : '核对审查委托')))))
+    }
+    function ActionDialog({ api, task, sessionId, action, onClose, onDone }) {
+      const [checked, setChecked] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const ref = useRef(null)
+      const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
+      useDialogFocus(ref, close)
+      const label = { cancel: '取消排队', retry: '重新交接', abandon: '结束委托' }[action]
+      const needCheck = action !== 'cancel'
+      async function submit(event) {
+        event.preventDefault()
+        if (busy || (needCheck && !checked) || !sessionId || sessionId !== task.requesterId) return
+        setBusy(true); setError('')
+        try { onDone(await api.taskAction({ taskId: task.id, sourceSessionId: sessionId, action, ...(needCheck ? { confirmedSafe: true } : {}) })) }
+        catch (err) { setError(err?.message || '没有收到任务回执，请刷新核对。'); setBusy(false) }
+      }
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-action-title' },
+        h('h3', { id: 'ty-action-title' }, label), h('p', { className: 'ty-prose' }, taskTitle(task)),
+        h('p', null, needCheck ? '请先查看协作会话与仓库。交接状态不明时，重复交接可能让两个会话同时修改代码。' : '这项委托将从该审查对话的队列中移出。'),
+        h('form', { className: 'ty-form', onSubmit: submit }, needCheck && h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked, disabled: busy, onChange: event => setChecked(event.target.checked) }), '我已核实，协作会话没有继续执行这项任务'),
+          error && h('p', { role: 'alert', className: 'ty-form-error' }, error),
+          h('div', { className: 'ty-savebar' }, h(Button, { disabled: busy, onClick: close }, '返回'), h(Button, { type: 'submit', className: action === 'retry' ? 'ty-button-primary' : 'ty-button-danger', disabled: busy || (needCheck && !checked) }, busy ? '处理中…' : label)))))
+    }
+    const emptyFilters = { current: false, query: '', filter: 'all' }
+    function CollaborationView({ api, sessionId, navigate }) {
+      const [observedSessionId, setObservedSessionId] = useState(sessionId)
+      const [createdTask, setCreatedTask] = useState(null)
+      const { data, error, loading, refresh } = useSnapshot(api, observedSessionId)
+      const [selected, setSelected] = useState(null)
+      const [mobileSelected, setMobileSelected] = useState(false)
+      const [creating, setCreating] = useState(false)
+      const [action, setAction] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [filters, setFilters] = useState(emptyFilters)
+      const [area, setArea] = useState('current')
+      const [viewOverride, setViewOverride] = useState(null)
+      const [savedSettings, setSavedSettings] = useState(null)
+      const [pinBusy, setPinBusy] = useState(false)
+      const [includeOlder, setIncludeOlder] = useState(false)
+      const [createSeed, setCreateSeed] = useState(null)
+      const [editingSettings, setEditingSettings] = useState(false)
+      const settings = normalizeSettings(savedSettings || data?.settings)
+      const viewMode = viewOverride || settings.defaultView
+      const sessions = data?.sessions || []
+      const snapshotTasks = data?.tasks || []
+      const allTasks = createdTask?.requesterId === observedSessionId && !snapshotTasks.some(row => row.id === createdTask.id) ? [createdTask, ...snapshotTasks] : snapshotTasks
+      const history = allTasks.filter(task => inHistory(task, settings))
+      const current = allTasks.filter(task => !inHistory(task, settings))
+      const pinned = settings.pinnedCollaborations || []
+      const pinnedTasks = allTasks.filter(task => pinned.includes(relationshipKey(task)))
+      const pool = area === 'history' ? history : area === 'pinned' ? pinnedTasks : current
+      const cutoff = new Date().getTime() - settings.historyRetentionDays * 86400000
+      const older = task => {
+        const at = new Date(task.completedAt || task.cancelledAt || task.updatedAt || task.createdAt).getTime()
+        return Number.isFinite(at) && at < cutoff
+      }
+      const hiddenOlder = area === 'history' && settings.historyRetentionDays > 0 && !includeOlder && !filters.query.trim()
+      const tasks = filterTasks(hiddenOlder ? pool.filter(task => !older(task)) : pool, sessions, observedSessionId, filters)
+      const groups = relationshipsOf(tasks, allTasks)
+      const selectedTask = allTasks.find(task => task.id === selected)
+      const group = groups.find(row => selectedTask && row.key === relationshipKey(selectedTask)) || groups[0]
+      const task = viewMode === 'relationships' ? (selectedTask && group?.key === relationshipKey(selectedTask) ? selectedTask : group?.task) : tasks.find(row => row.id === selected) || tasks[0]
+      const relationTasks = viewMode === 'relationships' && task ? allTasks.filter(row => relationshipKey(row) === relationshipKey(task)) : []
+      const stats = statisticsOf(allTasks, new Date(), data?.stats)
+      const select = id => { setSelected(id); setMobileSelected(true); setNotice(null) }
+      const closeCreate = useCallback(() => { setCreating(false); setCreateSeed(null) }, [])
+      const closeAction = useCallback(() => setAction(null), [])
+      useEffect(() => { setSavedSettings(null) }, [data?.settings])
+      function reset(patch = {}) { setFilters({ ...emptyFilters, ...patch }); setSelected(null); setMobileSelected(false); setNotice(null) }
+      function received({ taskId, status, requesterId, task }) {
+        const sourceId = requesterId || task?.requesterId || observedSessionId
+        setObservedSessionId(sourceId)
+        if (task?.id) setCreatedTask(task)
+        closeCreate(); closeAction(); setArea('current'); setFilters(emptyFilters); setSelected(taskId); setMobileSelected(true)
+        const uncertain = !Object.hasOwn(STATES, status) || ['delivery-unknown', 'failed'].includes(status)
+        setNotice({ error: uncertain, text: '任务 ' + taskId + ' 的回执：' + statusOf(status)[0] + '。' + (uncertain ? '请核对协作会话和仓库，勿重复派发。' : '') })
+        refresh()
+      }
+      function open(id) {
+        try { navigate(id) } catch (err) { setNotice({ error: true, text: err?.message || '无法打开这个会话。' }) }
+      }
+      async function togglePin() {
+        if (!task || pinBusy) return
+        if (!observedSessionId || task.requesterId !== observedSessionId) { setNotice({ error: true, text: '请从发起会话管理这组固定协作。' }); return }
+        const key = relationshipKey(task)
+        setPinBusy(true); setNotice(null)
+        try {
+          const wasPinned = pinned.includes(key)
+          const receipt = await api.relationshipAction({ taskId: task.id, sourceSessionId: observedSessionId, action: wasPinned ? 'unpin' : 'pin' })
+          setSavedSettings({ ...settings, pinnedCollaborations: receipt.pinnedCollaborations })
+          setNotice({ error: false, text: receipt.pinned ? '协作已固定；不会自动归档。' : '已取消固定。' })
+          refresh()
+        } catch (err) { setNotice({ error: true, text: err?.message || '固定设置未保存，请重试。' }) }
+        finally { setPinBusy(false) }
+      }
+      const canCreate = observedSessionId && !error && data?.capabilities?.createReview === true
+      if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
+      return h(Shell, null,
+        h(Header, { subtitle: observedSessionId ? '当前观察 · ' + sessionName(sessions, observedSessionId) : '跨会话协作' },
+          h(Button, { icon: 'settings', onClick: () => setEditingSettings(true) }, '协作设置'),
+          h(Button, { icon: 'refresh', onClick: () => { setNotice(null); refresh() }, disabled: loading, 'aria-label': '刷新协作关系' }, '刷新'),
+          h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreating(true) } }, '发起审查')),
+        settings.showStats && data && h('dl', { className: 'ty-stats', 'aria-label': '全局协作统计' }, [['running', '进行中'], ['queued', '排队'], ['attention', '异常待处理'], ['completedToday', '今日完成']].map(([key, label]) => h('div', { key, 'data-stat': key }, h('dt', null, label), h('dd', null, stats[key])))),
+        h('div', { className: 'ty-viewbar' },
+          h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
+          h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
+        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早')),
+        area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
+        error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && ' 当前显示上次成功读取的记录。', h(Button, { onClick: refresh }, '重试')),
+        notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),
+        loading ? h(Empty, { title: '正在读取协作关系', text: '正在查询任务和参与会话。', loading: true }) :
+          !data && error ? h(Empty, { title: '暂时没有读到协作记录', text: '连接恢复后可在这里重新读取。' }) :
+          h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
+            h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
+            tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false) }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
+            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId && task?.requesterId === observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreating(true); setNotice(null) } : undefined })),
+        creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
+        action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
+    }
+    function SettingsView({ api, sessionId, onBack, onSaved }) {
+      const [draft, setDraft] = useState(null)
+      const [providers, setProviders] = useState([])
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [saved, setSaved] = useState(false)
+      const [revision, setRevision] = useState(0)
+      const [pinSessions, setPinSessions] = useState([])
+      const [pinNotice, setPinNotice] = useState('')
+      useEffect(() => {
+        let alive = true
+        api.getSessionCatalog().then(value => { if (alive) setPinSessions(value.sessions) }).catch(() => {})
+        setError('')
+        api.getSettings().then(value => {
+          if (alive) {
+            const next = normalizeSettings(value)
+            next.version = value.version || value.settings?.version || ''
+            setDraft(next)
+            setProviders(value.providers || value.settings?.providers || [])
+          }
+        }).catch(err => { if (alive) setError(err?.message || '无法读取同砚设置。') })
+        return () => { alive = false }
+      }, [api, revision])
+      function update(key, value) { setDraft(old => ({ ...old, [key]: value, ...(key === 'reviewProvider' ? { reviewModel: '' } : {}) })); setSaved(false); setError('') }
+      async function save(event) {
+        event.preventDefault()
+        if (busy) return
+        try {
+          const patch = settingsPatch(draft)
+          setBusy(true); setError(''); setSaved(false)
+          const value = await api.updateSettings(patch)
+          const next = normalizeSettings(value)
+          next.version = value.version || draft?.version || ''
+          setDraft(next); setProviders(value.providers); setSaved(true); onSaved?.(value)
+        } catch (err) { setError(err?.message || '设置未保存，请重试。') }
+        finally { setBusy(false) }
+      }
+      async function unpin(key) {
+        if (busy) return
+        if (!ownPin(key)) { setError('请从发起会话的协作详情取消固定。'); return }
+        setBusy(true); setError(''); setPinNotice('')
+        try {
+          const snapshot = await loadSnapshot(api)
+          const task = snapshot.tasks.find(task => relationshipKey(task) === key)
+          if (!task || task.requesterId !== sessionId) throw new Error('未找到属于当前发起会话的任务，请返回协作详情核对。')
+          const receipt = await api.relationshipAction({ taskId: task.id, sourceSessionId: sessionId, action: 'unpin' })
+          setDraft(old => ({ ...old, pinnedCollaborations: receipt.pinnedCollaborations }))
+          setPinNotice('已取消固定。'); setSaved(false)
+        } catch (err) { setError(err?.message || '取消固定失败，请重试。') }
+        finally { setBusy(false) }
+      }
+      function ownPin(key) {
+        try { return Boolean(sessionId) && JSON.parse(key)[0] === sessionId } catch { return false }
+      }
+      function pinLabel(key) {
+        try {
+          const [source, target] = JSON.parse(key)
+          return sessionName(pinSessions, source) + ' → ' + sessionName(pinSessions, target)
+        } catch { return '固定协作' }
+      }
+      const provider = providers.find(row => row.id === draft?.reviewProvider)
+      const models = Array.isArray(provider?.models) ? provider.models : []
+      return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
+        error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, !draft && h(Button, { onClick: () => setRevision(value => value + 1) }, '重试')),
+        !draft ? !error && h(Empty, { title: '正在读取设置', text: '连接同砚服务。', loading: true }) : h('div', { className: 'ty-settings-body' }, h('form', { className: 'ty-form', onSubmit: save },
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话'), h('div', { className: 'ty-preset' }, '固定审查预设', h('code', null, PRESET)),
+            h('p', { className: 'ty-note', role: 'note' }, '固定默认策略：首选默认 星驰api(me) 的 gpt-6.3-astra（Openmind(me) 仍在兜底池）；自动重跑兜底顺序：xingchiapi-me/gpt-6.3-astra → omniai-me/gpt-6.3-astra → xingchiapi/gpt-6.3-astra → omniai/gpt-6.3-astra → xingchiapi/gpt-6.2-sol → openminds-me/gpt-6.1-sol → openminds/gpt-6.1-sol → jarvisai/gpt-6.1-sol → openminds-me/gpt-6.3-astra → jarvisai-me/gpt-6.3-astra → jarvisai/gpt-6.3-astra（不含 openminds/gpt-6.3-astra）；思考深度使用目录支持的最高等级（max / xhigh）。实际采用参数以任务记录为准。'),
+            h('div', { className: 'ty-form-row' },
+              h('label', null, '审查供应商', h('select', { value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '跟随当前会话'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
+              h('label', null, '审查模型', h('select', { value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '供应商默认模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
+            h('p', { className: 'ty-note' }, '模型目录来自宿主已配置的供应商。所有审查会话使用 dsh-stack。')),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '自动重跑兜底路由池'),
+            h('label', null, '自定义兜底路由（每行 provider/model，留空使用内置默认）',
+              h('textarea', {
+                name: 'routePool',
+                rows: 6,
+                value: Array.isArray(draft.routePool) ? draft.routePool.join('\n') : '',
+                disabled: busy,
+                placeholder: '每行一个 provider/model；留空使用内置默认，例如：\nxingchiapi-me/gpt-6.3-astra\nomniai-me/gpt-6.3-astra\nxingchiapi/gpt-6.3-astra',
+                onChange: event => update('routePool', event.target.value.split(/\r?\n/)),
+              }),
+              h('small', null, '按从上到下顺序尝试；当前目录中没有或不支持 max/xhigh 的条目会被跳过。'))),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查工作区'),
+            h('label', null, '默认工作区', h('input', { required: true, value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.smartWorkspace, disabled: busy, onChange: event => update('smartWorkspace', event.target.checked) }), '智能选择工作区'), h('p', { className: 'ty-note' }, '开启时优先复用宿主识别到的合适工作区；无法匹配时使用默认工作区。')),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
+            h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
+            h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),
+             h('label', null, '页面刷新间隔（秒）', h('input', { type: 'number', min: 2, max: 60, step: 1, required: true, value: Number(draft.pollIntervalMs) / 1000, disabled: busy, onChange: event => update('pollIntervalMs', Number(event.target.value) * 1000) }), h('small', null, '2–60 秒；页面不可见时暂停自动读取。')))),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '默认展示'),
+            h('label', null, '默认视角', h('select', { value: draft.defaultView, disabled: busy, onChange: event => update('defaultView', event.target.value) }, h('option', { value: 'relationships' }, '按来源 → 审查者合并'), h('option', { value: 'tasks' }, '逐任务'))),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.showStats, disabled: busy, onChange: event => update('showStats', event.target.checked) }), '显示全局统计'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCompletedToHistory, disabled: busy, onChange: event => update('moveCompletedToHistory', event.target.checked) }), '完成后立即移入历史'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCancelledToHistory, disabled: busy, onChange: event => update('moveCancelledToHistory', event.target.checked) }), '取消后立即移入历史'),
+            h('p', { className: 'ty-note' }, '等待、异常、交接待核实和回传待处理会保留在当前列表。')),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '会话归档与历史'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.autoArchiveEnabled, disabled: busy, onChange: event => update('autoArchiveEnabled', event.target.checked) }), '自动归档空闲审查会话'),
+            h('div', { className: 'ty-form-row' },
+              h('label', null, '临时审查会话等待（分钟）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'temporaryArchiveMinutes', value: draft.temporaryArchiveMinutes, disabled: busy, onChange: event => update('temporaryArchiveMinutes', event.target.value) })),
+              h('label', null, '旧复用等待（小时，只读）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'reusedArchiveHours', value: draft.reusedArchiveHours, disabled: true, readOnly: true })), h('small', null, '已并入上方统一等待；此旧字段只读保留。')),
+            h('p', { className: 'ty-note' }, '自动归档统一按“临时审查会话等待（分钟）”判断：最后任务完成、结果已消费且目标空闲后等待该分钟数；复用过的会话不再额外等小时数。0 表示零等待；长期固定或有待处理任务时仍保留。归档后的审查会话可在再委派时恢复。'),
+            h('label', null, '历史默认展示天数', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'historyRetentionDays', value: draft.historyRetentionDays, disabled: busy, onChange: event => update('historyRetentionDays', event.target.value) }), h('small', null, '0 永久展示；仅影响默认范围，不删除会话上下文与报告。历史入口可搜索或查看更早。'))),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '长期固定协作 · ' + draft.pinnedCollaborations.length),
+            h('p', { className: 'ty-note' }, '从发起会话的协作详情管理固定入口；移除会立即保存。'),
+            h('ul', { className: 'ty-pins' }, draft.pinnedCollaborations.map((key, index) => h('li', { key }, h('span', { className: 'ty-pin-name' }, pinLabel(key)), h(Button, { disabled: busy || !ownPin(key), title: ownPin(key) ? '立即取消固定' : '请从发起会话的协作详情管理', 'aria-label': '移除固定协作 ' + (index + 1), onClick: () => unpin(key) }, '移除固定'))))),
+          pinNotice && h('p', { role: 'status', className: 'ty-note' }, pinNotice),
+          h('div', { className: 'ty-savebar' }, h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存设置'), saved && h('span', { role: 'status' }, '设置已保存。')))))
+    }
+    return {
+      name: 'session-collab', inject: ['slots', 'connection', 'uiWorkspace'],
+      apply(ctx) {
+        const connection = ctx.get('connection')
+        const workspace = ctx.get('uiWorkspace')
+        const api = createApi((...args) => connection.rpc.call(...args))
+        const navigate = id => workspace.openSession(id)
+        function Styled({ children }) {
+          const [css, setCss] = useState('')
+          const [error, setError] = useState('')
+          const [revision, retry] = useState(0)
+          useEffect(() => {
+            let alive = true
+            api.styles().then(value => { if (alive) setCss(value) }).catch(err => { if (alive) setError(err.message) })
+            return () => { alive = false }
+          }, [revision])
+          if (!css) return error ? h('p', { role: 'alert' }, error, h('button', { type: 'button', onClick: () => { setError(''); retry(n => n + 1) } }, '重试')) : h('p', { role: 'status' }, '正在加载同砚…')
+          return h(React.Fragment, null, h('style', null, css), children)
+        }
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({ name: 'conversation.view', id: 'session-collab', order: 39, label: () => '同砚' }, ({ sessionId }) => h(Styled, null, h(CollaborationView, { key: sessionId, sessionId, navigate, api }))))
+        ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'session-collab', order: 48, label: () => '同砚' }, () => h(Styled, null, h(SettingsView, { api }))))
+        ctx.slots.inject('settings.section.icon', () => ctx.slots.register({ name: 'settings.section.icon', id: 'session-collab' }, ({ size = 20 }) => h('svg', { width: size, height: size, viewBox: '0 0 64 64', fill: 'none', 'aria-hidden': true },
+          h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+          h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
+      },
+      __test: { DEFAULTS, PRESET, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, ActionDialog, Icon, Evidence },
+    }
+  },
+})

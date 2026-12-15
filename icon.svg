@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>同砚 · 书页与共用的砚台</title>
+  <path d="M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z" stroke="#277A67" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M32 15v27M16 21l9 3m14 0 9-3M16 30l9 3m14 0 9-3" stroke="#277A67" stroke-width="2.8" stroke-linecap="round"/>
+  <rect x="23" y="43" width="18" height="13" rx="4" fill="#243331"/>
+  <path d="M28 49h8" stroke="#E4EFDF" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

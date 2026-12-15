@@ -1,0 +1,12 @@
+node_modules/
+test/ui-artifacts/
+test/ui-product-artifacts/
+test/.artifacts/
+test/ui-PLAN.md
+.st-ledger.tsv
+PROGRESS.md
+PLAN.md
+CONSTRAINTS.md
+*.log
+.env
+.env.*
