@@ -36,6 +36,7 @@ function sameRoute(left, right) {
 }
 
 const AUTH_MESSAGE = /invalid[\s_-]*api[\s_-]*key|invalid_api_key|incorrect api key|api[\s_-]?key[^.\n]{0,20}(?:invalid|expired|revoked|无效|失效)|密钥(?:无效|失效|错误)|unauthorized|authentication (?:failed|required|invalid)/i
+const UPSTREAM_MESSAGE = /^\s*upstream_error\b|upstream service temporarily unavailable|upstream (?:http\/\d+\s+stream|request)\s+failed/i
 
 function apiFailure(value, provider) {
   const failure = value?.failure || value
@@ -53,6 +54,7 @@ function apiFailure(value, provider) {
   const message = typeof failure === 'string' ? failure : (typeof failure?.message === 'string' ? failure.message : '')
   const code = typeof failure?.code === 'string' ? failure.code : undefined
   if (code === 'AUTH' || AUTH_MESSAGE.test(message)) return { status: undefined, code: code || 'AUTH' }
+  if (UPSTREAM_MESSAGE.test(message)) return { status: undefined, code: code || 'UPSTREAM' }
   return undefined
 }
 
@@ -419,7 +421,9 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     }
     const next = nextAttemptFor(attempt, failureStreak)
     if (!next) return persistTerminalFailure(attempt, api, streakRecord)
-    const statusText = Number.isInteger(api.status) ? `HTTP ${api.status}` : `认证错误（${api.code}）`
+    const statusText = Number.isInteger(api.status)
+      ? `HTTP ${api.status}`
+      : api.code === 'AUTH' ? `认证错误（${api.code}）` : `上游错误（${api.code}）`
     const reasonText = `${routeName(attempt.route)} 连续第 ${failureStreak} 次请求明确返回 ${statusText}；${routeName(next.route)} 将进行本失败序列第 ${next.routeAttempt}/2 次尝试。`
     const historyUpdates = [
       { attempt, patch: { status: 'failed', httpStatus: api.status, failureCode: api.code, finishedAt: new Date().toISOString() } },

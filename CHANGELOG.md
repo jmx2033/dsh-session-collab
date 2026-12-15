@@ -1,5 +1,9 @@
 # 更新日志
 
+## [1.0.4] - 2026-12-16
+
+- 上游暂不可用类错误（`upstream_error: Upstream service temporarily unavailable`、`upstream_error: Upstream request failed`、`upstream_error: 站点出错了...`、`Upstream HTTP/2 stream failed` 等无 HTTP 状态码/非 AUTH 的 PI_AI_ERROR）纳入自动续跑：同一路由重试两次（第 1 次失败后同路由 attempt 2），两次仍失败则切换到下一备用路由。
+
 ## [1.0.3] - 2026-12-16
 
 - HMR 换新模块实例时，写安全守卫注册表改为跨模块共享（globalThis Symbol），新实例安装成功后接管清理旧实例遗留守卫；修复卸载超时保留守卫后监听器被框架移除、旧守卫以 task state is unknown 拒绝全部工具的问题。
