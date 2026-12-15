@@ -792,17 +792,34 @@ export function createCollaborationService(ctx, config = {}) {
       notificationStatus: 'pending',
       notificationError: undefined,
     })
-    if (!completion.changed) throw new Error(`task ${taskId} cannot be completed from status ${completion.task?.status}`)
-    await notifyArchive('onTaskCompleted', task.targetSessionId, taskId)
-    fallbackHandles.get(taskId)?.()
-    fallbackHandles.delete(taskId)
-    await trackNotification(completion.task)
-    await pumpNextForTarget(task.targetSessionId)
+    if (completion.changed) {
+      await notifyArchive('onTaskCompleted', task.targetSessionId, taskId)
+      fallbackHandles.get(taskId)?.()
+      fallbackHandles.delete(taskId)
+      await trackNotification(completion.task)
+      await pumpNextForTarget(task.targetSessionId)
+      return {
+        taskId,
+        status: 'completed',
+        notificationStatus: (await store.list()).find((row) => row.id === taskId)?.notificationStatus,
+        message: '结果已保存，已尝试唤醒发起会话。',
+      }
+    }
+    // 任务已结束（如来源或运维取消）但受派审查者仍交回结论时，保留终态，
+    // 把结论作为附注写回，避免 APPROVE/审查发现被丢弃；不伪造完成或发送完成通知。
+    const late = await store.transition(taskId, ['cancelled', 'failed'], current => ({
+      result: { ...(current.result || {}), summary, changedFiles, openIssues, lateResult: true },
+      events: [...(current.events || []), {
+        id: randomUUID(), at: new Date().toISOString(), type: 'result',
+        title: '结束后回传的结论', text: summary, sessionId: actor, changedFiles,
+      }].slice(-200),
+    }))
+    if (!late.changed) throw new Error(`task ${taskId} cannot accept a result from status ${completion.task?.status}`)
     return {
       taskId,
-      status: 'completed',
-      notificationStatus: (await store.list()).find((row) => row.id === taskId)?.notificationStatus,
-      message: '结果已保存，已尝试唤醒发起会话。',
+      status: late.task.status,
+      recordedAs: 'late-result',
+      message: '任务已结束，结论已作为附注保存并显示在过程中。',
     }
   }
 

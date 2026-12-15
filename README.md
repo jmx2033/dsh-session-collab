@@ -1,10 +1,10 @@
-# 同砚 · DSH 跨对话协作（v1.0.1）
+# 同砚 · DSH 跨对话协作（v1.0.2）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-当前正式版本：**v1.0.1**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
+当前正式版本：**v1.0.2**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
 
-当前状态：已交付并通过最终生产定向 HMR——完整单测 298/298、隔离 UI 验收 124/124、Host HTTP 合同通过、打包清单只包含运行文件；真实宿主官方 HMR、真实审查 progress/finish/来源消费均实证完成，审查发现与后续复核项已修复。失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底保持既有厂商/模型顺序，并可在设置页“自动重跑兜底路由池”逐行自定义（留空使用内置顺序，新增 `omniai-me`、`jarvisai` 兜底）；旧任务的 fallback 路由在派发前按当前目录刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
+当前状态：已交付并通过最终生产定向 HMR——完整单测 300/300、隔离 UI 验收 124/124、Host HTTP 合同通过、打包清单只包含运行文件；真实宿主官方 HMR、真实审查 progress/finish/来源消费均实证完成，审查发现与后续复核项已修复。失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底保持既有厂商/模型顺序，并可在设置页“自动重跑兜底路由池”逐行自定义（留空使用内置顺序，新增 `omniai-me`、`jarvisai` 兜底）；旧任务的 fallback 路由在派发前按当前目录刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 入口与视图
 
@@ -64,6 +64,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 298/298（0 失败/跳过），`node test/ui-acceptance.mjs` 124/124（真实 React 18.3.1 + Edge 隔离样本、26 张截图、0 未捕获异常），`node test/host-rpc-acceptance.mjs <安装根>` 通过，`test/host-archive-adapter.test.mjs` 5/5；`npm pack --dry-run --json` 20 个条目（version 1.0.1，含运行时文件、package.json、version.js、CHANGELOG.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 300/300（0 失败/跳过），`node test/ui-acceptance.mjs` 124/124（真实 React 18.3.1 + Edge 隔离样本、26 张截图、0 未捕获异常），`node test/host-rpc-acceptance.mjs <安装根>` 通过，`test/host-archive-adapter.test.mjs` 5/5；`npm pack --dry-run --json` 20 个条目（version 1.0.2，含运行时文件、package.json、version.js、CHANGELOG.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前正式版 `v1.0.1` 已通过官方 PluginManager 定向 HMR 验证：插件 active，styles/settings/catalog HTTP 200，client 已重建；版本变更见 [CHANGELOG.md](./CHANGELOG.md)。发布包包含 20 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部交接文档不在包内。
+当前正式版 `v1.0.2` 已通过官方 PluginManager 定向 HMR 验证：插件 active，styles/settings/catalog HTTP 200，client 已重建；版本变更见 [CHANGELOG.md](./CHANGELOG.md)。发布包包含 20 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部交接文档不在包内。

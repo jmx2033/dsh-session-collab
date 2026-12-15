@@ -1274,6 +1274,30 @@ test('write task prompt states the write scope and omits the read-only declarati
   assert.doesNotMatch(prompt, /只读委派|不得修改文件/)
 })
 
+test('late result from the assigned reviewer is kept as an annotation on a cancelled task', async (t) => {
+  const { service, repo, requesterExec, targetExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'review'), requesterExec)
+  await service.store.update(taskId, { status: 'cancelled' })
+  const receipt = await service.tools.finish({ taskId, summary: 'APPROVE: no blocking issues', openIssues: [] }, targetExec)
+  assert.equal(receipt.status, 'cancelled')
+  assert.equal(receipt.recordedAs, 'late-result')
+  const row = (await service.store.list()).find(x => x.id === taskId)
+  assert.equal(row.status, 'cancelled')
+  assert.equal(row.result.lateResult, true)
+  assert.equal(row.result.summary, 'APPROVE: no blocking issues')
+  assert.ok(row.events.some(e => e.title === '结束后回传的结论'))
+})
+
+test('a different session cannot submit a late result', async (t) => {
+  const { service, repo, requesterExec, ctx } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'review'), requesterExec)
+  await service.store.update(taskId, { status: 'cancelled' })
+  await assert.rejects(
+    () => service.tools.finish({ taskId, summary: 'spoof' }, { agent: { id: 'session-other' } }),
+    /only the assigned collaborator session/,
+  )
+})
+
 test('individually valid task and acceptance survive the combined delivery prompt', async (t) => {
   const { service, repo, requesterExec, messages } = await setup(t)
   const result = await service.tools.delegate({ ...delegateArgs(repo, 'x'.repeat(24000)), acceptance: 'y'.repeat(24000) }, requesterExec)
