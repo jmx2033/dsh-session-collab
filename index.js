@@ -43,6 +43,11 @@ export function apply(ctx, config = {}) {
     store: service.store,
     getSettings: () => loadSettings(config),
     listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
+    loadSessionHistory: async (sessionId) => {
+      const query = ctx.get('sessionQuery')
+      if (typeof query?.readSession !== 'function') throw new Error('DSH sessionQuery.readSession is unavailable')
+      return query.readSession(sessionId)
+    },
     ledgerFile: path.join(path.dirname(resolveReviewStateFile(config)), 'archive-ledger.json'),
     logger: ctx.logger,
   })

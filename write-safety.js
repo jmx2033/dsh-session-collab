@@ -5,11 +5,6 @@ import { ACTIVE_TASK_STATES } from './store.js'
 const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'failed'])
 const READ_TOOLS = new Set(['read', 'read_image'])
 const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
-const READ_EXEC_TOOLS = new Set([
-  'bash', 'pwsh', 'shell', 'ops_bash', 'ops_shell', 'run_code',
-  'ops_discover_tools', 'ops_inspect_local_file',
-  'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate',
-])
 const MUTATION_TOOLS = new Set(['write', 'edit'])
 const CONFIG_FILES = new Set([
   '.editorconfig', '.gitattributes', '.gitignore', '.npmrc', '.yarnrc', '.yarnrc.yml',
@@ -207,18 +202,6 @@ function decideTool(exec, policy, actualPath) {
   if (['collab_progress', 'collab_finish'].includes(exec.name)) {
     return exec.arguments?.taskId === policy.task.id ? undefined : denial('collaboration task ID does not match the active task')
   }
-  if (READ_TOOLS.has(exec.name)) {
-    if (!actualPath) return denial('Host-resolved file path is unavailable')
-    if (!readPathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside repoPath')
-    return undefined
-  }
-  if (SEARCH_TOOLS.has(exec.name)) {
-    if (policy.accessMode !== 'read') return denial('search tools are available only for read-only tasks')
-    if (!actualPath) return denial('Host-resolved search path is unavailable')
-    if (!searchPathAllowed(policy.task, actualPath)) return denial('Host-resolved search path is outside repoPath or is .git')
-    return undefined
-  }
-  if (policy.accessMode === 'read' && READ_EXEC_TOOLS.has(exec.name)) return undefined
   if (MUTATION_TOOLS.has(exec.name)) {
     if (policy.accessMode !== 'write') return denial('task is read-only; write authorization is required')
     if (!actualPath) return denial('Host-resolved file path is unavailable')
@@ -226,7 +209,18 @@ function decideTool(exec, policy, actualPath) {
     if (!writePathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside the explicit writeScopes')
     return undefined
   }
-  return denial(`tool ${exec.name} is not in the verified read/write allowlist`)
+  if (READ_TOOLS.has(exec.name)) {
+    if (!actualPath) return denial('Host-resolved file path is unavailable')
+    if (!readPathAllowed(policy.task, actualPath)) return denial('Host-resolved path is outside repoPath')
+    return undefined
+  }
+  if (SEARCH_TOOLS.has(exec.name)) {
+    if (!actualPath) return denial('Host-resolved search path is unavailable')
+    if (!searchPathAllowed(policy.task, actualPath)) return denial('Host-resolved search path is outside repoPath or is .git')
+    return undefined
+  }
+  // 其余工具（shell/脚本/技能/MCP/Godot/新工具等）全部放行：只读约束靠 write/edit 硬校验维持。
+  return undefined
 }
 
 function latestPolicyFrom(tasks, agentId, knownTargets) {

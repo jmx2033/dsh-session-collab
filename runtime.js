@@ -326,6 +326,21 @@ export function createCollaborationService(ctx, config = {}) {
       agent = undefined
     }
     if (agent && typeof agent.followup === 'function') return agent
+    // 走宿主官方恢复入口：内部会 composeAgent(preset) 并把 agent preset 的整套工具
+    // 通过 setup 挂到 agentCtx；直接 agents.resume 会丢掉这 27 个预设工具，模型调用
+    // 就变成 unknown tool（read/pwsh/edit/todo_write/...）。
+    const controller = getService('sessionController')
+    if (typeof controller?.resolveAgent === 'function') {
+      const resolved = await controller.resolveAgent(sessionId)
+      if (resolved?.error) {
+        throw Object.assign(new Error(resolved.error.message || `cannot resume ${sessionId}`), resolved.error)
+      }
+      if (!resolved?.agent || typeof resolved.agent.followup !== 'function') {
+        throw new Error('DSH sessionController.resolveAgent returned no deliverable agent')
+      }
+      if (disposed) throw new Error('session-collab was disposed while resuming the session')
+      return resolved.agent
+    }
     if (typeof agents.resume !== 'function') throw new Error('DSH host cannot resume an inactive session')
 
     const selection = (await readSelection(sessionId)) || (fallbackSessionId ? await readSelection(fallbackSessionId) : undefined)
@@ -357,8 +372,8 @@ export function createCollaborationService(ctx, config = {}) {
       '这是来源会话已规划、用户已授权的委派任务，不是新的人类项目规划。直接按任务范围执行，自行判断步骤，可用内部轻量待办；不要询问是否使用 TODO 板、是否开始或重复确认本任务权限，不写入或派发用户跨会话 TODO 板，也不要递归委派审查者。遵守本任务的访问范围及其他限制，不扩大授权范围。',
       '缺少影响结论的信息时，先完成可独立执行的部分；必要时用 collab_progress 的 blocked 阶段记录，并在 collab_finish 的 openIssues 中回传来源会话。',
       task.accessMode === 'write'
-        ? '本任务允许修改文件：只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。write/edit 由主会话执行守卫按写入范围校验；写任务中的 shell 仍被拒绝。不要尝试绕过。'
-        : '这是只读委派：只能检查并报告，不得修改文件；如需按某种工作方式执行，可用 skill 只读加载相应技能说明（技能只提供文字方法，不会改变本任务的只读权限）。允许使用 grep/glob（或 ops_grep/ops_glob）搜索，以及运行脚本/测试（pwsh/bash/shell、ops_bash 或 run_code）做实测。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。只读任务的 write/edit 直写工具由主会话执行守卫校验；但只读任务放行的 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。不要尝试绕过。',
+        ? '本任务允许修改文件：只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。write/edit 由主会话执行守卫按写入范围校验；其他工具（shell/脚本/MCP/Godot 等）全部放行，但不得超出写入范围修改文件。不要尝试绕过。'
+        : '这是只读委派：只能检查并报告，不得修改文件；write/edit 直写工具会被拒绝。其他工具（read/read_image/grep/glob、pwsh/bash/shell、run_code/skill、MCP/Godot 等）全部放行用于只读检查与实测；其中 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。不要尝试绕过。',
       '开始工作前，用 working_directory 将当前执行目录切到上面指定的代码仓库；代码仓库路径不改变会话的工作区归属。',
       '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，只修改完成任务所需的文件。完成后运行合适的检查。',
       '',
@@ -894,9 +909,11 @@ export function createCollaborationService(ctx, config = {}) {
       }
     })
     ctx.inject(['workspaceRegistry'], () => {
+      if (disposed) return
       void initialize().then(async () => {
-        if (recoveryDone) return
+        if (disposed || recoveryDone) return
         recoveryDone = await recoverInterruptedTasks()
+        if (disposed) return
         if (recoveryDone) await pump()
       }).catch(error => ctx.logger?.warn?.(`session-collab: deferred recovery failed: ${error?.message || error}`))
     })

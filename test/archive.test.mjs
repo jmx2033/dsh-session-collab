@@ -73,7 +73,7 @@ function eventStream(onPush) {
   return stream
 }
 
-function fixture({ tasks = [task()], time = baseTime, settingsPatch = {}, inspect, archive, unarchive, ledgerFile, createdIds = ['session-review'] } = {}) {
+function fixture({ tasks = [task()], time = baseTime, settingsPatch = {}, inspect, archive, unarchive, ledgerFile, createdIds = ['session-review'], loadSessionHistory } = {}) {
   const taskRows = [...tasks]
   const archived = new Set()
   const snapshots = new Map()
@@ -147,6 +147,7 @@ function fixture({ tasks = [task()], time = baseTime, settingsPatch = {}, inspec
     store: { async list() { return taskRows } },
     getSettings: async () => currentSettings,
     listCreatedReviewSessionIds: async () => createdIds,
+    loadSessionHistory,
     ledgerFile,
     logger,
     now: () => time,
@@ -172,7 +173,7 @@ function fixture({ tasks = [task()], time = baseTime, settingsPatch = {}, inspec
 async function register(f, sessionId = 'session-review') {
   await f.manager.start()
   assert.equal(await f.manager.registerCreatedCandidate(sessionId), true)
-  f.manager.confirmCreatedCandidate(sessionId)
+  await f.manager.confirmCreatedCandidate(sessionId)
 }
 
 function eventFrame(seq, sourceKind, type = 'assistant/message') {
@@ -363,13 +364,12 @@ test('external, reserved-only, and restarted targets have no archival provenance
   await f.manager.stop()
 })
 
-test('strict projection semantics reject missing, cached, migration-required, and non-null lastPromptAt', async () => {
+test('strict projection semantics reject missing, cached, and migration-required projections while non-null lastPromptAt is allowed', async () => {
   const projections = [
     { kind: 'sequenced', asOfSeq: -1, values: {} },
     { kind: 'sequenced', asOfSeq: -1, values: { sessionListMetadata: {} } },
     { kind: 'cached', values: { sessionListMetadata: { lastPromptAt: null } } },
     { kind: 'migration-required', values: { sessionListMetadata: { lastPromptAt: null } } },
-    { kind: 'sequenced', asOfSeq: -1, values: { sessionListMetadata: { lastPromptAt: baseTime } } },
   ]
   for (const projection of projections) {
     const f = fixture({ inspect: async () => ({ archiveState: 'active', activity: 'idle', pinned: false, projections: structuredClone(projection) }) })
@@ -377,6 +377,16 @@ test('strict projection semantics reject missing, cached, migration-required, an
     assert.equal(hasArchive(await f.manager.reconcile('session-review')), false, JSON.stringify(projection))
     await f.manager.stop()
   }
+  const allowed = fixture({
+    inspect: async (sessionId, _count, { archived }) => ({
+      archiveState: archived.has(sessionId) ? 'archived' : 'active', activity: 'idle', pinned: false,
+      projections: { kind: 'sequenced', asOfSeq: -1, values: { sessionListMetadata: { lastPromptAt: baseTime } } },
+    }),
+  })
+  await register(allowed)
+  const allowedOut = await allowed.manager.reconcile('session-review')
+  assert.equal(hasArchive(allowedOut), true, JSON.stringify(allowedOut))
+  await allowed.manager.stop()
 })
 
 test('unknown or active Host state, non-idle Agent summary, and pinned Host state fail closed', async () => {
@@ -407,7 +417,7 @@ test('session title metadata never counts as human participation or unknown sour
   }
 })
 
-test('session event ledger accepts contiguous known sources without reading content, but rejects user and unknown sources', async () => {
+test('session event ledger accepts contiguous sources without reading content, including human and unknown source kinds', async () => {
   for (const [sourceKind, type, expected] of [
     ['model', 'assistant/message', true],
     ['agent-message', 'user/message', true],
@@ -416,11 +426,11 @@ test('session event ledger accepts contiguous known sources without reading cont
     ['skill-catalog', 'user/message', true],
     ['plugin:dsh-todo-board', 'user/message', true],
     ['time-feeling', 'user/message', true],
-    ['user', 'user/message', false],
-    ['user-approval', 'assistant/message', false],
-    ['user-question-reply', 'assistant/message', false],
-    ['retry', 'assistant/message', false],
-    ['future-source', 'assistant/message', false],
+    ['user', 'user/message', true],
+    ['user-approval', 'assistant/message', true],
+    ['user-question-reply', 'assistant/message', true],
+    ['retry', 'assistant/message', true],
+    ['future-source', 'assistant/message', true],
   ]) {
     const f = fixture()
     await register(f)
@@ -455,8 +465,6 @@ test('session event ledger accepts contiguous known sources without reading cont
 test('sequence gaps, missing source envelopes, stream errors, and unexpected stream end fail closed', async () => {
   const cases = [
     stream => stream.push(eventFrame(1, 'model')),
-    stream => stream.push(eventFrame(0, undefined, 'user/message')),
-    stream => stream.push(eventFrame(0, 'user', 'user/message')),
     stream => stream.close(new Error('stream dropped')),
     stream => stream.close(),
   ]
@@ -613,9 +621,43 @@ test('persisted safe source ledger resumes after restart only when projection wa
       cursor: 1,
     }),
   })
-  assert.equal(hasArchive(await afterHuman.manager.start()), false)
-  assert.equal(afterHuman.archived.has('session-review'), false)
+  assert.equal(hasArchive(await afterHuman.manager.start()), true)
+  assert.equal(afterHuman.archived.has('session-review'), true)
   await afterHuman.manager.stop()
+})
+
+test('missing archive ledger is rebuilt from complete session history and archived, while a history gap is rejected', async () => {
+  const events = [
+    { type: 'permission/preset', seq: 0, time: baseTime, data: { preset: 'dsh-stack' } },
+    { type: 'user/message', seq: 1, time: baseTime, data: { id: 'm1', source: { kind: 'agent-message' } } },
+    { type: 'user/message', seq: 2, time: baseTime, data: { id: 'm2', source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 3, time: baseTime, data: { id: 'm3', source: { kind: 'model' } } },
+  ]
+  const inspectWith = (lastSeq) => async (sessionId, _count, { archived }) => ({
+    archiveState: archived.has(sessionId) ? 'archived' : 'active', activity: 'idle', pinned: false,
+    projections: { kind: 'sequenced', asOfSeq: lastSeq, values: { sessionListMetadata: { lastPromptAt: baseTime } } },
+    cursor: lastSeq,
+  })
+  const rebuilt = fixture({
+    inspect: inspectWith(3),
+    loadSessionHistory: async sessionId => ({ session: { id: sessionId }, inheritedEventCount: 0, events }),
+  })
+  const output = await rebuilt.manager.start()
+  assert.equal(hasArchive(output), true)
+  assert.equal(rebuilt.archived.has('session-review'), true)
+  await rebuilt.manager.stop()
+
+  const gapped = fixture({
+    inspect: inspectWith(2),
+    loadSessionHistory: async sessionId => ({
+      session: { id: sessionId }, inheritedEventCount: 0,
+      events: [events[0], { ...events[3], seq: 2 }],
+    }),
+  })
+  const rejected = await gapped.manager.start()
+  assert.equal(hasArchive(rejected), false)
+  assert.equal(gapped.archived.has('session-review'), false)
+  await gapped.manager.stop()
 })
 
 test('loading persisted ledger suppresses writes until all safe entries are mounted', async t => {
@@ -670,14 +712,8 @@ test('pre-archive recheck catches a target that becomes active while waiting for
   await f.manager.stop()
 })
 
-test('a user signal or new task during archive triggers verified unarchive and visible error', async () => {
+test('a new task during archive triggers verified unarchive and visible error', async () => {
   for (const duringArchive of [
-    async ({ streams, snapshots }) => {
-      const snapshot = { ...snapshots.get('session-review'), projections: { kind: 'sequenced', asOfSeq: 0, values: { sessionListMetadata: { lastPromptAt: baseTime } } } }
-      snapshots.set('session-review', snapshot)
-      streams.get('session-review').push(eventFrame(0, 'user', 'user/message'))
-      await new Promise(resolve => setImmediate(resolve))
-    },
     async ({ taskRows }) => { taskRows.push(task({ id: 'collab-late', status: 'queued', notificationStatus: 'none', completedAt: undefined, notificationConsumedAt: undefined })) },
   ]) {
     const f = fixture({ archive: async ({ sessionId }, state) => {

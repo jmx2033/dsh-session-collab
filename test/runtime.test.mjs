@@ -483,6 +483,30 @@ test('restart auto-requeues a read-only delivery-unknown task and redelivers it 
   assert.equal(messages.get('session-worker').length, 2)
 })
 
+test('acquireAgent resumes through sessionController.resolveAgent so preset tools are composed', async t => {
+  const { service, messages, repo, requesterExec, ctx } = await setup(t)
+  const resolved = []
+  const controller = {
+    async resolveAgent(id) {
+      resolved.push(id)
+      messages.set(id, [])
+      return {
+        agent: {
+          id,
+          ctx: { tools: { guard() { return () => {} } } },
+          followup(message) { messages.get(id).push(message) },
+        },
+      }
+    },
+  }
+  const originalGet = ctx.get.bind(ctx)
+  ctx.get = key => key === 'sessionController' ? controller : originalGet(key)
+  const first = await service.tools.delegate(delegateArgs(repo, 'resume with the preset toolset'), requesterExec)
+  assert.equal(first.status, 'dispatched')
+  assert.deepEqual(resolved, ['session-worker'])
+  assert.equal(messages.get('session-worker')?.length, 1)
+})
+
 test('deferred recovery runs after workspaceRegistry becomes available following cold start', async t => {
   const { service, repo, stateFile, ctx, activateWorkspaceRegistry, warnings } = await setup(t, 2, { deferWorkspaceRegistry: true })
   await service.ready

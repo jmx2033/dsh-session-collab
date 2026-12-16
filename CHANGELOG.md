@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.0.7] - 2026-12-16
+
+- 同砚恢复会话改走宿主官方 `sessionController.resolveAgent`（内部 `composeAgent(preset).setup` 挂载 preset 全套工具）；修复暂停/重载后被同砚唤醒的会话只剩 109 个全局工具、`pwsh`/`read`/`edit`/`grep`/`todo_write`/`skill` 等 27 个预设核心工具缺失报 `unknown tool "..."` 的问题。已释放的旧插件实例不再响应延迟的 `workspaceRegistry` 注入回调。
+- `write-safety` 去除工具名白名单，只保留 `write`/`edit` 的只读禁止与 `writeScopes` 校验，以及 `read`/`grep`/`glob` 等的 `repoPath` 路径边界；shell/PTC/技能/MCP/Godot 及其他任意工具全部放行。
+- 自动归档放宽：同砚创建的审查会话即使用户发过消息（`继续` 等，`lastPromptAt` 非空 / `ledger.user`）也照常归档；不再因未知/自定义来源类型把 ledger 判为 unknown；支持重启后从 `sessionQuery.readSession` 的完整事件历史重建缺失 ledger（seq 连续 + 消息封套完整 + cursor 对齐）。
+
 ## [1.0.6] - 2026-12-16
 
 - 冷启动时 `workspaceRegistry` 尚未就绪会让 `recoverInterruptedTasks` 提前返回且不再重试，导致重启前中断的只读任务永久停在 `delivery-unknown`。现在记录恢复是否完成，并在 `workspaceRegistry` 注入就绪后自动补跑一次恢复与派发。

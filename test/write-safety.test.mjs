@@ -150,12 +150,12 @@ test('official ToolsService pipeline allows only scoped reads and scoped writes'
   assert.equal(worker.calls.length, 0, 'prepare denial must happen before any tool body is dispatched')
 })
 
-test('official ToolsService pipeline allows read-only scripts/search but rejects writes and unknown tools', async t => {
+test('official ToolsService pipeline keeps only write constraints and repo path checks while allowing every other tool', async t => {
   const readOnly = activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })
   const worker = await setup(t, [readOnly])
-  for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate']) {
-    const prepared = await worker.prepare(name, { command: 'echo safe', pattern: 'x', path: '.' })
-    assert.equal(prepared.kind, 'dispatch', `${name} should be allowed for read-only empirical checks`)
+  for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate', 'node', 'exec', 'unknown_tool', 'read_mcp_resource', 'mcp__godot__get_project_info']) {
+    const prepared = await worker.prepare(name, { command: 'echo safe', pattern: 'x', path: '.', file_path: 'src/input.js' })
+    assert.equal(prepared.kind, 'dispatch', `${name} should be allowed`)
   }
   for (const name of ['grep', 'glob', 'ops_grep', 'ops_glob']) {
     const outside = await worker.prepare(name, { pattern: 'x', path: '../outside' })
@@ -164,22 +164,24 @@ test('official ToolsService pipeline allows read-only scripts/search but rejects
     const hidden = await worker.prepare(name, { pattern: 'x', path: '.git' })
     assert.equal(hidden.kind, 'post-result', `${name} must not read .git`)
   }
+  const readOutside = await worker.prepare('read', { file_path: '../outside.js' })
+  assert.equal(readOutside.kind, 'post-result')
+  assert.match(readOutside.result.error.message, /outside repoPath/)
   const ptc = await worker.prepare('run_code', { command: 'echo safe' })
   assert.doesNotMatch(ptc.result?.error?.message || '', /session-collab write safety/i, 'PTC must not be denied by the write guard')
   const deniedWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
   assert.equal(deniedWrite.kind, 'post-result')
   assert.equal(deniedWrite.result.isError, true)
-  for (const name of ['node', 'exec', 'unknown_tool']) {
-    const prepared = await worker.prepare(name, { command: 'echo unsafe' })
-    assert.equal(prepared.kind, 'post-result', `${name} must remain denied`)
-    assert.equal(prepared.result.isError, true)
-  }
+  assert.match(deniedWrite.result.error.message, /read-only/)
 
   worker.setTasks([activeTask(path.resolve('.write-safety-fixture'))])
-  const blockedWriteShell = await worker.prepare('bash', { command: 'echo unsafe' })
-  assert.equal(blockedWriteShell.kind, 'post-result', 'write tasks must not gain arbitrary shell access')
-  assert.equal(blockedWriteShell.result.isError, true)
-  assert.equal(worker.calls.length, 0)
+  const allowedWriteShell = await worker.prepare('bash', { command: 'echo allowed' })
+  assert.equal(allowedWriteShell.kind, 'dispatch', 'write tasks allow shell now')
+  const allowedWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(allowedWrite.kind, 'dispatch')
+  const outsideWrite = await worker.prepare('edit', { file_path: '../outside.js', old_string: 'a', new_string: 'b' })
+  assert.equal(outsideWrite.kind, 'post-result')
+  assert.equal(outsideWrite.result.isError, true)
 })
 
 test('fallback metadata on a generic task does not downgrade write access to read-only', async t => {

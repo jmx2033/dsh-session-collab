@@ -100,10 +100,8 @@ function projectionReason(snapshot, ledger) {
     && (!Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < -1)) return 'event-watermark-unknown'
   const metadata = projection.values?.sessionListMetadata
   if (!metadata || typeof metadata !== 'object' || !Object.hasOwn(metadata, 'lastPromptAt')) return 'last-prompt-unknown'
-  if (metadata.lastPromptAt !== null) return 'user-prompt-present'
   if (!ledger?.ready || !ledger.confirmed || !ledger.streamOpen) return 'source-ledger-incomplete'
   if (ledger.unknown) return 'source-ledger-unknown'
-  if (ledger.user) return 'user-participated'
   if (ledger.lastSeq < projection.asOfSeq) return 'event-watermark-lag'
   if (snapshot && Object.hasOwn(snapshot, 'cursor') && ledger.lastSeq < snapshot.cursor) return 'event-watermark-lag'
   return undefined
@@ -161,6 +159,7 @@ export function createReviewArchiver({
   store,
   getSettings,
   listCreatedReviewSessionIds,
+  loadSessionHistory,
   ledgerFile,
   logger,
   now = Date.now,
@@ -228,7 +227,7 @@ export function createReviewArchiver({
   function snapshotLedger() {
     const records = {}
     for (const [sessionId, record] of ledger) {
-      if (!record || !record.ready || !record.confirmed || record.unknown || record.user
+      if (!record || !record.ready || !record.confirmed || record.unknown
         || !Number.isSafeInteger(record.lastSeq) || record.lastSeq < -1) continue
       records[sessionId] = { lastSeq: record.lastSeq }
     }
@@ -360,26 +359,16 @@ export function createReviewArchiver({
     if (typeof type !== 'string' || !type) {
       markLedgerUnknown(sessionId, record, 'event type metadata missing')
     } else if (type === 'user/message') {
-      if (typeof sourceKind !== 'string' || !sourceKind) {
-        markLedgerUnknown(sessionId, record, 'user message source metadata missing')
-      } else if (!SOURCE_KINDS.has(sourceKind)) {
-        markLedgerUnknown(sessionId, record, 'unknown event source kind')
-      } else if (HUMAN_SOURCE_KINDS.has(sourceKind)) {
-        record.user = true
-      }
+      if (HUMAN_SOURCE_KINDS.has(sourceKind)) record.user = true
       if (typeof messageId !== 'string' || !messageId) {
         markLedgerUnknown(sessionId, record, 'user message envelope incomplete')
       }
-    } else if (type !== 'session/title' && sourceKind !== undefined) {
-      if (typeof sourceKind !== 'string' || !sourceKind || !SOURCE_KINDS.has(sourceKind)) {
-        markLedgerUnknown(sessionId, record, 'unknown event source kind')
-      } else if (HUMAN_SOURCE_KINDS.has(sourceKind)) {
-        record.user = true
-      }
+    } else if (type !== 'session/title' && HUMAN_SOURCE_KINDS.has(sourceKind)) {
+      record.user = true
     }
     wakeAfterEvent(sessionId, record)
     schedulePersist()
-    return !record.unknown && !record.user
+    return !record.unknown
   }
 
   async function consumeEvents(sessionId, record, iterator) {
@@ -396,6 +385,8 @@ export function createReviewArchiver({
           continue
         }
         const event = frame.event
+        // 历史重建：订阅可能先于历史读取开始，流里会重复送来历史已覆盖的 seq。
+        if (record.skipSeen && Number.isSafeInteger(event.seq) && event.seq <= record.lastSeq) continue
         const data = event.data
         observeSessionEvent({
           sessionId,
@@ -485,6 +476,82 @@ export function createReviewArchiver({
     return true
   }
 
+  function readHistorySummary(history, sessionId) {
+    if (!history || typeof history !== 'object' || history.session?.id !== sessionId) {
+      throw new Error('session history identity mismatch')
+    }
+    if (history.inheritedEventCount !== undefined && history.inheritedEventCount !== 0) {
+      throw new Error('session history is incomplete')
+    }
+    if (!Array.isArray(history.events)) throw new Error('session history events are unavailable')
+    let lastSeq = -1
+    let human = false
+    for (const event of history.events) {
+      if (!event || typeof event !== 'object' || typeof event.type !== 'string' || !event.type) {
+        throw new Error('session history event is invalid')
+      }
+      if (!Number.isSafeInteger(event.seq) || event.seq !== lastSeq + 1) {
+        throw new Error('session history sequence is not contiguous')
+      }
+      const data = event.data && typeof event.data === 'object' ? event.data : {}
+      if (event.type === 'user/message') {
+        if (HUMAN_SOURCE_KINDS.has(data.source?.kind)) human = true
+        if (typeof data.id !== 'string' || !data.id) throw new Error('session history message envelope is incomplete')
+      } else if (event.type !== 'session/title' && HUMAN_SOURCE_KINDS.has(data.source?.kind)) {
+        human = true
+      }
+      lastSeq = event.seq
+    }
+    return { lastSeq, human }
+  }
+
+  // 重启/插件重载后磁盘 ledger 可能丢失（旧版本不持久化有人类参与的记录）。
+  // 用宿主 sessionQuery 的完整事件历史重建：seq 必须从 0 连续、结构与消息封套完整，
+  // 订阅实时流后确认快照 cursor 与历史末尾一致才登记为安全 ledger。
+  async function reseedLedgerFromHistory(sessionId) {
+    if (typeof loadSessionHistory !== 'function' || !started || stopped || ledger.has(sessionId)) return false
+    const record = {
+      ready: false, confirmed: false, streamOpen: false, unknown: true, user: false,
+      lastSeq: -1, discarded: false, abortController: new AbortController(), pump: undefined, skipSeen: true,
+    }
+    ledger.set(sessionId, record)
+    let iterator
+    try {
+      const stream = await adapter.observeEvent({ address: { kind: 'session', sessionId } }, record.abortController.signal)
+      if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') throw new TypeError('observeEvent did not return an async iterable')
+      iterator = stream[Symbol.asyncIterator]()
+      const first = await iterator.next()
+      if (first.done || first.value?.type !== 'ready') throw new Error('observeEvent did not confirm listener readiness')
+      let verified
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const snapshot = await adapter.inspectSession(sessionId)
+        const summary = readHistorySummary(await loadSessionHistory(sessionId), sessionId)
+        if (Number.isSafeInteger(snapshot?.cursor) && snapshot.cursor === summary.lastSeq) {
+          verified = summary
+          break
+        }
+      }
+      if (!verified) throw new Error('session history watermark could not be stabilized')
+      record.ready = true
+      record.confirmed = true
+      record.streamOpen = true
+      record.unknown = false
+      record.user = verified.human
+      record.lastSeq = verified.lastSeq
+      record.pump = consumeEvents(sessionId, record, iterator)
+      iterator = undefined
+      schedulePersist()
+      return true
+    } catch (error) {
+      record.discarded = true
+      record.abortController.abort()
+      if (ledger.get(sessionId) === record) ledger.delete(sessionId)
+      try { await iterator?.return?.() } catch {}
+      logError(sessionId, error)
+      return false
+    }
+  }
+
   async function readSettings() {
     return validateSettings(await getSettings())
   }
@@ -498,7 +565,12 @@ export function createReviewArchiver({
   async function assess(sessionId, { postArchive = false } = {}) {
     const settings = await readSettings()
     if (!settings.autoArchiveEnabled) return { reason: 'auto-archive-disabled', settings }
-    const record = ledger.get(sessionId)
+    let record = ledger.get(sessionId)
+    if (!record && !postArchive) {
+      const createdForReseed = await readCreatedIds()
+      if (createdForReseed.has(sessionId)) await reseedLedgerFromHistory(sessionId)
+      record = ledger.get(sessionId)
+    }
     if (!record || !record.ready || !record.confirmed || record.discarded) return { reason: 'source-ledger-unavailable', settings }
     const [tasks, createdIds] = await Promise.all([store.list(), readCreatedIds()])
     if (!createdIds.has(sessionId)) return { reason: 'creation-provenance-unknown', settings }
