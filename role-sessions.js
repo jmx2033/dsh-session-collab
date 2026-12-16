@@ -436,6 +436,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
       const activation = await activateRoleAgent(ctx, {
         sessionId: existing.sessionId, workspaceId: existing.workspaceId, workspace: existing.workspace,
         effectivePreset, snapshot: existing.config,
+        verifyLocation: Boolean(inputSessionId),
       })
       existing.updatedAt = new Date().toISOString()
       await writeState(stateFile, state)
@@ -499,6 +500,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
       const activation = await activateRoleAgent(ctx, {
         sessionId: record.sessionId, workspaceId: record.workspaceId, workspace: record.workspace,
         effectivePreset: record.effectivePreset, snapshot: record.config,
+        verifyLocation: Boolean(inputSessionId),
       })
       record.updatedAt = new Date().toISOString()
       await writeState(stateFile, state)

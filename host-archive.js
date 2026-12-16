@@ -88,12 +88,15 @@ export function createHostArchiveAdapter(ctx) {
       } catch {
         agent = undefined
       }
-      archiveState = archived ? 'archived' : 'active'
-      if (agent) {
+      if (archived) {
+        archiveState = 'archived'
+      } else if (agent) {
+        archiveState = 'active'
         if (agent.status === 'idle') activity = 'idle'
-        else if (typeof agent.status === 'string' && agent.status) activity = 'active'
-      } else if (!archived) {
-        activity = 'idle'
+        else if (agent.status === 'running') activity = 'active'
+      } else {
+        archiveState = 'unknown'
+        activity = 'unknown'
       }
     } else {
       archiveState = archived ? 'archived' : 'unknown'

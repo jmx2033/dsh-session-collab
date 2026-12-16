@@ -100,6 +100,7 @@ test('host archive adapter falls back to targeted state and live agent when the 
     get(sessionId) {
       if (sessionId === 'session-live-idle') return { status: 'idle' }
       if (sessionId === 'session-live-busy') return { status: 'running' }
+      if (sessionId === 'session-live-unknown') return { status: 'starting' }
       return undefined
     },
   }
@@ -111,8 +112,19 @@ test('host archive adapter falls back to targeted state and live agent when the 
     projections: { kind: 'sequenced', asOfSeq: 4, values: { sessionListMetadata: { lastPromptAt: null } } },
     cursor: 4,
   })
-  assert.equal((await f.adapter.inspectSession('session-live-busy')).activity, 'active')
-  assert.equal((await f.adapter.inspectSession('session-cold')).activity, 'idle')
+  assert.deepEqual(await f.adapter.inspectSession('session-live-busy'), {
+    archiveState: 'active',
+    activity: 'active',
+    pinned: false,
+    projections: { kind: 'sequenced', asOfSeq: 4, values: { sessionListMetadata: { lastPromptAt: null } } },
+    cursor: 4,
+  })
+  assert.equal((await f.adapter.inspectSession('session-live-unknown')).activity, 'unknown')
+  for (const sessionId of ['session-cold', 'session-missing']) {
+    const cold = await f.adapter.inspectSession(sessionId)
+    assert.equal(cold.archiveState, 'unknown', sessionId)
+    assert.equal(cold.activity, 'unknown', sessionId)
+  }
   f.archived.push('session-live-idle')
   assert.equal((await f.adapter.inspectSession('session-live-idle')).archiveState, 'archived')
 

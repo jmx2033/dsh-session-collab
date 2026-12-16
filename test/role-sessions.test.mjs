@@ -340,6 +340,44 @@ test('explicit sessionId reuse verifies the real workspace/cwd against the norma
   assert.equal(await f.roleSessions.get('bad-unknown'), null)
 })
 
+test('explicit sessionId on a bound role verifies workspace/cwd before config or model changes', async (t) => {
+  const f = await fixture(t)
+  const initialConfig = f.snapshot({ accessMode: 'read', writeScopes: [] })
+  const initial = await f.roleSessions.ensure({ roleId: 'ops', config: initialConfig })
+  const sessionId = initial.sessionId
+  const recordBefore = await f.roleSessions.get('ops')
+  const selectCount = f.selectCalls.length
+  f.live.get(sessionId).session.header.cwd = f.otherRepo
+
+  await assert.rejects(
+    () => f.roleSessions.ensure({ roleId: 'ops', sessionId, config: initialConfig }),
+    /does not match repoPath/,
+  )
+  await assert.rejects(
+    () => f.roleSessions.ensure({
+      roleId: 'ops', sessionId,
+      config: f.snapshot({ accessMode: 'read', writeScopes: [], systemPrompt: 'changed while moved' }),
+    }),
+    /does not match repoPath/,
+  )
+  const afterRejects = await f.roleSessions.get('ops')
+  assert.equal(afterRejects.configVersion, recordBefore.configVersion)
+  assert.equal(afterRejects.configFingerprint, recordBefore.configFingerprint)
+  assert.equal(afterRejects.config.systemPrompt, recordBefore.config.systemPrompt)
+  assert.equal(f.selectCalls.length, selectCount, 'location check fails before model selection')
+
+  await assert.rejects(() => f.roleSessions.restore({ roleId: 'ops', sessionId }), /does not match repoPath/)
+  assert.equal(f.createCalls.length, 1)
+
+  f.live.get(sessionId).session.header.cwd = f.repo
+  const restored = await f.roleSessions.restore({ roleId: 'ops', sessionId })
+  assert.equal(restored.sessionId, sessionId)
+  assert.equal(restored.restored, true)
+  const verified = await f.roleSessions.ensure({ roleId: 'ops', sessionId, config: initialConfig })
+  assert.equal(verified.sessionId, sessionId)
+  assert.equal(verified.configVersion, 1)
+})
+
 test('preset falls back to standard, adoption verifies preset, and invalid snapshots are rejected', async (t) => {
   const f = await fixture(t)
   f.availablePresets.delete('dsh-stack')
