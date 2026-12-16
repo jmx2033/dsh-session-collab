@@ -59,8 +59,8 @@ async function call(channel,endpoint,payload){
 
  }
  if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task||task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);const pinned=payload.action==='pin';settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
- if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,version:'1.0.5'})};
- if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,version:'1.0.5'})}};
+ if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,version:'1.0.6'})};
+ if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,version:'1.0.6'})}};
  if(endpoint==='review/create'){
    const prior=control.reviewLedger[payload.requestId];if(prior){if(JSON.stringify(prior.payload)!==JSON.stringify(payload))return {ok:false,error:{message:'样本：同一requestId载荷不一致'}};return {ok:true,value:clone(prior.receipt)}};
     const created={id:'sample-created-'+(++reviewSequence),title:'样本 · 跨工作区新建委托 '+reviewSequence,requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:'queued',task:payload.task,acceptance:payload.acceptance,repoPath:payload.repoPath,createdAt:'2026-12-14T14:10:00+08:00',updatedAt:'2026-12-14T14:10:00+08:00'};
@@ -426,7 +426,7 @@ try {
    await wait(`!!document.querySelector('.ty-layout')`)
    await click('协作设置')
    await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
-   await check('settings page displays the release version', `document.querySelector('.ty-settings')?.innerText.includes('同砚 v1.0.5')`)
+   await check('settings page displays the release version', `document.querySelector('.ty-settings')?.innerText.includes('同砚 v1.0.6')`)
    await fillProduct('[name="temporaryArchiveMinutes"]','-1')
    await evaluate(`fixture.invalidSaveCalls=fixture.calls.filter(c=>c.endpoint==='settings/update').length;document.querySelector('form').requestSubmit()`)
    await check('native settings form blocks an invalid archive timeout without sending RPC',`!document.querySelector('[name="temporaryArchiveMinutes"]').validity.valid&&fixture.calls.filter(c=>c.endpoint==='settings/update').length===fixture.invalidSaveCalls`)

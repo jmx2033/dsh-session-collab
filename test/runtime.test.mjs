@@ -5,8 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { apply, inject } from '../index.js'
 
-async function setup(t, maxConcurrent = 2) {
+async function setup(t, maxConcurrent = 2, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-runtime-'))
+  let registryReady = options.deferWorkspaceRegistry !== true
+  const pendingRegistryInject = []
   const repo = path.join(root, 'repo')
   await mkdir(repo)
   await mkdir(path.join(repo, '.git'))
@@ -57,9 +59,15 @@ async function setup(t, maxConcurrent = 2) {
     tools: { register(definition) { tools.set(definition.name, definition) } },
     get(key) {
       return key === 'agents' ? agents : key === 'sessionQuery' ? query
-        : key === 'workspaceRegistry' ? { archivedSessionIds } : undefined
+        : key === 'workspaceRegistry' ? (registryReady ? { archivedSessionIds } : undefined) : undefined
     },
-    inject(keys, callback) { if (keys.includes('sessionQuery')) callback({ sessionQuery: query }) },
+    inject(keys, callback) {
+      if (keys.includes('sessionQuery')) callback({ sessionQuery: query })
+      if (keys.includes('workspaceRegistry')) {
+        if (registryReady) callback({ workspaceRegistry: { archivedSessionIds } })
+        else pendingRegistryInject.push(callback)
+      }
+    },
     effect(register) { pluginCleanup = register() },
     logger: { warn(message) { warnings.push(message) }, error() {} },
     on(name, listener) { const set = listeners.get(name) || new Set(); listeners.set(name, set); set.add(listener); return () => set.delete(listener) },
@@ -82,7 +90,13 @@ async function setup(t, maxConcurrent = 2) {
   })
   const requesterExec = { agent: { id: 'session-requester', session: { header: { cwd: repo } } } }
   const targetExec = { agent: { id: 'session-worker', session: { header: { cwd: repo } } } }
-  return { service, tools, routes, messages, live, resumes, repo, requesterExec, targetExec, agents, query, emit, listeners, ctx, stateFile, guardedAgents, writeSafetyInstaller, warnings }
+  return {
+    service, tools, routes, messages, live, resumes, repo, requesterExec, targetExec, agents, query, emit, listeners, ctx, stateFile, guardedAgents, writeSafetyInstaller, warnings,
+    activateWorkspaceRegistry() {
+      registryReady = true
+      for (const callback of pendingRegistryInject.splice(0)) callback({ workspaceRegistry: { archivedSessionIds } })
+    },
+  }
 }
 
 const delegateArgs = (repoPath, task, requestId) => ({
@@ -467,6 +481,30 @@ test('restart auto-requeues a read-only delivery-unknown task and redelivers it 
   assert.ok(task.autoRecoveredAt)
   assert.equal(task.deliveryError, undefined)
   assert.equal(messages.get('session-worker').length, 2)
+})
+
+test('deferred recovery runs after workspaceRegistry becomes available following cold start', async t => {
+  const { service, repo, stateFile, ctx, activateWorkspaceRegistry, warnings } = await setup(t, 2, { deferWorkspaceRegistry: true })
+  await service.ready
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'interrupted while registry was absent', acceptance: 'recover when registry appears',
+    accessMode: 'read', writeScopes: [],
+  })
+  await service.store.update(created.task.id, { status: 'delivery-unknown', deliveryError: 'interrupted' })
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 2 } })
+  await restarted.ready
+  let task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  activateWorkspaceRegistry()
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    task = await restarted.getTask(created.task.id)
+    if (task.status !== 'delivery-unknown') break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.notEqual(task.status, 'delivery-unknown', `warnings: ${JSON.stringify(warnings)}`)
+  await restarted.dispose()
 })
 
 test('legacy fallback-only review metadata resumes as a generic deliverable without a review route', async t => {

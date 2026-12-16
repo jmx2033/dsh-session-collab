@@ -237,7 +237,7 @@ export function createCollaborationService(ctx, config = {}) {
 
   async function recoverInterruptedTasks() {
     const registry = getService('workspaceRegistry')
-    if (!registry || !Array.isArray(registry.archivedSessionIds)) return
+    if (!registry || !Array.isArray(registry.archivedSessionIds)) return false
     const archived = new Set(registry.archivedSessionIds)
     const tasks = await store.list()
     for (const task of tasks) {
@@ -276,8 +276,10 @@ export function createCollaborationService(ctx, config = {}) {
         ctx.logger?.warn?.(`session-collab: could not auto-requeue task ${task.id}: ${error?.message || error}`)
       }
     }
+    return true
   }
 
+  let recoveryDone = false
   const initialize = () => {
     if (!initPromise) {
       initPromise = (async () => {
@@ -297,7 +299,7 @@ export function createCollaborationService(ctx, config = {}) {
             await store.update(task.id, { repositoryKey: repoKey(task.repoPath) })
           }
         }
-        await recoverInterruptedTasks()
+        recoveryDone = await recoverInterruptedTasks()
         return store.list()
       })()
     }
@@ -890,6 +892,13 @@ export function createCollaborationService(ctx, config = {}) {
       return () => {
         if (injectedQuery === scoped.sessionQuery) injectedQuery = undefined
       }
+    })
+    ctx.inject(['workspaceRegistry'], () => {
+      void initialize().then(async () => {
+        if (recoveryDone) return
+        recoveryDone = await recoverInterruptedTasks()
+        if (recoveryDone) await pump()
+      }).catch(error => ctx.logger?.warn?.(`session-collab: deferred recovery failed: ${error?.message || error}`))
     })
   }
 

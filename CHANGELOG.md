@@ -1,5 +1,9 @@
 # 更新日志
 
+## [1.0.6] - 2026-12-16
+
+- 冷启动时 `workspaceRegistry` 尚未就绪会让 `recoverInterruptedTasks` 提前返回且不再重试，导致重启前中断的只读任务永久停在 `delivery-unknown`。现在记录恢复是否完成，并在 `workspaceRegistry` 注入就绪后自动补跑一次恢复与派发。
+
 ## [1.0.5] - 2026-12-16
 
 - 写安全守卫监听器改挂在宿主 root 上下文（而非会被 HMR 卸载释放的插件 ctx），并在守卫中缓存每个目标最近策略：插件卸载等待目标静默的 30 秒窗口里旧守卫仍能正常工作，不再出现旧监听器被移除、所有工具以 `task state is unknown; execution is denied` 被拒的问题。
