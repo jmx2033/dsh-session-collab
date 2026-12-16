@@ -55,14 +55,18 @@ export function createHostArchiveAdapter(ctx) {
     const pinnedIds = stringArray(registry.pinnedSessionIds, 'workspaceRegistry.pinnedSessionIds')
     const sessions = sessionController()
     const effectiveSignal = signal ?? new AbortController().signal
-    const list = await requireMethod(sessions, 'list', 'sessionController').call(sessions, {}, effectiveSignal)
-    if (!list || !Array.isArray(list.items)) throw new TypeError('sessionController.list returned an invalid result')
-    const summaries = list.items.filter(item => item?.sessionId === sessionId)
-    const summary = summaries.length === 1 ? summaries[0] : undefined
-    const archiveState = archivedIds.includes(sessionId) ? 'archived' : summary ? 'active' : 'unknown'
-    let activity = 'unknown'
-    if (summary?.running === false && typeof summary.agentAvailable === 'boolean') activity = 'idle'
-    else if (summary?.running === true) activity = 'active'
+    let summary
+    let sessionListConflict = false
+    try {
+      const list = await requireMethod(sessions, 'list', 'sessionController').call(sessions, {}, effectiveSignal)
+      if (!list || !Array.isArray(list.items)) throw new TypeError('sessionController.list returned an invalid result')
+      const summaries = list.items.filter(item => item?.sessionId === sessionId)
+      summary = summaries.length === 1 ? summaries[0] : undefined
+    } catch (error) {
+      if (error?.code !== 'SESSION_QUERY_SOURCE_CONFLICT') throw error
+      sessionListConflict = true
+    }
+    const archived = archivedIds.includes(sessionId)
     let projections = null
     if (typeof sessions.projections === 'function') {
       projections = projectProjection(await requireMethod(sessions, 'projections', 'sessionController').call(sessions, { sessionId }, effectiveSignal))
@@ -70,6 +74,29 @@ export function createHostArchiveAdapter(ctx) {
     const state = await requireMethod(sessions, 'state', 'sessionController').call(sessions, { sessionId }, effectiveSignal)
     if (!state || !Number.isSafeInteger(state.cursor) || state.cursor < -1) {
       throw new TypeError('sessionController.state returned an invalid event cursor')
+    }
+    let archiveState
+    let activity = 'unknown'
+    if (summary) {
+      archiveState = archived ? 'archived' : 'active'
+      if (summary.running === false && typeof summary.agentAvailable === 'boolean') activity = 'idle'
+      else if (summary.running === true) activity = 'active'
+    } else if (sessionListConflict) {
+      let agent
+      try {
+        agent = getService(ctx, 'agents')?.get?.(sessionId)
+      } catch {
+        agent = undefined
+      }
+      archiveState = archived ? 'archived' : 'active'
+      if (agent) {
+        if (agent.status === 'idle') activity = 'idle'
+        else if (typeof agent.status === 'string' && agent.status) activity = 'active'
+      } else if (!archived) {
+        activity = 'idle'
+      }
+    } else {
+      archiveState = archived ? 'archived' : 'unknown'
     }
     return {
       archiveState,

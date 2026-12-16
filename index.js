@@ -7,6 +7,8 @@ import { registerRpc } from './rpc.js'
 import { createReviewArchiver } from './archive.js'
 import { createHostArchiveAdapter } from './host-archive.js'
 import { installWriteSafetyGuard } from './write-safety.js'
+import { createRoleSessionService } from './role-sessions.js'
+import { SESSION_API_VERSION, TASK_EVENT_API_VERSION, TASK_EVENT_TYPES, describeSessionApi } from './session-api.js'
 import { listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -38,13 +40,30 @@ function register(ctx, service, definition) {
 
 export function apply(ctx, config = {}) {
   const service = createCollaborationService(ctx, config)
+  let injectedQuery
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessionQuery'], (scoped) => {
+      injectedQuery = scoped.sessionQuery
+      return () => {
+        if (injectedQuery === scoped.sessionQuery) injectedQuery = undefined
+      }
+    })
+  }
+  const historyQuery = () => {
+    if (typeof injectedQuery?.readSession === 'function') return injectedQuery
+    try {
+      return ctx.get('sessionQuery')
+    } catch {
+      return undefined
+    }
+  }
   const archiver = createReviewArchiver({
     adapter: createHostArchiveAdapter(ctx),
     store: service.store,
     getSettings: () => loadSettings(config),
     listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
     loadSessionHistory: async (sessionId) => {
-      const query = ctx.get('sessionQuery')
+      const query = historyQuery()
       if (typeof query?.readSession !== 'function') throw new Error('DSH sessionQuery.readSession is unavailable')
       return query.readSession(sessionId)
     },
@@ -70,6 +89,22 @@ export function apply(ctx, config = {}) {
     onTaskNotificationConsumed: (sessionId, taskId) => archiver.onTaskNotificationConsumed(sessionId, taskId),
   })
   service.reviews = reviews
+  const roleSessions = createRoleSessionService(ctx, config, { taskFile: service.store.filePath })
+  const taskEvents = {
+    version: TASK_EVENT_API_VERSION,
+    types: TASK_EVENT_TYPES,
+    replay: options => service.replayTaskEvents(options),
+    latestSeq: () => service.latestTaskEventSeq(),
+    describe: () => describeSessionApi().taskEvents,
+  }
+  service.roleSessions = roleSessions
+  service.taskEvents = taskEvents
+  service.sessionApi = {
+    version: SESSION_API_VERSION,
+    describe: () => describeSessionApi(),
+    roleSessions,
+    taskEvents,
+  }
   service.version = currentPluginVersion()
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
   service.ready = (async () => {
@@ -147,7 +182,7 @@ export function apply(ctx, config = {}) {
 
   register(ctx, service, {
     name: 'collab_finish',
-    description: '协作者完成任务后用 collab_finish 提交结论、实际检查结果、改动文件与未决问题；过程通过 collab_progress 记录。被分配审查者遇到阻碍时通过 collab_progress 记录，最终在 openIssues 中交回来源；不得询问 TODO 板规划或开始许可。结果自动回传并尝试唤醒来源会话，由来源自行核对、必要时修复和复审。只有指定目标会话可调用。',
+    description: '协作者完成任务后用 collab_finish 提交结论、实际检查结果、改动文件与未决问题；过程通过 collab_progress 记录。可选 artifacts（结构化产物：kind/title/path/url/commit/sha256/description/metadata）与 checks（结构化检查：name/status/command/exitCode/durationMs/summary/output）；省略时保持旧结果形状。被分配审查者遇到阻碍时通过 collab_progress 记录，最终在 openIssues 中交回来源；不得询问 TODO 板规划或开始许可。结果自动回传并尝试唤醒来源会话，由来源自行核对、必要时修复和复审。只有指定目标会话可调用。',
     parameters: {
       type: 'object',
       properties: {
@@ -155,6 +190,43 @@ export function apply(ctx, config = {}) {
         summary: { type: 'string', description: '完成结果摘要，包含实际检查结果。' },
         changedFiles: { type: 'array', items: { type: 'string' }, description: '本任务改动的文件路径。' },
         openIssues: { type: 'array', items: { type: 'string' }, description: '尚未解决或无法验证的问题。' },
+        artifacts: {
+          type: 'array',
+          description: '可选结构化产物，最多 50 项。每项必须有 kind（如 diff/commit/file/report/url/note），可选 title/path/url/commit/sha256/description/metadata。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['kind'],
+            properties: {
+              kind: { type: 'string', description: '产物类型，非空文本，≤64 字符。' },
+              title: { type: 'string', description: '可选标题，≤200 字符。' },
+              path: { type: 'string', description: '可选文件路径，≤2000 字符。' },
+              url: { type: 'string', description: '可选 URL，≤2000 字符。' },
+              commit: { type: 'string', description: '可选提交标识，≤128 字符。' },
+              sha256: { type: 'string', description: '可选 sha256 摘要，≤128 字符。' },
+              description: { type: 'string', description: '可选说明，≤4000 字符。' },
+              metadata: { type: 'object', description: '可选 JSON 对象，序列化后 ≤4000 字符。' },
+            },
+          },
+        },
+        checks: {
+          type: 'array',
+          description: '可选结构化检查结果，最多 50 项。每项必须有 name；status 为 passed/failed/skipped/unknown（缺省 unknown）；可选 command/exitCode/durationMs/summary/output。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['name'],
+            properties: {
+              name: { type: 'string', description: '检查名称，≤200 字符。' },
+              status: { type: 'string', enum: ['passed', 'failed', 'skipped', 'unknown'], description: '检查状态，缺省 unknown。' },
+              command: { type: 'string', description: '可选执行命令，≤2000 字符。' },
+              exitCode: { type: 'integer', description: '可选退出码。' },
+              durationMs: { type: 'integer', description: '可选耗时（毫秒，非负）。' },
+              summary: { type: 'string', description: '可选摘要，≤2000 字符。' },
+              output: { type: 'string', description: '可选输出摘要，≤4000 字符。' },
+            },
+          },
+        },
       },
       required: ['taskId', 'summary'],
       additionalProperties: false,

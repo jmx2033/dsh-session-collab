@@ -91,6 +91,35 @@ test('host archive adapter inspects summary, archive state, pins, activity and o
   assert.equal(f.calls.projections, 5)
 })
 
+test('host archive adapter falls back to targeted state and live agent when the session index reports a source header conflict', async () => {
+  const f = fixture({ archived: [], pinned: [] })
+  f.services.sessionController.list = async () => {
+    throw Object.assign(new Error('session source headers conflict for session "session-other"'), { code: 'SESSION_QUERY_SOURCE_CONFLICT' })
+  }
+  f.services.agents = {
+    get(sessionId) {
+      if (sessionId === 'session-live-idle') return { status: 'idle' }
+      if (sessionId === 'session-live-busy') return { status: 'running' }
+      return undefined
+    },
+  }
+  const idle = await f.adapter.inspectSession('session-live-idle')
+  assert.deepEqual(idle, {
+    archiveState: 'active',
+    activity: 'idle',
+    pinned: false,
+    projections: { kind: 'sequenced', asOfSeq: 4, values: { sessionListMetadata: { lastPromptAt: null } } },
+    cursor: 4,
+  })
+  assert.equal((await f.adapter.inspectSession('session-live-busy')).activity, 'active')
+  assert.equal((await f.adapter.inspectSession('session-cold')).activity, 'idle')
+  f.archived.push('session-live-idle')
+  assert.equal((await f.adapter.inspectSession('session-live-idle')).archiveState, 'archived')
+
+  f.services.sessionController.list = async () => { throw Object.assign(new Error('other failure'), { code: 'OTHER' }) }
+  await assert.rejects(() => f.adapter.inspectSession('session-live-idle'), /other failure/)
+})
+
 test('host archive adapter rejects missing or malformed registry and projection state conservatively', async () => {
   const f = fixture({ projection: null })
   assert.equal((await f.adapter.inspectSession('session-review')).projections, null)

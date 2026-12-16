@@ -3,8 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fingerprintTaskPayload, normalizeAccessControl } from './collaboration.js'
+import { TASK_EVENT_API_VERSION } from './session-api.js'
 
 const FORMAT_VERSION = 1
+const PROGRESS_EVENT_TYPES = new Set(['review', 'modification', 'check', 'blocked'])
+const REPLAY_DEFAULT_LIMIT = 100
+const REPLAY_MAX_LIMIT = 500
 export const ACTIVE_TASK_STATES = new Set(['dispatching', 'dispatched', 'delivery-unknown'])
 const TASK_STATES = new Set([
   'queued',
@@ -56,18 +60,123 @@ function validateState(value) {
     }
     ids.add(task.id)
   }
+  if (value.eventSequence !== undefined && (!Number.isSafeInteger(value.eventSequence) || value.eventSequence < 0)) {
+    throw new TypeError('session-collab state event sequence is invalid')
+  }
+  if (value.taskEvents !== undefined) {
+    if (!Array.isArray(value.taskEvents)) throw new TypeError('session-collab task event log is invalid')
+    let lastSeq = 0
+    for (const event of value.taskEvents) {
+      if (!event || typeof event !== 'object' || Array.isArray(event)
+        || !Number.isSafeInteger(event.seq) || event.seq <= lastSeq
+        || typeof event.taskId !== 'string' || !event.taskId
+        || typeof event.type !== 'string' || !event.type
+        || typeof event.at !== 'string' || !event.at
+        || !event.data || typeof event.data !== 'object' || Array.isArray(event.data)) {
+        throw new TypeError('session-collab task event log contains an invalid event')
+      }
+      lastSeq = event.seq
+    }
+    if (value.eventSequence !== undefined && lastSeq > value.eventSequence) {
+      throw new TypeError('session-collab task event log exceeds its sequence')
+    }
+  }
   return value
 }
 
-function applyChanges(task, changes) {
+function appendTaskEvent(state, taskId, type, data, at) {
+  if (!Array.isArray(state.taskEvents)) state.taskEvents = []
+  if (!Number.isSafeInteger(state.eventSequence) || state.eventSequence < 0) state.eventSequence = 0
+  state.eventSequence += 1
+  state.taskEvents.push({ seq: state.eventSequence, taskId, type, at, data: { ...data } })
+  return state.eventSequence
+}
+
+function recordLifecycleEvents(state, task, info, at) {
+  if (!state) return
+  const previous = info.previousStatus
+  const next = task.status
+  if (previous !== next) {
+    const recovered = (previous === 'delivery-unknown' || previous === 'failed') && (next === 'queued' || next === 'cancelled')
+    if (recovered) {
+      appendTaskEvent(state, task.id, 'task.recovered', {
+        fromStatus: previous,
+        toStatus: next,
+        action: next === 'queued' ? 'retry' : 'abandon',
+        ...(task.recoveryNote ? { note: task.recoveryNote } : {}),
+      }, at)
+    }
+    if (next === 'queued') appendTaskEvent(state, task.id, 'task.queued', { fromStatus: previous, status: 'queued' }, at)
+    if (next === 'dispatched') {
+      appendTaskEvent(state, task.id, 'task.dispatched', {
+        status: 'dispatched',
+        ...(task.dispatchedAt ? { dispatchedAt: task.dispatchedAt } : {}),
+      }, at)
+    }
+    if (next === 'failed') {
+      appendTaskEvent(state, task.id, 'task.failed', {
+        status: 'failed',
+        ...(task.failureStage ? { failureStage: task.failureStage } : {}),
+        ...(task.deliveryError ? { deliveryError: task.deliveryError } : {}),
+      }, at)
+    }
+    if (next === 'delivery-unknown') {
+      appendTaskEvent(state, task.id, 'task.delivery-unknown', {
+        status: 'delivery-unknown',
+        ...(task.deliveryError ? { deliveryError: task.deliveryError } : {}),
+      }, at)
+    }
+    if (next === 'completed') {
+      appendTaskEvent(state, task.id, 'task.completed', {
+        status: 'completed',
+        summary: typeof task.result?.summary === 'string' ? task.result.summary : '',
+        changedFiles: Array.isArray(task.result?.changedFiles) ? task.result.changedFiles : [],
+        openIssues: Array.isArray(task.result?.openIssues) ? task.result.openIssues : [],
+        artifactCount: Array.isArray(task.result?.artifacts) ? task.result.artifacts.length : 0,
+        checkCount: Array.isArray(task.result?.checks) ? task.result.checks.length : 0,
+      }, at)
+    }
+    if (next === 'cancelled') {
+      appendTaskEvent(state, task.id, 'task.cancelled', {
+        fromStatus: previous,
+        status: 'cancelled',
+        ...(task.recoveryNote ? { note: task.recoveryNote } : {}),
+      }, at)
+    }
+  }
+  for (const added of info.addedEvents) {
+    const phase = added?.type
+    if (!PROGRESS_EVENT_TYPES.has(phase)) continue
+    appendTaskEvent(state, task.id, 'task.progress', {
+      phase,
+      summary: typeof added.text === 'string' ? added.text : '',
+      changedFiles: Array.isArray(added.changedFiles) ? added.changedFiles : [],
+      checks: Array.isArray(added.checks) ? added.checks : [],
+      ...(typeof added.sessionId === 'string' ? { sessionId: added.sessionId } : {}),
+    }, added.at || at)
+  }
+  if (info.previousNotice !== 'consumed' && task.notificationStatus === 'consumed') {
+    appendTaskEvent(state, task.id, 'task.notification-consumed', {
+      notificationStatus: 'consumed',
+      ...(task.notificationMessageId ? { notificationMessageId: task.notificationMessageId } : {}),
+      ...(task.notificationConsumedAt ? { notificationConsumedAt: task.notificationConsumedAt } : {}),
+      ...(Number.isInteger(task.notificationTurn) ? { notificationTurn: task.notificationTurn } : {}),
+    }, at)
+  }
+}
+
+function applyChanges(task, changes, state) {
   const previous = task.status
   const previousNotice = task.notificationStatus
+  const previousEventIds = new Set((task.events || []).map(event => event?.id).filter(Boolean))
   Object.assign(task, changes, { updatedAt: new Date().toISOString() })
   const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消' }
   const events = task.events || []
   if (task.status !== previous) events.push({ id: randomUUID(), at: task.updatedAt, type: task.status === 'completed' ? 'result' : 'status', title: labels[task.status], text: task.result?.summary || task.deliveryError || '', sessionId: task.status === 'completed' ? task.targetSessionId : task.requesterId })
   if (task.notificationStatus !== previousNotice && ['sent','unknown'].includes(task.notificationStatus)) events.push({ id: randomUUID(), at: task.updatedAt, type: 'notification', title: task.notificationStatus === 'sent' ? '已通知发起会话' : '回传投递待核实', text: task.notificationError || '', sessionId: task.requesterId })
   task.events = events.slice(-200)
+  const addedEvents = task.events.filter(event => event?.id && !previousEventIds.has(event.id))
+  recordLifecycleEvents(state, task, { previousStatus: previous, previousNotice, addedEvents }, task.updatedAt)
 }
 
 export class TaskStore {
@@ -115,15 +224,36 @@ export class TaskStore {
       const recovered = clone(loaded)
       recovered.sequence = Number.isSafeInteger(recovered.sequence) ? recovered.sequence : 0
       let changed = recovered.sequence !== loaded.sequence
+      if (!Array.isArray(recovered.taskEvents)) {
+        recovered.taskEvents = []
+        changed = true
+      }
+      const lastEventSeq = recovered.taskEvents.length ? recovered.taskEvents.at(-1).seq : 0
+      if (!Number.isSafeInteger(recovered.eventSequence)) {
+        recovered.eventSequence = lastEventSeq
+        changed = true
+      }
+      if (lastEventSeq > recovered.eventSequence) {
+        recovered.eventSequence = lastEventSeq
+        changed = true
+      }
       for (const task of recovered.tasks) {
         if (!Number.isSafeInteger(task.sequence)) {
           task.sequence = ++recovered.sequence
           changed = true
         }
         if (task.status === 'dispatching' || task.status === 'dispatched') {
+          const now = new Date().toISOString()
+          const fromStatus = task.status
           task.status = 'delivery-unknown'
-          task.updatedAt = new Date().toISOString()
+          task.updatedAt = now
           task.deliveryError = 'DSH restarted before the collaborator reported completion; verify the target session before retrying.'
+          appendTaskEvent(recovered, task.id, 'task.delivery-unknown', {
+            status: 'delivery-unknown',
+            fromStatus,
+            reason: 'startup-recovery',
+            deliveryError: task.deliveryError,
+          }, now)
           changed = true
         }
         if (task.status === 'completed' && task.notificationStatus === 'sending') {
@@ -156,6 +286,63 @@ export class TaskStore {
     return this.#exclusive(async () => {
       if (!this.#loaded) throw new Error('session-collab task store is not initialized')
       return clone(this.#state.tasks)
+    })
+  }
+
+  async latestTaskEventSeq() {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      return this.#state.eventSequence || 0
+    })
+  }
+
+  async replayTaskEvents(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('task event replay options must be an object')
+    }
+    for (const key of Object.keys(options)) {
+      if (!['after', 'limit', 'taskId'].includes(key)) throw new TypeError(`unknown task event replay option: ${key}`)
+    }
+    const after = options.after === undefined ? 0 : options.after
+    if (!Number.isSafeInteger(after) || after < 0) throw new TypeError('after must be a non-negative safe integer')
+    const limit = options.limit === undefined ? REPLAY_DEFAULT_LIMIT : options.limit
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLAY_MAX_LIMIT) {
+      throw new RangeError(`limit must be an integer from 1 to ${REPLAY_MAX_LIMIT}`)
+    }
+    let taskId = options.taskId
+    if (taskId !== undefined) {
+      if (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 256) {
+        throw new TypeError('taskId filter must be non-empty text of at most 256 characters')
+      }
+      taskId = taskId.trim()
+    }
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      const log = Array.isArray(this.#state.taskEvents) ? this.#state.taskEvents : []
+      const latestSeq = this.#state.eventSequence || 0
+      const events = []
+      let cursor = after
+      let hasMore = false
+      for (const event of log) {
+        if (event.seq <= after) continue
+        if (taskId !== undefined && event.taskId !== taskId) continue
+        if (events.length >= limit) {
+          hasMore = true
+          break
+        }
+        events.push(clone(event))
+        cursor = event.seq
+      }
+      if (!hasMore) cursor = latestSeq
+      return {
+        version: TASK_EVENT_API_VERSION,
+        events,
+        after,
+        ...(taskId !== undefined ? { taskId } : {}),
+        nextCursor: cursor,
+        latestSeq,
+        hasMore,
+      }
     })
   }
 
@@ -193,6 +380,16 @@ export class TaskStore {
         events: [{ id: randomUUID(), at: now, type: 'created', title: '发起委托', text: input.task, sessionId: input.requesterId }],
       }
       state.tasks.push(created)
+      appendTaskEvent(state, created.id, 'task.created', {
+        status: 'queued',
+        requesterId: created.requesterId,
+        targetSessionId: created.targetSessionId,
+        taskKind: created.taskKind ?? 'delegate',
+        repoPath: created.repoPath,
+        accessMode: created.accessMode ?? 'read',
+        writeScopes: created.writeScopes ?? [],
+      }, now)
+      appendTaskEvent(state, created.id, 'task.queued', { fromStatus: null, status: 'queued' }, now)
       return { value: { task: created, duplicate: false } }
     })
   }
@@ -203,7 +400,7 @@ export class TaskStore {
       if (!task) return { changed: false, value: undefined }
       const patch = typeof update === 'function' ? update(clone(task)) : update
       if (!patch || typeof patch !== 'object') return { changed: false, value: task }
-      applyChanges(task, patch)
+      applyChanges(task, patch, state)
       return { value: task }
     })
   }
@@ -216,7 +413,7 @@ export class TaskStore {
       if (!expected.has(task.status)) return { changed: false, value: { changed: false, task } }
       const changes = typeof patch === 'function' ? patch(clone(task)) : patch
       if (!changes) return { changed: false, value: { changed: false, task } }
-      applyChanges(task, changes)
+      applyChanges(task, changes, state)
       return { value: { changed: true, task } }
     })
   }

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { ACTIVE_TASK_STATES, TaskStore, defaultStateFile } from './store.js'
 import { normalizeWriteAccess } from './write-safety.js'
 import { withTargetSessionLease } from './archive.js'
+import { normalizeTaskArtifacts, normalizeTaskChecks } from './session-api.js'
 import { PLUGIN_VERSION } from './version.js'
 
 function currentPluginVersion() {
@@ -804,14 +805,19 @@ export function createCollaborationService(ctx, config = {}) {
     const openIssues = Array.isArray(args?.openIssues)
       ? args.openIssues.slice(0, 50).map((item, index) => text(item, `openIssues[${index}]`, { max: 2000 }))
       : []
+    const artifacts = normalizeTaskArtifacts(args?.artifacts)
+    const checks = normalizeTaskChecks(args?.checks)
     await initialize()
     const task = (await store.list()).find((row) => row.id === taskId)
     if (!task) throw new Error(`unknown collaboration task: ${taskId}`)
     if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator session can submit this task result')
+    const result = { summary, changedFiles, openIssues }
+    if (artifacts !== undefined) result.artifacts = artifacts
+    if (checks !== undefined) result.checks = checks
     const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], {
       status: 'completed',
       completedAt: new Date().toISOString(),
-      result: { summary, changedFiles, openIssues },
+      result,
       failureStage: undefined,
       deliveryError: undefined,
       notificationStatus: 'pending',
@@ -833,7 +839,12 @@ export function createCollaborationService(ctx, config = {}) {
     // 任务已结束（如来源或运维取消）但受派审查者仍交回结论时，保留终态，
     // 把结论作为附注写回，避免 APPROVE/审查发现被丢弃；不伪造完成或发送完成通知。
     const late = await store.transition(taskId, ['cancelled', 'failed'], current => ({
-      result: { ...(current.result || {}), summary, changedFiles, openIssues, lateResult: true },
+      result: {
+        ...(current.result || {}), summary, changedFiles, openIssues,
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        ...(checks !== undefined ? { checks } : {}),
+        lateResult: true,
+      },
       events: [...(current.events || []), {
         id: randomUUID(), at: new Date().toISOString(), type: 'result',
         title: '结束后回传的结论', text: summary, sessionId: actor, changedFiles,
@@ -993,6 +1004,8 @@ export function createCollaborationService(ctx, config = {}) {
     setReviewRouteRefresher(value) { reviewRouteRefresher = value },
     setFallbackAttacher(value) { fallbackAttacher = value },
     tools: { delegate, status, progress, finish, cancel, recover },
+    replayTaskEvents: options => store.replayTaskEvents(options),
+    latestTaskEventSeq: () => store.latestTaskEventSeq(),
     pump,
     dispose,
   }
