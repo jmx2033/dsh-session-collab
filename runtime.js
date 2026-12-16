@@ -41,9 +41,13 @@ function taskSort(a, b) {
   return a.sequence - b.sequence || a.id.localeCompare(b.id)
 }
 
+function hasReviewPreset(review) {
+  return typeof review?.preset === 'string' && review.preset.trim().length > 0
+}
+
 function hasCompleteReviewRoute(review) {
   return Boolean(review && !review.existingSession
-    && review.preset === 'dsh-stack'
+    && hasReviewPreset(review)
     && review.provider && review.model
     && (review.reasoningEffort === 'max' || review.reasoningEffort === 'xhigh'))
 }
@@ -55,7 +59,7 @@ function requiresManualAutoResume(task) {
   return uncertainDelivery && explicitStop
 }
 
-const LEGACY_REVIEW_PRESET_MISMATCH = /is not physically mounted with dsh-stack/
+const LEGACY_REVIEW_PRESET_MISMATCH = /is not physically mounted with /
 const IRREVERSIBLE_TARGET_ERROR = /cannot append outside a SessionStore/i
 
 async function resolveRepository(candidate, exec, allowPlain = false) {
@@ -526,7 +530,7 @@ export function createCollaborationService(ctx, config = {}) {
           } catch (error) {
             const legacyReadOnly = task.accessMode === 'read' || task.accessMode === undefined
             if (!legacyReadOnly || !LEGACY_REVIEW_PRESET_MISMATCH.test(String(error?.message || error))) throw error
-            ctx.logger?.warn?.(`session-collab: legacy review target ${task.targetSessionId} is not mounted with dsh-stack; resuming as read-only generic task ${taskId}`)
+            ctx.logger?.warn?.(`session-collab: legacy review target ${task.targetSessionId} is not mounted with its review preset; resuming as read-only generic task ${taskId}`)
             target = await acquireAgent(task.targetSessionId, task.requesterId)
           }
         } else {
@@ -683,8 +687,8 @@ export function createCollaborationService(ctx, config = {}) {
       throw new TypeError('targetSessionId must identify a primary session beginning with "session-"')
     }
     if (targetSessionId === requester) throw new TypeError('targetSessionId must be a different session')
-    if (review && !review.existingSession && (review.preset !== 'dsh-stack' || !reviewAcquirer)) {
-      throw new Error('a verified dsh-stack review agent is required')
+    if (review && !review.existingSession && (!hasReviewPreset(review) || !reviewAcquirer)) {
+      throw new Error('a verified review preset agent is required')
     }
     const { repoPath, repositoryKey } = await resolveRepository(args?.repoPath, exec, Boolean(review))
     const access = normalizeWriteAccess({

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
+import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
 import { resolveReviewWorkspace } from './workspace.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -14,7 +14,6 @@ function currentPluginVersion() {
 
 export { loadSettings }
 
-const PRESET = 'dsh-stack'
 const MAIN_MODEL = 'gpt-6.3-astra'
 const ROUTE_CANDIDATES = [
   ['xingchiapi-me', MAIN_MODEL], ['openminds-me', MAIN_MODEL], ['openminds', MAIN_MODEL], ['xingchiapi', MAIN_MODEL], ['omniai', MAIN_MODEL],
@@ -228,13 +227,41 @@ async function chooseRoutePlan(ctx, catalog, settings) {
   }
 }
 
-async function requirePreset(ctx) {
+function reviewPresetOf(review) {
+  return typeof review?.preset === 'string' && review.preset.trim() ? review.preset.trim() : REVIEW_PRESET
+}
+
+async function availablePresets(ctx) {
+  const presets = hostService(ctx, 'agentPresets')
+  if (typeof presets?.list !== 'function') return []
+  try {
+    const rows = await presets.list()
+    if (!Array.isArray(rows)) return []
+    return rows
+      .filter(row => row && typeof row.id === 'string' && row.id)
+      .map(row => ({
+        id: row.id,
+        name: typeof row.name === 'string' && row.name ? row.name : row.id,
+        description: typeof row.description === 'string' ? row.description : '',
+      }))
+  } catch {
+    return []
+  }
+}
+
+async function resolveReviewPreset(ctx, preferred) {
   const presets = hostService(ctx, 'agentPresets')
   if (typeof presets?.resolve !== 'function') throw new Error('DSH agentPresets service is unavailable')
-  const result = await presets.resolve(PRESET)
-  if (!result || result.id !== PRESET || result.broken) {
-    throw new Error(`required review preset ${PRESET} is unavailable${result?.broken ? `: ${result.broken}` : ''}`)
+  const wanted = typeof preferred === 'string' && preferred.trim() ? preferred.trim() : REVIEW_PRESET
+  const candidates = [wanted]
+  if (!candidates.includes(FALLBACK_REVIEW_PRESET)) candidates.push(FALLBACK_REVIEW_PRESET)
+  for (const id of candidates) {
+    try {
+      const result = await presets.resolve(id)
+      if (result && result.id === id && !result.broken) return id
+    } catch {}
   }
+  throw new Error(`review preset ${wanted} is unavailable and no ${FALLBACK_REVIEW_PRESET} fallback exists`)
 }
 
 function workspaceRegistry(ctx) {
@@ -262,8 +289,9 @@ async function assertLiveReviewAgent(ctx, id, review, agent) {
   }
   const presets = hostService(ctx, 'agentPresets')
   const actualPreset = typeof presets?.composedPreset === 'function' ? presets.composedPreset(agent.ctx) : undefined
-  if (actualPreset !== PRESET || review?.preset !== PRESET) {
-    throw new Error(`review session ${id} is not physically mounted with ${PRESET}`)
+  const expectedPreset = reviewPresetOf(review)
+  if (actualPreset !== expectedPreset || review?.preset !== expectedPreset) {
+    throw new Error(`review session ${id} is not physically mounted with ${expectedPreset}`)
   }
   const registry = workspaceRegistry(ctx)
   if (review.workspaceId === null) {
@@ -389,13 +417,13 @@ function requestRecord(state, requesterId, requestId) {
 
 export function createReviewService(ctx, config = {}, service, archiver) {
   async function getSettings() {
-    const [settings, providers] = await Promise.all([loadSettings(config), providerCatalog(ctx)])
-    return { settings, providers, version: currentPluginVersion() }
+    const [settings, providers, presets] = await Promise.all([loadSettings(config), providerCatalog(ctx), availablePresets(ctx)])
+    return { settings, providers, presets, version: currentPluginVersion() }
   }
 
   async function updateSettings(patch) {
-    const [settings, providers] = await Promise.all([saveSettings(config, patch), providerCatalog(ctx)])
-    return { settings, providers, version: currentPluginVersion() }
+    const [settings, providers, presets] = await Promise.all([saveSettings(config, patch), providerCatalog(ctx), availablePresets(ctx)])
+    return { settings, providers, presets, version: currentPluginVersion() }
   }
 
   async function create(args, exec) {
@@ -439,7 +467,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         const catalog = await providerCatalog(ctx)
         const route = await chooseRoutePlan(ctx, catalog, settings)
         const sessionTitle = reviewSessionTitle(await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
-        await requirePreset(ctx)
+        const preset = await resolveReviewPreset(ctx, settings.reviewPreset)
         const review = {
           workspace: workspace.workspace,
           workspaceId: workspace.workspaceId,
@@ -453,7 +481,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           fallbackReasoningEffort: route.fallbackReasoningEffort,
           fallbackReason: route.fallbackReason,
           fallbackRoutes: route.fallbackRoutes,
-          preset: PRESET,
+          preset,
         }
         record = {
           requesterId,
@@ -478,7 +506,16 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       if (typeof controller?.create !== 'function' || typeof controller?.resolveAgent !== 'function') {
         throw new Error('DSH sessionController create/resolveAgent APIs are unavailable')
       }
-      await requirePreset(ctx)
+      const effectivePreset = await resolveReviewPreset(ctx, reviewPresetOf(record.review))
+      if (record.review.preset !== effectivePreset) {
+        record.review = { ...record.review, preset: effectivePreset }
+        await updateReviewState(config, next => {
+          const stored = requestRecord(next, requesterId, requestId)
+          if (!stored) return false
+          stored.review = { ...stored.review, preset: effectivePreset }
+          return true
+        })
+      }
       let agent
       const resolved = await resolveSessionAgent(controller, record.sessionId)
       if (resolved.error && resolved.error.code !== 'session/not-found') throw resolutionError(resolved.error)
@@ -501,9 +538,9 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           if (!candidateRegistered) throw new Error(`review source observer did not become ready for ${record.sessionId}`)
         }
         try {
-          const created = await controller.create({ sessionId: record.sessionId, ...(record.workspaceId === null ? { cwd: record.review.workspace } : { workspaceId: record.workspaceId }), agentPreset: PRESET })
-          if (created?.sessionId !== record.sessionId || created.agentPreset !== PRESET) {
-            throw new Error(`sessionController.create did not confirm the requested ${PRESET} review session`)
+          const created = await controller.create({ sessionId: record.sessionId, ...(record.workspaceId === null ? { cwd: record.review.workspace } : { workspaceId: record.workspaceId }), agentPreset: effectivePreset })
+          if (created?.sessionId !== record.sessionId || created.agentPreset !== effectivePreset) {
+            throw new Error(`sessionController.create did not confirm the requested ${effectivePreset} review session`)
           }
           agent = await verifyReviewSession(ctx, record.sessionId, record.review)
           if (candidateRegistered && typeof archiver?.confirmCreatedCandidate === 'function') {

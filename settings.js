@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { defaultStateFile } from './store.js'
 
 export const REVIEW_PRESET = 'dsh-stack'
+export const FALLBACK_REVIEW_PRESET = 'standard'
 export const SCHEDULING_POLICY = 'target-session'
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewProvider: '',
@@ -39,12 +40,16 @@ function initialSettings(config) {
 
 export function normalizeSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('settings must be an object')
-  const merged = { ...DEFAULT_REVIEW_SETTINGS, ...value, reviewPreset: REVIEW_PRESET, schedulingPolicy: SCHEDULING_POLICY }
+  const merged = { ...DEFAULT_REVIEW_SETTINGS, ...value, schedulingPolicy: SCHEDULING_POLICY }
   const settings = Object.fromEntries(Object.keys(DEFAULT_REVIEW_SETTINGS).map(key => [key, merged[key]]))
   for (const key of ['reviewProvider', 'reviewModel', 'defaultWorkspace']) {
     if (typeof settings[key] !== 'string') throw new TypeError(`${key} must be text`)
     settings[key] = settings[key].trim()
   }
+  if (typeof settings.reviewPreset !== 'string' || !settings.reviewPreset.trim() || settings.reviewPreset.length > 64) {
+    throw new TypeError('reviewPreset must be non-empty text')
+  }
+  settings.reviewPreset = settings.reviewPreset.trim()
   if (!settings.defaultWorkspace) throw new TypeError('defaultWorkspace must not be empty')
   if (settings.reviewModel && !settings.reviewProvider) {
     throw new TypeError('reviewModel requires reviewProvider')

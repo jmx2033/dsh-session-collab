@@ -29,6 +29,7 @@ const React=window.__UI_REACT__, ReactDOM=window.__UI_REACT_DOM__;
 const h=React.createElement;
 const settings={reviewProvider:'sample-local',reviewModel:'sample-review',routePool:[],defaultWorkspace:'D:\\\\code_review',smartWorkspace:true,maxConcurrent:0,archiveConcurrency:1,pollIntervalMs:5000,reviewPreset:'dsh-stack',defaultView:'tasks',showStats:true,moveCompletedToHistory:false,moveCancelledToHistory:false,autoArchiveEnabled:true,temporaryArchiveMinutes:30,reusedArchiveHours:24,pinnedCollaborations:[],historyRetentionDays:0};
 const providers=[{id:'sample-local',name:'样本供应商 A',models:[{id:'sample-review',name:'样本审查模型'}]},{id:'sample-second',name:'样本供应商 B',models:[{id:'sample-other',name:'样本模型 B'}]}];
+const presets=[{id:'dsh-stack',name:'dsh-stack模式'},{id:'standard',name:'standard'}];
 const sessions=[{id:'sample-author',title:'样本 · 主开发',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\main',status:'running',selectable:true},{id:'sample-unassigned-source',title:'样本 · 未登记来源',workspaceId:'__unassigned__',workspaceKind:'unassigned',cwd:'D:\\\\sample\\\\unassigned-session-cwd',status:'idle',selectable:true},{id:'sample-other-source',title:'样本 · 跨目录来源（长名称触达与换行验收）',workspaceId:'sample-workspace-alt',cwd:'D:\\\\sample\\\\alternate',status:'idle',selectable:true},{id:'sample-reviewer',title:'样本 · 审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\review',status:'idle',selectable:true},{id:'sample-reviewer-b',title:'样本 · 忙碌审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\busy-review',status:'running',selectable:true},{id:'sample-global-author',title:'样本 · 全局发起会话',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\global-author-cwd',status:'idle',selectable:true},{id:'sample-global-reviewer',title:'样本 · 全局审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\global-reviewer-cwd',status:'idle',selectable:true},{id:'sample-archived',title:'样本 · 已归档对话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\archive',status:'inactive',selectable:false,unavailableReason:'样本：已归档，无法恢复'}];
 const workspaces=[{id:'sample-workspace-main',title:'样本 · 主工作区',path:'D:\\\\sample\\\\workspace-main'},{id:'sample-workspace-alt',title:'样本 · 其他工作区',path:'D:\\\\sample\\\\workspace-alt'},{id:'sample-workspace-review',title:'样本 · 审查工作区',path:'D:\\\\sample\\\\workspace-review'},{id:'__unassigned__',title:'未分配工作区',path:'',kind:'unassigned'},{id:'sample-workspace-empty',title:'样本 · 空工作区',path:'D:\\\\sample\\\\empty'}];
 const catalog={workspaces,sessions,truncated:false};
@@ -59,8 +60,8 @@ async function call(channel,endpoint,payload){
 
  }
  if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task||task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);const pinned=payload.action==='pin';settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
- if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,version:'1.0.7'})};
- if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,version:'1.0.7'})}};
+ if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,presets,version:'1.0.8'})};
+ if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,presets,version:'1.0.8'})}};
  if(endpoint==='review/create'){
    const prior=control.reviewLedger[payload.requestId];if(prior){if(JSON.stringify(prior.payload)!==JSON.stringify(payload))return {ok:false,error:{message:'样本：同一requestId载荷不一致'}};return {ok:true,value:clone(prior.receipt)}};
     const created={id:'sample-created-'+(++reviewSequence),title:'样本 · 跨工作区新建委托 '+reviewSequence,requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:'queued',task:payload.task,acceptance:payload.acceptance,repoPath:payload.repoPath,createdAt:'2026-12-14T14:10:00+08:00',updatedAt:'2026-12-14T14:10:00+08:00'};
@@ -218,16 +219,16 @@ try {
   await check('automatic new target omits targetSessionId and blank repoPath',`fixture.calls.some(c=>c.endpoint==='review/create'&&c.payload.sourceSessionId==='sample-other-source'&&!Object.hasOwn(c.payload,'targetSessionId')&&!Object.hasOwn(c.payload,'repoPath'))`)
   await check('automatic cross-source task is visible and selected',`document.querySelector('.ty-task[aria-current="true"]')?.innerText.includes('跨工作区新建委托 2')&&document.querySelector('.ty-main').innerText.includes('样本自动新建审查')`)
   await click('设置组件样本')
- await wait(`document.querySelectorAll('select').length===3`)
- await evaluate(`(()=>{const s=document.querySelector('select');s.value='sample-second';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
- await wait(`document.querySelectorAll('select')[1].value===''`)
- await check('changing provider resets model and replaces its catalog',`document.querySelectorAll('select')[1].options[1].value==='sample-other'`)
+ await wait(`document.querySelectorAll('select').length===4`)
+ await evaluate(`(()=>{const s=document.querySelector('[name="reviewProvider"]');s.value='sample-second';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+ await wait(`document.querySelector('[name="reviewModel"]').value===''`)
+ await check('changing provider resets model and replaces its catalog',`document.querySelector('[name="reviewModel"]').options[1].value==='sample-other'`)
    await check('archive concurrency defaults to one with no max-eight and the retired review gate is read only',`document.querySelector('[name="archiveConcurrency"]').value==='1'&&document.querySelector('[name="archiveConcurrency"]').min==='0'&&!document.querySelector('[name="archiveConcurrency"]').hasAttribute('max')&&document.querySelector('[name="legacyMaxConcurrent"]').readOnly&&document.querySelector('.ty-settings').innerText.includes('历史任务门禁已停用')&&document.querySelector('.ty-settings').innerText.includes('仅控制后台归档候选数')`)
- await evaluate(`(()=>{const s=document.querySelectorAll('select')[1];s.value='sample-other';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+ await evaluate(`(()=>{const s=document.querySelector('[name="reviewModel"]');s.value='sample-other';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
  await evaluate(`(()=>{const el=document.querySelector('[name="archiveConcurrency"]');Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'0');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
   await click('保存设置')
  await wait(`document.body.innerText.includes('设置已保存。')`)
- await check('settings save sends the selected provider, model and fixed preset',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.reviewProvider==='sample-second'&&c.payload.patch.reviewModel==='sample-other'&&c.payload.patch.reviewPreset==='dsh-stack')`)
+ await check('settings save sends the selected provider, model and preset',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.reviewProvider==='sample-second'&&c.payload.patch.reviewModel==='sample-other'&&c.payload.patch.reviewPreset==='dsh-stack')&&document.querySelector('[name="reviewPreset"]')?.options.length===2&&document.querySelector('[name="reviewPreset"]').value==='dsh-stack'`)
    await check('settings save persists archive zero and never submits the retired review gate',`fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.archiveConcurrency===0&&!Object.hasOwn(c.payload.patch,'maxConcurrent'))`)
   await evaluate(`(()=>{const el=document.querySelector('[name="archiveConcurrency"]');Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'12');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
   await click('保存设置')
@@ -237,8 +238,8 @@ try {
  await click('协作组件样本')
  await wait(`!!document.querySelector('.ty-task')`)
  await click('设置组件样本')
- await wait(`document.querySelectorAll('select').length===3`)
- await check('reopening settings restores the acknowledged values',`document.querySelector('select').value==='sample-second'&&document.querySelectorAll('select')[1].value==='sample-other'`)
+ await wait(`document.querySelectorAll('select').length===4`)
+ await check('reopening settings restores the acknowledged values',`document.querySelector('[name="reviewProvider"]').value==='sample-second'&&document.querySelector('[name="reviewModel"]').value==='sample-other'`)
  await evaluate(`fixture.control.errors['settings/update']='样本：设置保存失败'`)
  await click('保存设置')
  await wait(`document.querySelector('[role=alert]')?.innerText.includes('设置保存失败')`)
@@ -295,8 +296,8 @@ try {
  await check('settings read error includes a retry control',`document.querySelector('[role=alert]').innerText.includes('重试')`)
  await evaluate(`delete fixture.control.errors['settings/get']`)
  await click('重试')
- await wait(`document.querySelectorAll('select').length===3`)
- await check('settings retry restores fields',`document.querySelectorAll('select').length===3`)
+ await wait(`document.querySelectorAll('select').length===4`)
+ await check('settings retry restores fields',`document.querySelectorAll('select').length===4`)
  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
   await evaluate(`fixture.mount('conversation.view','sample-unassigned-source')`)
   await wait(`document.querySelectorAll('.ty-task').length===fixture.tasks.length`)
@@ -426,7 +427,7 @@ try {
    await wait(`!!document.querySelector('.ty-layout')`)
    await click('协作设置')
    await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
-   await check('settings page displays the release version', `document.querySelector('.ty-settings')?.innerText.includes('同砚 v1.0.7')`)
+   await check('settings page displays the release version', `document.querySelector('.ty-settings')?.innerText.includes('同砚 v1.0.8')`)
    await fillProduct('[name="temporaryArchiveMinutes"]','-1')
    await evaluate(`fixture.invalidSaveCalls=fixture.calls.filter(c=>c.endpoint==='settings/update').length;document.querySelector('form').requestSubmit()`)
    await check('native settings form blocks an invalid archive timeout without sending RPC',`!document.querySelector('[name="temporaryArchiveMinutes"]').validity.valid&&fixture.calls.filter(c=>c.endpoint==='settings/update').length===fixture.invalidSaveCalls`)
@@ -443,7 +444,7 @@ try {
    await fillProduct('[name="temporaryArchiveMinutes"]','45')
    await fillProduct('[name="routePool"]','xingchiapi-me/gpt-6.3-astra\nomniai-me/gpt-6.3-astra')
    await fillProduct('[name="historyRetentionDays"]','7')
-   await evaluate(`(()=>{const select=document.querySelectorAll('.ty-settings select')[2];select.value='tasks';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(label.querySelector('input').checked)label.querySelector('input').click()}})()`)
+   await evaluate(`(()=>{const select=document.querySelector('.ty-settings select[name="defaultView"]');select.value='tasks';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(label.querySelector('input').checked)label.querySelector('input').click()}})()`)
    await click('保存设置')
    await wait(`document.querySelector('.ty-settings [role=status]')?.innerText.includes('设置已保存')`)
    await check('all new flat settings persist together with fixed relations',`(()=>{const s=fixture.settings;return s.archiveConcurrency===3&&s.defaultView==='tasks'&&!s.showStats&&!s.moveCompletedToHistory&&!s.moveCancelledToHistory&&!s.autoArchiveEnabled&&s.temporaryArchiveMinutes===45&&s.reusedArchiveHours===24&&s.historyRetentionDays===7&&s.pinnedCollaborations.length===1&&JSON.stringify(s.routePool)===JSON.stringify(['xingchiapi-me/gpt-6.3-astra','omniai-me/gpt-6.3-astra'])})()`)
@@ -454,8 +455,8 @@ try {
    await check('saved view stats and history switches affect the reopened collaboration pane',`!document.querySelector('.ty-stats')&&document.querySelectorAll('.ty-task').length===11`)
    await click('协作设置')
    await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
-   await check('reopened settings restore every acknowledged numeric value and boolean',`document.querySelector('[name="archiveConcurrency"]').value==='3'&&document.querySelector('[name="temporaryArchiveMinutes"]').value==='45'&&document.querySelector('[name="reusedArchiveHours"]').value==='24'&&document.querySelector('[name="historyRetentionDays"]').value==='7'&&document.querySelectorAll('.ty-settings select')[2].value==='tasks'&&document.querySelector('[name="routePool"]').value==='xingchiapi-me/gpt-6.3-astra\\nomniai-me/gpt-6.3-astra'`)
-   await evaluate(`(()=>{const select=document.querySelectorAll('.ty-settings select')[2];select.value='relationships';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(!label.querySelector('input').checked)label.querySelector('input').click()}})()`)
+   await check('reopened settings restore every acknowledged numeric value and boolean',`document.querySelector('[name="archiveConcurrency"]').value==='3'&&document.querySelector('[name="temporaryArchiveMinutes"]').value==='45'&&document.querySelector('[name="reusedArchiveHours"]').value==='24'&&document.querySelector('[name="historyRetentionDays"]').value==='7'&&document.querySelector('.ty-settings select[name="defaultView"]').value==='tasks'&&document.querySelector('[name="routePool"]').value==='xingchiapi-me/gpt-6.3-astra\\nomniai-me/gpt-6.3-astra'`)
+   await evaluate(`(()=>{const select=document.querySelector('.ty-settings select[name="defaultView"]');select.value='relationships';select.dispatchEvent(new Event('change',{bubbles:true}));for(const name of ['显示全局统计','完成后立即移入历史','取消后立即移入历史','自动归档空闲审查会话']){const label=[...document.querySelectorAll('.ty-settings label')].find(el=>el.textContent.includes(name));if(!label.querySelector('input').checked)label.querySelector('input').click()}})()`)
    await click('保存设置')
    await wait(`document.querySelector('.ty-settings [role=status]')?.innerText.includes('设置已保存')`)
    await click('返回协作')

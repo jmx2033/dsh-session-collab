@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
     }
     function normalizeSettings(value) {
       const settings = value?.settings || value || {}
-      const normalized = { ...DEFAULTS, ...settings, reviewPreset: PRESET }
+      const normalized = { ...DEFAULTS, ...settings }
       if (typeof normalized.routePool === 'string') normalized.routePool = normalized.routePool.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
       return normalized
     }
@@ -156,8 +156,9 @@ window.__ModuleLoader__.load({
         numbers[key] = value
       }
       if (!Array.isArray(settings.pinnedCollaborations) || settings.pinnedCollaborations.some(key => typeof key !== 'string' || !key.trim())) throw new Error('固定协作列表无效，请重新读取设置。')
+      if (typeof settings.reviewPreset !== 'string' || !settings.reviewPreset.trim()) throw new Error('请选择审查预设。')
       const routePool = routePoolPatch(settings.routePool)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: PRESET, defaultView: settings.defaultView, ...booleans, ...numbers }
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -571,8 +572,8 @@ window.__ModuleLoader__.load({
       const summary = h('section', { className: 'ty-review-summary', 'aria-label': '审查双方与交接方式' }, h('h4', null, confirming ? '请核对交接双方' : '本次交接'),
         h('dl', { className: 'ty-facts' }, h('dt', null, '被审对话'), h('dd', { 'data-review-source': true }, source ? h(React.Fragment, null, h('strong', null, source.title || '未命名对话'), ` · ${sessionState(source)}`, h('span', { 'data-review-source-workspace': true }, `对话所属工作区：${workspaceLabel(sourceWorkspace)}`), h('span', null, `源对话cwd（实际工作目录）：${source.cwd || '未记录'}`), h('span', { 'data-review-source-code-directory': true }, `被审代码目录：${codeDirectory}`), sessionReason(source) && h('span', { className: 'ty-form-error' }, sessionReason(source))) : restoredReview ? h(React.Fragment, null, h('strong', null, restoredReview.sourceSessionId), h('span', { 'data-review-source-code-directory': true }, `被审代码目录：${codeDirectory}`)) : '尚未选择被审对话'),
           h('dt', null, '审查方式'), h('dd', null, existing ? '选择已有审查对话' : '自动新建审查对话'),
-          h('dt', null, '审查对话'), h('dd', { 'data-review-target': true }, existing ? target ? h(React.Fragment, null, h('strong', null, target.title || '未命名对话'), ` · ${sessionState(target)}`, h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(targetWorkspace)}`), h('span', { 'data-review-target-cwd': true }, `目标对话cwd（该会话工作目录）：${target.cwd || '未记录'}`)) : restoredReview?.targetSessionId ? h(React.Fragment, null, h('strong', null, restoredReview.targetSessionId), h('span', null, '已有审查会话；工作区元数据暂不可用')) : '尚未选择审查对话' : h(React.Fragment, null, '新建独立审查对话', h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(sourceWorkspace)}`), h('span', null, `固定预设：${PRESET}`)))),
-        h('p', { className: 'ty-note' }, existing ? '被审代码目录默认使用source.cwd；留空会省略repoPath。目标对话沿用该会话自身的工作区归属和cwd，不会更改其配置。' : '被审代码目录默认使用source.cwd；仓库字段留空会省略repoPath。新建审查对话跟随来源会话所属工作区，固定使用 dsh-stack。'))
+          h('dt', null, '审查对话'), h('dd', { 'data-review-target': true }, existing ? target ? h(React.Fragment, null, h('strong', null, target.title || '未命名对话'), ` · ${sessionState(target)}`, h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(targetWorkspace)}`), h('span', { 'data-review-target-cwd': true }, `目标对话cwd（该会话工作目录）：${target.cwd || '未记录'}`)) : restoredReview?.targetSessionId ? h(React.Fragment, null, h('strong', null, restoredReview.targetSessionId), h('span', null, '已有审查会话；工作区元数据暂不可用')) : '尚未选择审查对话' : h(React.Fragment, null, '新建独立审查对话', h('span', { 'data-review-target-workspace': true }, `对话所属工作区：${workspaceLabel(sourceWorkspace)}`), h('span', null, '审查预设：跟随同砚设置（默认 dsh-stack）')))),
+        h('p', { className: 'ty-note' }, existing ? '被审代码目录默认使用source.cwd；留空会省略repoPath。目标对话沿用该会话自身的工作区归属和cwd，不会更改其配置。' : '被审代码目录默认使用source.cwd；仓库字段留空会省略repoPath。新建审查对话跟随来源会话所属工作区，审查预设跟随同砚设置（默认 dsh-stack，宿主没有时退化 standard）。'))
       async function submit(event) {
         event.preventDefault()
         if (busy) return
@@ -765,6 +766,7 @@ window.__ModuleLoader__.load({
       const [saved, setSaved] = useState(false)
       const [revision, setRevision] = useState(0)
       const [pinSessions, setPinSessions] = useState([])
+      const [presets, setPresets] = useState([])
       const [pinNotice, setPinNotice] = useState('')
       useEffect(() => {
         let alive = true
@@ -776,6 +778,7 @@ window.__ModuleLoader__.load({
             next.version = value.version || value.settings?.version || ''
             setDraft(next)
             setProviders(value.providers || value.settings?.providers || [])
+            setPresets(Array.isArray(value.presets) ? value.presets : [])
           }
         }).catch(err => { if (alive) setError(err?.message || '无法读取同砚设置。') })
         return () => { alive = false }
@@ -790,7 +793,7 @@ window.__ModuleLoader__.load({
           const value = await api.updateSettings(patch)
           const next = normalizeSettings(value)
           next.version = value.version || draft?.version || ''
-          setDraft(next); setProviders(value.providers); setSaved(true); onSaved?.(value)
+          setDraft(next); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); onSaved?.(value)
         } catch (err) { setError(err?.message || '设置未保存，请重试。') }
         finally { setBusy(false) }
       }
@@ -822,12 +825,16 @@ window.__ModuleLoader__.load({
       return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, !draft && h(Button, { onClick: () => setRevision(value => value + 1) }, '重试')),
         !draft ? !error && h(Empty, { title: '正在读取设置', text: '连接同砚服务。', loading: true }) : h('div', { className: 'ty-settings-body' }, h('form', { className: 'ty-form', onSubmit: save },
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话'), h('div', { className: 'ty-preset' }, '固定审查预设', h('code', null, PRESET)),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话'),
+            h('label', null, '审查预设', h('select', { name: 'reviewPreset', value: draft.reviewPreset, disabled: busy, onChange: event => update('reviewPreset', event.target.value) },
+              presets.length === 0 && h('option', { value: draft.reviewPreset }, draft.reviewPreset),
+              presets.length > 0 && !presets.some(row => row.id === draft.reviewPreset) && h('option', { value: draft.reviewPreset }, `${draft.reviewPreset}（宿主不可用，将退化 ${'standard'}）`),
+              presets.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
             h('p', { className: 'ty-note', role: 'note' }, '固定默认策略：首选默认 星驰api(me) 的 gpt-6.3-astra（Openmind(me) 仍在兜底池）；自动重跑兜底顺序：xingchiapi-me/gpt-6.3-astra → omniai-me/gpt-6.3-astra → xingchiapi/gpt-6.3-astra → omniai/gpt-6.3-astra → xingchiapi/gpt-6.2-sol → openminds-me/gpt-6.1-sol → openminds/gpt-6.1-sol → jarvisai/gpt-6.1-sol → openminds-me/gpt-6.3-astra → jarvisai-me/gpt-6.3-astra → jarvisai/gpt-6.3-astra（不含 openminds/gpt-6.3-astra）；思考深度使用目录支持的最高等级（max / xhigh）。实际采用参数以任务记录为准。'),
             h('div', { className: 'ty-form-row' },
-              h('label', null, '审查供应商', h('select', { value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '跟随当前会话'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
-              h('label', null, '审查模型', h('select', { value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '供应商默认模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
-            h('p', { className: 'ty-note' }, '模型目录来自宿主已配置的供应商。所有审查会话使用 dsh-stack。')),
+              h('label', null, '审查供应商', h('select', { name: 'reviewProvider', value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '跟随当前会话'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
+              h('label', null, '审查模型', h('select', { name: 'reviewModel', value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '供应商默认模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
+            h('p', { className: 'ty-note' }, '预设列表来自宿主；默认 dsh-stack，宿主没有该预设时自动退化到 standard。模型目录来自宿主已配置的供应商。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '自动重跑兜底路由池'),
             h('label', null, '自定义兜底路由（每行 provider/model，留空使用内置默认）',
               h('textarea', {
@@ -847,7 +854,7 @@ window.__ModuleLoader__.load({
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),
              h('label', null, '页面刷新间隔（秒）', h('input', { type: 'number', min: 2, max: 60, step: 1, required: true, value: Number(draft.pollIntervalMs) / 1000, disabled: busy, onChange: event => update('pollIntervalMs', Number(event.target.value) * 1000) }), h('small', null, '2–60 秒；页面不可见时暂停自动读取。')))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '默认展示'),
-            h('label', null, '默认视角', h('select', { value: draft.defaultView, disabled: busy, onChange: event => update('defaultView', event.target.value) }, h('option', { value: 'relationships' }, '按来源 → 审查者合并'), h('option', { value: 'tasks' }, '逐任务'))),
+            h('label', null, '默认视角', h('select', { name: 'defaultView', value: draft.defaultView, disabled: busy, onChange: event => update('defaultView', event.target.value) }, h('option', { value: 'relationships' }, '按来源 → 审查者合并'), h('option', { value: 'tasks' }, '逐任务'))),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.showStats, disabled: busy, onChange: event => update('showStats', event.target.checked) }), '显示全局统计'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCompletedToHistory, disabled: busy, onChange: event => update('moveCompletedToHistory', event.target.checked) }), '完成后立即移入历史'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCancelledToHistory, disabled: busy, onChange: event => update('moveCancelledToHistory', event.target.checked) }), '取消后立即移入历史'),

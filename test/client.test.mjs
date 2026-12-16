@@ -149,12 +149,12 @@ test('legacy results and delivery failures are visible as actual milestones', ()
   assert.equal(rows.at(-1).text, '两项已核实')
 })
 
-test('review preset is immutable in defaults, read normalization, and write payloads', () => {
+test('review preset defaults to dsh-stack and accepts selectable presets', () => {
   assert.equal(ui.DEFAULTS.defaultWorkspace, 'D:\\code_review')
   assert.equal(ui.DEFAULTS.reviewPreset, 'dsh-stack')
-  assert.equal(ui.normalizeSettings({ reviewPreset: 'other' }).reviewPreset, 'dsh-stack')
-  assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: 'other' }).reviewPreset, 'dsh-stack')
-  assert.ok(!text(component(ui.SettingsView, { api: {} }, [ui.DEFAULTS, [], '', false, false, 0])).includes('更改预设'))
+  assert.equal(ui.normalizeSettings({ reviewPreset: 'standard' }).reviewPreset, 'standard')
+  assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: 'standard' }).reviewPreset, 'standard')
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: ' ' }), /请选择审查预设/)
 })
 
 test('settings accept nonnegative safe archive concurrency integers and a nonempty workspace', () => {
@@ -414,9 +414,9 @@ test('legacy result milestones retain their recorded files and verification comm
 
 
 test('fixed model strategy is a read-only note and offers no reasoning-depth control', () => {
-  const view=component(ui.SettingsView, { api: {} }, [{ ...ui.DEFAULTS, version: '1.0.7' }, [], '', false, false, 0])
+  const view=component(ui.SettingsView, { api: {} }, [{ ...ui.DEFAULTS, version: '1.0.8' }, [], '', false, false, 0])
   const output=text(view)
-  assert.match(output, /同砚 v1\.0\.7/)
+  assert.match(output, /同砚 v1\.0\.8/)
   for(const value of ['gpt-6.3-astra','gpt-6.1-sol','Openmind(me)','星驰api(me)','max / xhigh']) assert.ok(output.includes(value))
   assert.ok(find(view, node=>node.props?.role==='note'))
   assert.ok(!find(view, node=>['input','select'].includes(node.type)&&/reasoning|effort|depth/i.test(node.props?.name||'')))

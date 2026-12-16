@@ -105,7 +105,8 @@ function reviewTask(task) {
   if (task.taskKind !== undefined) return false
   const review = task.review
   return Boolean(review && !review.existingSession
-    && review.preset === 'dsh-stack' && review.provider && review.model
+    && typeof review.preset === 'string' && review.preset.trim()
+    && review.provider && review.model
     && (review.reasoningEffort === 'max' || review.reasoningEffort === 'xhigh'))
 }
 

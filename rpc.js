@@ -34,7 +34,7 @@ function settingsPatch(patch) {
   ])
   check(Object.keys(patch).length, '请提供需要更新的设置。')
   for (const [key, value] of Object.entries(patch)) {
-    if (key === 'reviewPreset') check(value === 'dsh-stack', '审查预设固定为 dsh-stack。')
+    if (key === 'reviewPreset') check(typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 64, '审查预设须为宿主预设 ID。')
     else if (key === 'schedulingPolicy') check(value === 'target-session', '调度策略固定为 target-session。')
     else if (key === 'defaultView') check(value === 'relationships' || value === 'tasks', '默认视图需为 relationships 或 tasks。')
     else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled'].includes(key)) {

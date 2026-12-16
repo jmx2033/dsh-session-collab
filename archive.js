@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-const PRESET = 'dsh-stack'
 const MAX_TIMER_DELAY = 2_147_483_647
 const SOURCE_KINDS = new Set([
   'user', 'model', 'tool', 'system-prompt', 'model-selection', 'tool-registry', 'action-cards',
@@ -117,7 +116,7 @@ function taskReason(sessionId, tasks, settings) {
     }
     if (task.requesterId === sessionId) return { reason: 'source-session' }
     if (task.targetSessionId !== sessionId) return { reason: 'relation-side-unknown' }
-    if (!task.review || task.review.preset !== PRESET) return { reason: 'manual-or-external-target' }
+    if (!task.review || typeof task.review.preset !== 'string' || !task.review.preset.trim()) return { reason: 'manual-or-external-target' }
     if (!Array.isArray(task.participants)) return { reason: 'task-participants-unknown' }
     const requesters = task.participants.filter(row => row?.role === 'requester' && row.sessionId === task.requesterId)
     const reviewers = task.participants.filter(row => row?.role === 'reviewer' && row.sessionId === sessionId)

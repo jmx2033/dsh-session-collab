@@ -746,14 +746,15 @@ test('settings reject legacy dispatch-limit edits and invalid product values', a
   const { call, calls, service } = await setup(t)
   service.pump = async () => { calls.push('pump') }
   for (const patch of [
-    {}, { reviewPreset: 'other' }, { maxConcurrent: 4 }, { pollIntervalMs: 1 }, { unknown: 0 },
+    {}, { reviewPreset: ' ' }, { maxConcurrent: 4 }, { pollIntervalMs: 1 }, { unknown: 0 },
     { smartWorkspace: 'yes' }, { pinnedCollaborations: ['relation'] }, { defaultView: 'other' },
     { showStats: 'false' }, { archiveConcurrency: -1 }, { temporaryArchiveMinutes: -1 },
     { historyRetentionDays: 0.5 }, { schedulingPolicy: 'global' },
   ]) {
     assert.equal((await call('settings/update', { patch })).error.code, 'invalid-input')
   }
-  const result = await call('settings/update', { patch: { archiveConcurrency: 4, reviewPreset: 'dsh-stack' } })
+  const result = await call('settings/update', { patch: { archiveConcurrency: 4, reviewPreset: 'standard' } })
+  assert.equal(result.value.settings.reviewPreset, 'standard')
   assert.equal(result.value.settings.maxConcurrent, 2)
   assert.equal(result.value.settings.archiveConcurrency, 4)
   assert.equal(result.value.settings.schedulingPolicy, 'target-session')

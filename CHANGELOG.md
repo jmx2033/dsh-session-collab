@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.0.8] - 2026-12-16
+
+- 审查预设改为设置项 `reviewPreset`（默认 `dsh-stack`）：设置页从宿主 `agentPresets.list()` 下拉选择；新建审查会话按所选预设创建并记录在 `review.preset`；宿主缺少所选预设（含默认 `dsh-stack`）时自动退化到 `standard`，仍不可用才报错。
+- 校验/归档/只读判定接受任意非空 `review.preset`（不再写死 `dsh-stack`）；设置页与提示词同步说明。
+
 ## [1.0.7] - 2026-12-16
 
 - 同砚恢复会话改走宿主官方 `sessionController.resolveAgent`（内部 `composeAgent(preset).setup` 挂载 preset 全套工具）；修复暂停/重载后被同砚唤醒的会话只剩 109 个全局工具、`pwsh`/`read`/`edit`/`grep`/`todo_write`/`skill` 等 27 个预设核心工具缺失报 `unknown tool "..."` 的问题。已释放的旧插件实例不再响应延迟的 `workspaceRegistry` 注入回调。

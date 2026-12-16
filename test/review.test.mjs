@@ -39,7 +39,8 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
     list() { return [...workspaces.values()] },
   }
   const presetService = {
-    async resolve(id) { return id === 'dsh-stack' ? { id } : { id, broken: 'missing' } },
+    async list() { return [{ id: 'dsh-stack', name: 'dsh-stack模式' }, { id: 'standard', name: 'standard' }] },
+    async resolve(id) { return id === 'dsh-stack' || id === 'standard' ? { id } : { id, broken: 'missing' } },
     composedPreset(agentCtx) { return agentCtx.preset },
   }
   function makeAgent(id, workspace, preset, cwd) {
@@ -154,6 +155,7 @@ test('settings persist in the plugin state file and return the live model catalo
   const initial = await reviews.getSettings()
   assert.equal(initial.settings.defaultWorkspace, f.defaultWorkspace)
   assert.deepEqual(initial.providers[0].models.map(row => row.id), ['gpt-6.3-astra', 'gpt-6.1-sol'])
+  assert.deepEqual(initial.presets.map(row => row.id), ['dsh-stack', 'standard'])
   const updated = await reviews.updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra', maxConcurrent: 3 })
   assert.equal(updated.settings.maxConcurrent, 3)
   assert.equal((await loadSettings(f.config)).reviewModel, 'gpt-6.3-astra')
@@ -164,6 +166,29 @@ test('settings persist in the plugin state file and return the live model catalo
   for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
     await assert.rejects(() => reviews.updateSettings({ maxConcurrent: value }), /non-negative safe integer/)
   }
+})
+
+test('review creation uses the configured preset and falls back to standard when dsh-stack is unavailable', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  await reviews.updateSettings({ reviewPreset: 'standard' })
+  const selected = await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '选中标准预设', acceptance: '按所选预设创建', requestId: 'req-preset-selected',
+  }, f.exec)
+  const selectedId = f.delegateCalls[0].args.targetSessionId
+  assert.equal(selected.review.preset, 'standard')
+  assert.equal(f.sessionMap.get(selectedId).ctx.preset, 'standard')
+
+  const g = await fixture()
+  t.after(g.dispose)
+  g.ctx.get('agentPresets').resolve = async id => id === 'standard' ? { id } : { id, broken: 'missing' }
+  const fallback = await g.createService().create({
+    sourceSessionId: g.exec.agent.id, task: '默认预设缺失回退', acceptance: '退化到标准预设', requestId: 'req-preset-fallback',
+  }, g.exec)
+  const fallbackId = g.delegateCalls[0].args.targetSessionId
+  assert.equal(fallback.review.preset, 'standard')
+  assert.equal(g.sessionMap.get(fallbackId).ctx.preset, 'standard')
 })
 
 test('review workspace follows source membership while explicit code paths stay independent', async t => {
