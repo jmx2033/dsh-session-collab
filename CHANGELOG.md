@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.1.1] - 2026-12-16
+
+- 经纬（dsh-jingwei）底座适配契约：`session-api.js` 版本化公开契约（`describeSessionApi`、角色快照/artifacts/checks 校验）；`role-sessions.js` 通用长期 Worker 会话 `ensure/create/restore`（`role-sessions.json` 持久化、幂等并发安全、配置版本策略 `versioned-reuse-structural-rollover`、解档重载、预设回退 `standard`、显式 `sessionId` 的真实 workspace/cwd 严格核验并 fail closed）；`store.js` 全局任务生命周期事件日志（`task.created/queued/dispatched/progress/completed/failed/cancelled/recovered/delivery-unknown/notification-consumed`，单调 `seq` + `taskId`）与按游标重放 `replayTaskEvents`；`runtime.js` finish/late-result 可选结构化 `artifacts`/`checks`（旧调用结果形状不变）；`index.js` 挂载 `sessionApi`/`roleSessions`/`taskEvents` 并扩展 `collab_finish` schema。
+- 修复：任务存储启动恢复转为 `delivery-unknown` 时在同一写回事务追加恰好一条 `task.delivery-unknown` 事件；已有角色记录显式传 `sessionId` 的 `ensure`/`restore` 同样核验位置；归档适配器在宿主 `SESSION_QUERY_SOURCE_CONFLICT` 时回退到 state/projections + live agent，仅在明确 idle/running 时给出活动状态，否则保持 unknown；归档器读取历史优先使用注入的 `sessionQuery`。
+- 测试：新增 `test/session-api` 相关契约测试（`finish-artifacts`、`role-sessions`、`task-events`、host-archive 冲突回退）；修复测试临时目录清理竞态；`npm test` 329/329、`node test/ui-acceptance.mjs` 125/125。
+
 ## [1.1.0] - 2026-12-16
 
 - 自动归档放宽任务关系：同砚创建的审查会话上，由 `collab_delegate` 发来的后续普通任务（`review` 仅有 fallback 元数据、无 `review.preset`/`participants`）不再被判为 `manual-or-external-target`，照常参与归档关系判定；仍要求目标侧关系、终态、结果已消费、无错误、未固定、空闲等全部条件。修复这类审查对话（如 `审查：读取转接词文件`、`审查：（你的上下文非常宝贵，因此`）永不自动归档的问题。

@@ -47,7 +47,7 @@ async function setup(t) {
   t.after(async () => {
     await service.dispose()
     pluginCleanup?.()
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
   const requesterExec = { agent: { id: 'session-requester', session: { header: { cwd: repo } } } }
   const targetExec = { agent: { id: 'session-worker' } }
