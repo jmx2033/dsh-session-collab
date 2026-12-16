@@ -465,6 +465,7 @@ test('session event ledger accepts contiguous sources without reading content, i
 test('sequence gaps, missing source envelopes, stream errors, and unexpected stream end fail closed', async () => {
   const cases = [
     stream => stream.push(eventFrame(1, 'model')),
+    stream => stream.push(eventFrame(0, undefined, 'user/message')),
     stream => stream.close(new Error('stream dropped')),
     stream => stream.close(),
   ]
@@ -617,7 +618,7 @@ test('persisted safe source ledger resumes after restart only when projection wa
     ledgerFile: humanLedger,
     inspect: async (sessionId, _count, { archived }) => ({
       archiveState: archived.has(sessionId) ? 'archived' : 'active', activity: 'idle', pinned: false,
-      projections: { kind: 'sequenced', asOfSeq: 1, values: { sessionListMetadata: { lastPromptAt: null } } },
+      projections: { kind: 'sequenced', asOfSeq: 1, values: { sessionListMetadata: { lastPromptAt: baseTime } } },
       cursor: 1,
     }),
   })
@@ -658,6 +659,23 @@ test('missing archive ledger is rebuilt from complete session history and archiv
   assert.equal(hasArchive(rejected), false)
   assert.equal(gapped.archived.has('session-review'), false)
   await gapped.manager.stop()
+
+  const sourceless = fixture({
+    inspect: inspectWith(3),
+    loadSessionHistory: async sessionId => ({
+      session: { id: sessionId }, inheritedEventCount: 0,
+      events: [
+        events[0],
+        events[1],
+        { type: 'user/message', seq: 2, time: baseTime, data: { id: 'm2' } },
+        events[3],
+      ],
+    }),
+  })
+  const unclassified = await sourceless.manager.start()
+  assert.equal(hasArchive(unclassified), false)
+  assert.equal(sourceless.archived.has('session-review'), false)
+  await sourceless.manager.stop()
 })
 
 test('loading persisted ledger suppresses writes until all safe entries are mounted', async t => {

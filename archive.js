@@ -309,7 +309,7 @@ export function createReviewArchiver({
         const metadata = projection?.values?.sessionListMetadata
         const restored = Number.isSafeInteger(snapshot?.cursor) && snapshot.cursor === saved.lastSeq
           && projection?.kind === 'sequenced' && projection.asOfSeq === saved.lastSeq
-          && metadata && Object.hasOwn(metadata, 'lastPromptAt') && metadata.lastPromptAt === null
+          && metadata && Object.hasOwn(metadata, 'lastPromptAt')
         if (!restored) {
           record.discarded = true
           record.abortController.abort()
@@ -358,7 +358,11 @@ export function createReviewArchiver({
     if (typeof type !== 'string' || !type) {
       markLedgerUnknown(sessionId, record, 'event type metadata missing')
     } else if (type === 'user/message') {
-      if (HUMAN_SOURCE_KINDS.has(sourceKind)) record.user = true
+      if (typeof sourceKind !== 'string' || !sourceKind) {
+        markLedgerUnknown(sessionId, record, 'user message source metadata missing')
+      } else if (HUMAN_SOURCE_KINDS.has(sourceKind)) {
+        record.user = true
+      }
       if (typeof messageId !== 'string' || !messageId) {
         markLedgerUnknown(sessionId, record, 'user message envelope incomplete')
       }
@@ -494,7 +498,10 @@ export function createReviewArchiver({
       }
       const data = event.data && typeof event.data === 'object' ? event.data : {}
       if (event.type === 'user/message') {
-        if (HUMAN_SOURCE_KINDS.has(data.source?.kind)) human = true
+        if (typeof data.source?.kind !== 'string' || !data.source.kind) {
+          throw new Error('session history message source metadata is missing')
+        }
+        if (HUMAN_SOURCE_KINDS.has(data.source.kind)) human = true
         if (typeof data.id !== 'string' || !data.id) throw new Error('session history message envelope is incomplete')
       } else if (event.type !== 'session/title' && HUMAN_SOURCE_KINDS.has(data.source?.kind)) {
         human = true

@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.0.9] - 2026-12-16
+
+- 自动续跑注入来源白名单补全：`xiaofeiyu-bridge`（记忆注入）、`tide-feeling`（潮信身体状态）、`st-stack-loop`、`repeat-tool-reminder` 不再被误判为“另一条用户消息”，修复审查任务上游失败后不重试、不切路由的问题。
+- 归档安全修复（复审 R1）：`user/message` 缺失 `source.kind` 时，实时 ledger 与历史重建都按“来源无法辨认”保守标记 unknown；未知非空 kind 仍放行。
+- 归档安全修复（复审 R2）：持久 ledger 启动恢复不再要求 `lastPromptAt === null`（仅要求字段存在），与放宽后的投影判定一致。
+- 测试：`test/fallback.test.mjs`、`test/archive.test.mjs` 补回归用例；`npm test` 312/312。
+
 ## [1.0.8] - 2026-12-16
 
 - 审查预设改为设置项 `reviewPreset`（默认 `dsh-stack`）：设置页从宿主 `agentPresets.list()` 下拉选择；新建审查会话按所选预设创建并记录在 `review.preset`；宿主缺少所选预设（含默认 `dsh-stack`）时自动退化到 `standard`，仍不可用才报错。
