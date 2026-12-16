@@ -332,9 +332,8 @@ test('completed task requires consumed source receipt and a valid completion tim
   }
 })
 
-test('manual, source-side, participant-side, and fixed relations never archive', async () => {
+test('source-side, participant-side, and fixed relations never archive', async () => {
   const cases = [
-    { label: 'manual target', row: task({ review: undefined }) },
     { label: 'target is source', row: task({ requesterId: 'session-review', participants: [{ sessionId: 'session-review', role: 'requester' }, { sessionId: 'session-other', role: 'reviewer' }] }) },
     { label: 'wrong participant role', row: task({ participants: [{ sessionId: 'session-review', role: 'requester' }, { sessionId: 'session-source', role: 'reviewer' }] }) },
   ]
@@ -349,6 +348,20 @@ test('manual, source-side, participant-side, and fixed relations never archive',
   await register(pinned)
   assert.equal(reason(await pinned.manager.reconcile('session-review'), 'pinned-relation'), true)
   await pinned.manager.stop()
+})
+
+test('general delegated follow-ups on a review-created session still count toward its archive relation', async () => {
+  const generic = task({ id: 'collab-delegate', review: undefined, participants: undefined, taskKind: 'delegate' })
+  const f = fixture({ tasks: [generic] })
+  await register(f)
+  assert.equal(hasArchive(await f.manager.reconcile('session-review')), true)
+  await f.manager.stop()
+
+  const unfinished = task({ id: 'collab-delegate-late', review: undefined, participants: undefined, taskKind: 'delegate', status: 'queued', notificationStatus: 'none', completedAt: undefined, notificationConsumedAt: undefined })
+  const pending = fixture({ tasks: [generic, unfinished] })
+  await register(pending)
+  assert.equal(hasArchive(await pending.manager.reconcile('session-review')), false)
+  await pending.manager.stop()
 })
 
 test('external, reserved-only, and restarted targets have no archival provenance', async () => {

@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.0] - 2026-12-16
+
+- 自动归档放宽任务关系：同砚创建的审查会话上，由 `collab_delegate` 发来的后续普通任务（`review` 仅有 fallback 元数据、无 `review.preset`/`participants`）不再被判为 `manual-or-external-target`，照常参与归档关系判定；仍要求目标侧关系、终态、结果已消费、无错误、未固定、空闲等全部条件。修复这类审查对话（如 `审查：读取转接词文件`、`审查：（你的上下文非常宝贵，因此`）永不自动归档的问题。
+- 测试：`test/archive.test.mjs` 新增普通 delegate 后续任务计入归档关系的用例；`npm test` 313/313（不含并行写入者未提交的额外测试）。
+
 ## [1.0.9] - 2026-12-16
 
 - 自动续跑注入来源白名单补全：`xiaofeiyu-bridge`（记忆注入）、`tide-feeling`（潮信身体状态）、`st-stack-loop`、`repeat-tool-reminder` 不再被误判为“另一条用户消息”，修复审查任务上游失败后不重试、不切路由的问题。

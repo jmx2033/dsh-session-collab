@@ -116,12 +116,13 @@ function taskReason(sessionId, tasks, settings) {
     }
     if (task.requesterId === sessionId) return { reason: 'source-session' }
     if (task.targetSessionId !== sessionId) return { reason: 'relation-side-unknown' }
-    if (!task.review || typeof task.review.preset !== 'string' || !task.review.preset.trim()) return { reason: 'manual-or-external-target' }
-    if (!Array.isArray(task.participants)) return { reason: 'task-participants-unknown' }
-    const requesters = task.participants.filter(row => row?.role === 'requester' && row.sessionId === task.requesterId)
-    const reviewers = task.participants.filter(row => row?.role === 'reviewer' && row.sessionId === sessionId)
-    if (requesters.length !== 1 || reviewers.length !== 1 || task.participants.length !== 2) {
-      return { reason: 'task-participants-unknown' }
+    if (task.participants !== undefined) {
+      if (!Array.isArray(task.participants)) return { reason: 'task-participants-unknown' }
+      const requesters = task.participants.filter(row => row?.role === 'requester' && row.sessionId === task.requesterId)
+      const reviewers = task.participants.filter(row => row?.role === 'reviewer' && row.sessionId === sessionId)
+      if (requesters.length !== 1 || reviewers.length !== 1 || task.participants.length !== 2) {
+        return { reason: 'task-participants-unknown' }
+      }
     }
     if (task.status === 'failed') return { reason: 'task-has-error' }
     if (task.status !== 'completed' && task.status !== 'cancelled') return { reason: 'task-not-terminal' }
