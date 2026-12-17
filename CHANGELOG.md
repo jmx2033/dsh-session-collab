@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.3] - 2026-12-17
+
+- 同砚自动创建/获取的审查会话默认开启 DSH「启用智能体团队协作」（`agentTeams.setEnabled(agent, true)`），审查者可使用智能体团队/子代理协助；先读取 `agentTeams.isEnabled(agent)`，已开启时不重复写入，关闭或未知时再开启；宿主无 `agentTeams` 服务时跳过，`setEnabled` 抛错时记录告警但不阻断审查创建/派发。
+- 测试：`test/review.test.mjs` 新增团队模式投影桩与用例（创建时开启一次、已开启再获取不重复写、关闭后再获取重新开启、`setEnabled` 抛错仍正常创建/获取并告警、无服务兼容）；`npm test` 333/333、`node test/ui-acceptance.mjs` 125/125。
+
 ## [1.1.2] - 2026-12-17
 
 - 修复 `collab_progress`/`collab_finish` 守卫拒绝提示：`taskId` 缺失或不匹配时明确返回当前活动任务的完整 `taskId`（含 `collab-` 前缀），避免模型漏传或去掉前缀后反复失败。`write-safety.js` 提示改为 `collaboration task ID does not match the active task; pass taskId "<id>" (include the full collab- prefix)`。
