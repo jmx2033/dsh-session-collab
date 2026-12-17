@@ -103,10 +103,22 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
       return { ...config }
     },
   }
+  const teamModeCalls = []
+  const teamEnabled = new Set()
+  const agentTeams = {
+    isEnabled(agent) { return teamEnabled.has(agent?.id) },
+    async setEnabled(agent, enabled, signal) {
+      teamModeCalls.push({ id: agent?.id, enabled })
+      if (enabled) teamEnabled.add(agent?.id)
+      else teamEnabled.delete(agent?.id)
+    },
+  }
+  const warnings = []
   const ctx = {
     get(name) {
-      return ({ llm, agentPresets: presetService, workspaceRegistry: registry, sessionController })[name]
+      return ({ llm, agentPresets: presetService, workspaceRegistry: registry, sessionController, agentTeams })[name]
     },
+    logger: { warn(message) { warnings.push(message) } },
   }
   const exec = {
     agent: {
@@ -127,7 +139,7 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
   }
   return {
     root, config, ctx, exec, llm, registry, sessionController, sessionMap, workspaces, modelRows,
-    repository, defaultWorkspace, delegateCalls, renames, titles,
+    repository, defaultWorkspace, delegateCalls, renames, titles, teamModeCalls, warnings,
     service,
     get resolveCount() { return resolveCount },
     get createCount() { return createCount },
@@ -189,6 +201,65 @@ test('review creation uses the configured preset and falls back to standard when
   const fallbackId = g.delegateCalls[0].args.targetSessionId
   assert.equal(fallback.review.preset, 'standard')
   assert.equal(g.sessionMap.get(fallbackId).ctx.preset, 'standard')
+})
+
+test('review sessions automatically enable Agent Teams on creation and only re-enable when disabled on acquisition', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id, task: '审查并可用子代理协助', acceptance: '需要时可创建子代理', requestId: 'req-team-mode',
+  }, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  assert.deepEqual(f.teamModeCalls, [{ id: targetId, enabled: true }])
+  assert.equal(receipt.review.preset, 'dsh-stack')
+
+  const acquired = await acquireReviewAgent(f.ctx, targetId, receipt.review)
+  assert.equal(acquired, f.sessionMap.get(targetId))
+  assert.deepEqual(f.teamModeCalls, [{ id: targetId, enabled: true }], 'already enabled session is not written again')
+
+  f.ctx.get('agentTeams').isEnabled = () => false
+  await acquireReviewAgent(f.ctx, targetId, receipt.review)
+  assert.deepEqual(f.teamModeCalls, [
+    { id: targetId, enabled: true },
+    { id: targetId, enabled: true },
+  ], 'disabled review session is re-enabled on acquisition')
+})
+
+test('review creation and acquisition survive Agent Teams enable failures', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  f.ctx.get('agentTeams').setEnabled = async () => { throw new Error('team state persist denied') }
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id, task: '团队开关失败仍能审查', acceptance: '审查创建成功', requestId: 'req-team-fail',
+  }, f.exec)
+  assert.equal(receipt.taskId, 'task-1')
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  assert.equal(f.sessionMap.has(targetId), true)
+  assert.ok(f.warnings.some(message => message.includes('team mode could not be enabled')))
+  const acquired = await acquireReviewAgent(f.ctx, targetId, receipt.review)
+  assert.equal(acquired, f.sessionMap.get(targetId))
+  assert.ok(f.warnings.filter(message => message.includes('team mode could not be enabled')).length >= 2)
+})
+
+test('review sessions without an Agent Teams service still create and acquire normally', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const get = f.ctx.get.bind(f.ctx)
+  f.ctx.get = name => (name === 'agentTeams' ? undefined : get(name))
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id, task: '宿主无团队服务', acceptance: '兼容', requestId: 'req-no-team',
+  }, f.exec)
+  assert.equal(receipt.taskId, 'task-1')
+  assert.equal(f.teamModeCalls.length, 0)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  assert.equal(await acquireReviewAgent(f.ctx, targetId, receipt.review), f.sessionMap.get(targetId))
+  assert.equal(f.teamModeCalls.length, 0)
 })
 
 test('review workspace follows source membership while explicit code paths stay independent', async t => {

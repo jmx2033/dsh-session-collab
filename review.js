@@ -110,6 +110,19 @@ async function applyReviewSessionTitle(ctx, controller, sessionId, title) {
   }
 }
 
+async function enableReviewTeamMode(ctx, agent, sessionId) {
+  const agentTeams = hostService(ctx, 'agentTeams')
+  if (typeof agentTeams?.setEnabled !== 'function') return false
+  try {
+    if (typeof agentTeams.isEnabled === 'function' && agentTeams.isEnabled(agent) === true) return true
+    await agentTeams.setEnabled(agent, true)
+    return true
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: review session team mode could not be enabled for ${sessionId}: ${error?.message || error}`)
+    return false
+  }
+}
+
 function modelIdentity(value) {
   return value && typeof value.provider === 'string' && typeof value.model === 'string'
     ? { provider: value.provider, model: value.model }
@@ -399,6 +412,7 @@ export async function acquireReviewAgent(ctx, id, review) {
       ctx.logger?.warn?.(`review session ${id} could not persist its model selection (${error.message}); using its live route ${after.provider}/${after.model}`)
     }
   }
+  await enableReviewTeamMode(ctx, agent, id)
   return agent
 }
 
@@ -558,6 +572,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
       }
       await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
+      await enableReviewTeamMode(ctx, agent, record.sessionId)
       await service.initialize?.()
       const previous = service.store && (await service.store.list()).find(row => row.requesterId === requesterId && row.requestId === requestId)
       if (previous) record.review = previous.review || record.review
