@@ -132,6 +132,27 @@ test('access modes require explicit repo-relative scopes only for writes', () =>
   }
 })
 
+test('collab progress and finish denials include the exact active task id for missing or mismatched taskIds', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
+  for (const name of ['collab_progress', 'collab_finish']) {
+    for (const args of [
+      { summary: 'missing id' },
+      { taskId: 'collab-active-without-prefix', summary: 'wrong id' },
+      { taskId: '70b72f4b-3a98-4b25-a1de-b976eae415ea', summary: 'id without collab- prefix' },
+      { taskId: '', summary: 'empty id' },
+    ]) {
+      const prepared = await worker.prepare(name, args)
+      assert.equal(prepared.kind, 'post-result', `${name} ${JSON.stringify(args)} must be denied`)
+      assert.equal(prepared.result.isError, true)
+      assert.match(prepared.result.error.message, /collaboration task ID does not match the active task/)
+      assert.match(prepared.result.error.message, /pass taskId "collab-active" \(include the full collab- prefix\)/)
+    }
+    const allowed = await worker.prepare(name, { taskId: 'collab-active', summary: 'correct id' })
+    assert.equal(allowed.kind, 'dispatch', `${name} with the full active task id is allowed`)
+  }
+  assert.equal(worker.calls.length, 0, 'guard must decide before any tool body is dispatched')
+})
+
 test('official ToolsService pipeline allows only scoped reads and scoped writes', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
   const read = await worker.prepare('read', { file_path: 'src/input.js' })

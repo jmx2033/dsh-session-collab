@@ -201,7 +201,9 @@ function decideTool(exec, policy, actualPath) {
   if (policy.kind !== 'active') return denial('task state is unknown; execution is denied')
   if (exec.name === 'working_directory' || exec.name === 'todo_write') return undefined
   if (['collab_progress', 'collab_finish'].includes(exec.name)) {
-    return exec.arguments?.taskId === policy.task.id ? undefined : denial('collaboration task ID does not match the active task')
+    return exec.arguments?.taskId === policy.task.id
+      ? undefined
+      : denial(`collaboration task ID does not match the active task; pass taskId "${policy.task.id}" (include the full collab- prefix)`)
   }
   if (MUTATION_TOOLS.has(exec.name)) {
     if (policy.accessMode !== 'write') return denial('task is read-only; write authorization is required')

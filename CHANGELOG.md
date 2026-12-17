@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.2] - 2026-12-17
+
+- 修复 `collab_progress`/`collab_finish` 守卫拒绝提示：`taskId` 缺失或不匹配时明确返回当前活动任务的完整 `taskId`（含 `collab-` 前缀），避免模型漏传或去掉前缀后反复失败。`write-safety.js` 提示改为 `collaboration task ID does not match the active task; pass taskId "<id>" (include the full collab- prefix)`。
+- 测试：`test/write-safety.test.mjs` 新增回归（缺失/空/错误/去前缀 taskId 均拒绝且提示包含完整 ID；正确完整 ID 放行）；`npm test` 330/330、`node test/ui-acceptance.mjs` 125/125。
+
 ## [1.1.1] - 2026-12-16
 
 - 经纬（dsh-jingwei）底座适配契约：`session-api.js` 版本化公开契约（`describeSessionApi`、角色快照/artifacts/checks 校验）；`role-sessions.js` 通用长期 Worker 会话 `ensure/create/restore`（`role-sessions.json` 持久化、幂等并发安全、配置版本策略 `versioned-reuse-structural-rollover`、解档重载、预设回退 `standard`、显式 `sessionId` 的真实 workspace/cwd 严格核验并 fail closed）；`store.js` 全局任务生命周期事件日志（`task.created/queued/dispatched/progress/completed/failed/cancelled/recovered/delivery-unknown/notification-consumed`，单调 `seq` + `taskId`）与按游标重放 `replayTaskEvents`；`runtime.js` finish/late-result 可选结构化 `artifacts`/`checks`（旧调用结果形状不变）；`index.js` 挂载 `sessionApi`/`roleSessions`/`taskEvents` 并扩展 `collab_finish` schema。
