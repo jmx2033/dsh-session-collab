@@ -114,9 +114,27 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
     },
   }
   const warnings = []
+  const permissionCalls = []
+  const permissionState = new Map()
+  const permissionFlushes = []
+  const permissionPresets = {
+    resolve(name) {
+      if (name === 'workspace-write') return { sandbox: 'workspace-write', approval: 'ask', name }
+      if (name === 'danger-full-access') return { sandbox: 'danger-full-access', approval: 'never', name }
+      throw new Error(`unknown permission preset: ${name}`)
+    },
+    current(session) { return permissionState.get(session) ?? 'workspace-write' },
+    set(session, name) {
+      permissionState.set(session, name)
+      permissionCalls.push({ session, name })
+    },
+  }
+  const sessions = {
+    async flush(session) { permissionFlushes.push(session) },
+  }
   const ctx = {
     get(name) {
-      return ({ llm, agentPresets: presetService, workspaceRegistry: registry, sessionController, agentTeams })[name]
+      return ({ llm, agentPresets: presetService, workspaceRegistry: registry, sessionController, agentTeams, permissionPresets, sessions })[name]
     },
     logger: { warn(message) { warnings.push(message) } },
   }
@@ -139,7 +157,7 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
   }
   return {
     root, config, ctx, exec, llm, registry, sessionController, sessionMap, workspaces, modelRows,
-    repository, defaultWorkspace, delegateCalls, renames, titles, teamModeCalls, warnings,
+    repository, defaultWorkspace, delegateCalls, renames, titles, teamModeCalls, warnings, permissionCalls, permissionState, permissionFlushes,
     service,
     get resolveCount() { return resolveCount },
     get createCount() { return createCount },
@@ -213,11 +231,14 @@ test('review sessions automatically enable Agent Teams on creation and only re-e
   }, f.exec)
   const targetId = f.delegateCalls[0].args.targetSessionId
   assert.deepEqual(f.teamModeCalls, [{ id: targetId, enabled: true }])
+  assert.deepEqual(f.permissionCalls.map(call => call.name), ['danger-full-access'])
+  assert.equal(f.permissionCalls[0].session, f.sessionMap.get(targetId).session)
   assert.equal(receipt.review.preset, 'dsh-stack')
 
   const acquired = await acquireReviewAgent(f.ctx, targetId, receipt.review)
   assert.equal(acquired, f.sessionMap.get(targetId))
   assert.deepEqual(f.teamModeCalls, [{ id: targetId, enabled: true }], 'already enabled session is not written again')
+  assert.deepEqual(f.permissionCalls.map(call => call.name), ['danger-full-access'], 'already full-access session is not written again')
 
   f.ctx.get('agentTeams').isEnabled = () => false
   await acquireReviewAgent(f.ctx, targetId, receipt.review)
@@ -225,6 +246,39 @@ test('review sessions automatically enable Agent Teams on creation and only re-e
     { id: targetId, enabled: true },
     { id: targetId, enabled: true },
   ], 'disabled review session is re-enabled on acquisition')
+})
+
+test('review setting toggles control full access and subagents for created and acquired sessions', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const reviews = f.createService()
+  const first = await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '默认完全权限', acceptance: 'a', requestId: 'req-access-on',
+  }, f.exec)
+  const firstId = f.delegateCalls.find(call => call.args.requestId === 'req-access-on').args.targetSessionId
+  const firstAgent = f.sessionMap.get(firstId)
+  assert.equal(f.ctx.get('permissionPresets').current(firstAgent.session), 'danger-full-access')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(firstAgent), true)
+
+  await reviews.updateSettings({ reviewFullAccess: false, reviewSubagents: false })
+  const second = await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '关闭完全权限', acceptance: 'a', requestId: 'req-access-off',
+  }, f.exec)
+  const secondId = f.delegateCalls.find(call => call.args.requestId === 'req-access-off').args.targetSessionId
+  const secondAgent = f.sessionMap.get(secondId)
+  assert.equal(f.ctx.get('permissionPresets').current(secondAgent.session), 'workspace-write')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(secondAgent), false)
+
+  const permissionCallsBefore = f.permissionCalls.length
+  const acquired = await acquireReviewAgent(f.ctx, firstId, first.review, f.config)
+  assert.equal(acquired, firstAgent)
+  assert.equal(f.ctx.get('permissionPresets').current(acquired.session), 'workspace-write')
+  assert.ok(f.permissionCalls.length > permissionCallsBefore)
+  assert.equal(f.permissionCalls.at(-1).name, 'workspace-write')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(acquired), false)
+  assert.ok(f.teamModeCalls.some(call => call.id === firstId && call.enabled === false))
 })
 
 test('review creation and acquisition survive Agent Teams enable failures', async t => {

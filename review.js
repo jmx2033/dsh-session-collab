@@ -110,17 +110,49 @@ async function applyReviewSessionTitle(ctx, controller, sessionId, title) {
   }
 }
 
-async function enableReviewTeamMode(ctx, agent, sessionId) {
+async function enableReviewTeamMode(ctx, agent, sessionId, enabled = true) {
   const agentTeams = hostService(ctx, 'agentTeams')
   if (typeof agentTeams?.setEnabled !== 'function') return false
+  const desired = enabled !== false
   try {
-    if (typeof agentTeams.isEnabled === 'function' && agentTeams.isEnabled(agent) === true) return true
-    await agentTeams.setEnabled(agent, true)
+    const current = typeof agentTeams.isEnabled === 'function' ? agentTeams.isEnabled(agent) : undefined
+    if (current === desired) return true
+    await agentTeams.setEnabled(agent, desired)
     return true
   } catch (error) {
-    ctx.logger?.warn?.(`session-collab: review session team mode could not be enabled for ${sessionId}: ${error?.message || error}`)
+    ctx.logger?.warn?.(`session-collab: review session team mode could not be ${desired ? 'enabled' : 'disabled'} for ${sessionId}: ${error?.message || error}`)
     return false
   }
+}
+
+async function applyReviewPermissionMode(ctx, agent, sessionId, fullAccess = true) {
+  const permissionPresets = hostService(ctx, 'permissionPresets')
+  if (typeof permissionPresets?.set !== 'function') return false
+  let name = fullAccess === false ? 'workspace-write' : 'danger-full-access'
+  try {
+    if (typeof permissionPresets.resolve === 'function') {
+      try {
+        permissionPresets.resolve(name)
+      } catch {
+        name = undefined
+      }
+    }
+    if (!name) return false
+    const current = typeof permissionPresets.current === 'function' ? permissionPresets.current(agent.session) : undefined
+    if (current === name) return true
+    permissionPresets.set(agent.session, name)
+    const sessions = hostService(ctx, 'sessions')
+    if (typeof sessions?.flush === 'function') await sessions.flush(agent.session)
+    return true
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: review session permission preset could not be applied for ${sessionId}: ${error?.message || error}`)
+    return false
+  }
+}
+
+async function applyReviewSessionModes(ctx, agent, sessionId, settings) {
+  await enableReviewTeamMode(ctx, agent, sessionId, settings?.reviewSubagents !== false)
+  await applyReviewPermissionMode(ctx, agent, sessionId, settings?.reviewFullAccess !== false)
 }
 
 function modelIdentity(value) {
@@ -378,7 +410,7 @@ async function availableLiveRoute(llm, selection) {
   }
 }
 
-export async function acquireReviewAgent(ctx, id, review) {
+export async function acquireReviewAgent(ctx, id, review, config) {
   const agent = await verifyReviewSession(ctx, id, review)
   let route = { provider: review?.provider, model: review?.model, reasoningEffort: review?.reasoningEffort }
   if (!route.provider || !route.model || !EFFORT_PRIORITY.includes(route.reasoningEffort)) {
@@ -412,7 +444,10 @@ export async function acquireReviewAgent(ctx, id, review) {
       ctx.logger?.warn?.(`review session ${id} could not persist its model selection (${error.message}); using its live route ${after.provider}/${after.model}`)
     }
   }
-  await enableReviewTeamMode(ctx, agent, id)
+  const reviewSettings = config === undefined
+    ? { reviewFullAccess: true, reviewSubagents: true }
+    : await loadSettings(config)
+  await applyReviewSessionModes(ctx, agent, id, reviewSettings)
   return agent
 }
 
@@ -572,7 +607,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
       }
       await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
-      await enableReviewTeamMode(ctx, agent, record.sessionId)
+      await applyReviewSessionModes(ctx, agent, record.sessionId, await loadSettings(config))
       await service.initialize?.()
       const previous = service.store && (await service.store.list()).find(row => row.requesterId === requesterId && row.requestId === requestId)
       if (previous) record.review = previous.review || record.review

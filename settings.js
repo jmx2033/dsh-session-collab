@@ -16,6 +16,8 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   archiveConcurrency: 1,
   pollIntervalMs: 5000,
   reviewPreset: REVIEW_PRESET,
+  reviewFullAccess: true,
+  reviewSubagents: true,
   defaultView: 'relationships',
   showStats: true,
   moveCompletedToHistory: true,
@@ -57,7 +59,7 @@ export function normalizeSettings(value = {}) {
   if (settings.defaultView !== 'relationships' && settings.defaultView !== 'tasks') {
     throw new TypeError('defaultView must be relationships or tasks')
   }
-  for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) {
+  for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }
   for (const key of ['maxConcurrent', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) {

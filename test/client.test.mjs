@@ -155,6 +155,13 @@ test('review preset defaults to dsh-stack and accepts selectable presets', () =>
   assert.equal(ui.normalizeSettings({ reviewPreset: 'standard' }).reviewPreset, 'standard')
   assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: 'standard' }).reviewPreset, 'standard')
   assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: ' ' }), /请选择审查预设/)
+  assert.equal(ui.DEFAULTS.reviewFullAccess, true)
+  assert.equal(ui.DEFAULTS.reviewSubagents, true)
+  const modes = ui.settingsPatch({ ...ui.DEFAULTS, reviewFullAccess: false, reviewSubagents: false })
+  assert.equal(modes.reviewFullAccess, false)
+  assert.equal(modes.reviewSubagents, false)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewFullAccess: 'yes' }), /布尔/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewSubagents: 1 }), /布尔/)
 })
 
 test('settings accept nonnegative safe archive concurrency integers and a nonempty workspace', () => {

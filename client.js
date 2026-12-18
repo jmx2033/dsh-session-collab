@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -145,7 +145,7 @@ window.__ModuleLoader__.load({
       if (!defaultWorkspace) throw new Error('请填写默认审查工作区。')
       if (!['relationships', 'tasks'].includes(settings.defaultView)) throw new Error('请选择有效的默认视角。')
       const booleans = {}
-      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) {
+      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
         if (typeof settings[key] !== 'boolean') throw new Error('显示和归档开关须为布尔值。')
         booleans[key] = settings[key]
       }
@@ -849,6 +849,11 @@ window.__ModuleLoader__.load({
           h('section', { className: 'ty-settings-section' }, h('h3', null, '审查工作区'),
             h('label', null, '默认工作区', h('input', { required: true, value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.smartWorkspace, disabled: busy, onChange: event => update('smartWorkspace', event.target.checked) }), '智能选择工作区'), h('p', { className: 'ty-note' }, '开启时优先复用宿主识别到的合适工作区；无法匹配时使用默认工作区。')),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话权限'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewFullAccess', checked: draft.reviewFullAccess, disabled: busy, onChange: event => update('reviewFullAccess', event.target.checked) }), '审查会话使用完全权限'),
+            h('p', { className: 'ty-note' }, '开启后新建或再次获取的审查会话使用 danger-full-access（完全文件访问、无需审批）；关闭则使用 workspace-write。'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewSubagents', checked: draft.reviewSubagents, disabled: busy, onChange: event => update('reviewSubagents', event.target.checked) }), '审查会话启用子代理'),
+            h('p', { className: 'ty-note' }, '开启后自动打开 DSH 的“启用智能体团队协作”，审查者可使用子代理协助；关闭时审查会话不启用团队协作。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),

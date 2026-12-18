@@ -81,7 +81,7 @@ export function apply(ctx, config = {}) {
     }
     return result
   }
-  service.setReviewAcquirer((id, review) => acquireReviewAgent(ctx, id, review))
+  service.setReviewAcquirer((id, review) => acquireReviewAgent(ctx, id, review, config))
   service.setFallbackAttacher(args => attachFallback(args))
   service.setArchiveLifecycleListener({
     onTaskCompleted: (sessionId, taskId) => archiver.onTaskCompleted(sessionId, taskId),

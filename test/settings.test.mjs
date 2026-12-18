@@ -41,6 +41,8 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(settings.moveCompletedToHistory, true)
   assert.equal(settings.moveCancelledToHistory, true)
   assert.equal(settings.autoArchiveEnabled, true)
+  assert.equal(settings.reviewFullAccess, true)
+  assert.equal(settings.reviewSubagents, true)
   assert.equal(settings.temporaryArchiveMinutes, 30)
   assert.equal(settings.reusedArchiveHours, 24)
   assert.deepEqual(settings.pinnedCollaborations, [])
@@ -50,12 +52,15 @@ test('new flat product settings persist while retaining the legacy concurrency v
 
   const saved = await saveSettings(config, {
     defaultView: 'tasks', showStats: false, temporaryArchiveMinutes: 0, archiveConcurrency: 3,
+    reviewFullAccess: false, reviewSubagents: false,
     routePool: [' openminds-me/gpt-6.1-sol ', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.1-sol', ''],
     pinnedCollaborations: ['["session-origin","session-review"]', '["session-origin","session-review"]'],
     historyRetentionDays: 7,
   })
   assert.equal(saved.maxConcurrent, 6)
   assert.equal(saved.defaultView, 'tasks')
+  assert.equal(saved.reviewFullAccess, false)
+  assert.equal(saved.reviewSubagents, false)
   assert.equal(saved.temporaryArchiveMinutes, 0)
   assert.equal(saved.archiveConcurrency, 3)
   assert.deepEqual(saved.routePool, ['openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra'])
@@ -71,7 +76,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
 test('product settings strictly validate types, nonnegative safe durations, and bounded pins', () => {
   assert.equal(normalizeSettings({ schedulingPolicy: 'global' }).schedulingPolicy, 'target-session')
   assert.equal(normalizeSettings({ pinnedCollaborations: ['relation', 'relation', 'other'] }).pinnedCollaborations.length, 2)
-  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) {
+  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
     for (const value of [1, 'true', null]) {
       assert.throws(() => normalizeSettings({ [key]: value }), new RegExp(key))
     }
