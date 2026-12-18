@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.1.4] - 2026-12-18
+
+- 审查会话默认「完全权限」：`reviewFullAccess` 默认 `true`，同砚创建/再次获取审查会话时应用宿主 `permissionPresets` 的 `danger-full-access`（sandbox `danger-full-access` + approval `never`）；关闭时应用 `workspace-write`。宿主无权限服务、预设不可用或应用失败时跳过/告警，不阻断审查。
+- 设置页新增「审查会话权限」区块两个开关：`reviewFullAccess`（审查会话使用完全权限）与 `reviewSubagents`（审查会话启用子代理，对应 DSH「启用智能体团队协作」，默认 `true`）；`settings.js`、RPC `settings/update` 与客户端保存校验同步支持并严格校验布尔值。`reviewSubagents` 关闭时审查会话不再自动开启（已开启的会在再次获取时关闭）。
+- 测试：`test/review.test.mjs` 新增权限预设桩并覆盖默认完全权限、设置开关关闭后新建/再次获取应用 `workspace-write` 与关闭团队模式；`settings/rpc/client` 测试补新开关；`ui-acceptance` 增加两个 checkbox 默认开启、保存关闭与重新打开回显检查。`npm test` 334/334、`node test/ui-acceptance.mjs` 126/126。
+
 ## [1.1.3] - 2026-12-17
 
 - 同砚自动创建/获取的审查会话默认开启 DSH「启用智能体团队协作」（`agentTeams.setEnabled(agent, true)`），审查者可使用智能体团队/子代理协助；先读取 `agentTeams.isEnabled(agent)`，已开启时不重复写入，关闭或未知时再开启；宿主无 `agentTeams` 服务时跳过，`setEnabled` 抛错时记录告警但不阻断审查创建/派发。
