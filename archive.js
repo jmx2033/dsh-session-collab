@@ -184,6 +184,7 @@ export function createReviewArchiver({
   let activeArchives = 0
   let started = false
   let stopped = false
+  let startupReconcileTimer
 
   function logError(sessionId, error) {
     logger?.error?.(`session-collab auto-archive ${sessionId}: ${errorText(error)}`)
@@ -745,7 +746,7 @@ export function createReviewArchiver({
     return output
   }
 
-  async function reconcile(sessionId) {
+  async function reconcile(sessionId, { workerLimit } = {}) {
     const output = result()
     if (!started || stopped) {
       addSkip(output, sessionId || '', 'archiver-not-running')
@@ -767,12 +768,27 @@ export function createReviewArchiver({
       logError(sessionId || 'unknown', error)
       return output
     }
+    let archivedIds
+    if (sessionId === undefined && typeof adapter.archivedSessionIds === 'function') {
+      try {
+        const listed = await adapter.archivedSessionIds()
+        if (Array.isArray(listed)) archivedIds = new Set(listed)
+      } catch {
+        // 读不到归档集合时不做预过滤，退回逐个检查（结果不变，只是更慢）。
+      }
+    }
     const ids = sessionId === undefined
-      ? [...new Set(tasks.filter(row => row && typeof row.targetSessionId === 'string' && createdIds.has(row.targetSessionId)).map(row => row.targetSessionId))]
+      ? [...new Set(tasks
+        .filter(row => row && typeof row.targetSessionId === 'string' && createdIds.has(row.targetSessionId))
+        .map(row => row.targetSessionId))]
+        .filter(id => !archivedIds?.has(id))
       : [requiredId(sessionId, 'sessionId')]
     if (ids.length === 0) return output
     let nextIndex = 0
-    const workerCount = settings.archiveConcurrency === 0 ? ids.length : Math.min(ids.length, settings.archiveConcurrency)
+    const configuredWorkers = settings.archiveConcurrency === 0 ? ids.length : Math.min(ids.length, settings.archiveConcurrency)
+    const workerCount = Number.isSafeInteger(workerLimit) && workerLimit > 0
+      ? Math.min(configuredWorkers, workerLimit)
+      : configuredWorkers
     const workers = Array.from({ length: workerCount }, async () => {
       while (nextIndex < ids.length) {
         const id = ids[nextIndex++]
@@ -822,7 +838,7 @@ export function createReviewArchiver({
     })
   }
 
-  async function start() {
+  async function start({ deferReconcile = false, reconcileDelayMs = 15_000, workerLimit = 2 } = {}) {
     if (started && !stopped) return result()
     stopped = false
     started = true
@@ -837,6 +853,19 @@ export function createReviewArchiver({
     }
     if (stopped) return result()
     if (ledger.size > 0) schedulePersist()
+    // 启动巡检会逐个检查每个已委派任务，每个 inspectSession 都触发一次 sessionController.list()；
+    // 会话多、投影缓存冷时等于把全量日志解码放大 N 倍，直接把宿主卡到发不出 ready。
+    // 宿主启动传入 deferReconcile，让 ready 先完成，巡检延后并限制并发，避免拖死启动。
+    if (deferReconcile) {
+      if (startupReconcileTimer !== undefined) clearTimeoutFn(startupReconcileTimer)
+      startupReconcileTimer = setTimeoutFn(() => {
+        startupReconcileTimer = undefined
+        if (!started || stopped) return
+        void reconcile(undefined, { workerLimit }).catch(error => logError('startup-reconcile', error))
+      }, Math.min(MAX_TIMER_DELAY, Math.max(0, reconcileDelayMs)))
+      startupReconcileTimer?.unref?.()
+      return result()
+    }
     return reconcile()
   }
 
@@ -844,6 +873,10 @@ export function createReviewArchiver({
     const wasLoading = loading
     stopped = true
     started = false
+    if (startupReconcileTimer !== undefined) {
+      clearTimeoutFn(startupReconcileTimer)
+      startupReconcileTimer = undefined
+    }
     for (const id of [...timers.keys()]) clearTimer(timers, id)
     for (const id of [...eventTimers.keys()]) clearTimer(eventTimers, id)
     for (const record of ledger.values()) record.abortController.abort()

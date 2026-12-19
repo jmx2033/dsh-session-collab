@@ -442,6 +442,11 @@ test('review creation mounts dsh-stack and the selected max-depth Astra model be
   assert.equal(f.delegateCalls.length, 1)
   assert.equal(f.renames.length, 1)
   f.titles.delete(agent.id)
+  // 模拟历史遗留：记录里没有 sessionTitle，回填才会检查并补写
+  const reviewStatePath = resolveReviewStateFile(f.config)
+  const persisted = JSON.parse(await readFile(reviewStatePath, 'utf8'))
+  for (const record of persisted.requests) delete record.sessionTitle
+  await writeFile(reviewStatePath, JSON.stringify(persisted))
   const backfilled = await reviews.backfillReviewTitles()
   assert.deepEqual(backfilled, { renamed: 1, failed: 0 })
   assert.equal(f.renames.at(-1).title, '审查：方案评审')
@@ -795,4 +800,101 @@ test('review recovery rejects a live agent whose preset or model no longer match
   assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), f.sessionMap.get(id))
   f.sessionMap.get(id).ctx.preset = 'standard'
   await assert.rejects(() => acquireReviewAgent(f.ctx, id, receipt.review), /not physically mounted/)
+})
+
+test('backfillReviewTitles queries per-session projections and skips the full session list', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const reviews = f.createService()
+  await reviews.create({
+    sourceSessionId: f.exec.agent.id,
+    task: '检查回填',
+    acceptance: '确认不回表全量会话',
+    requestId: 'req-backfill-proj',
+  }, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  f.titles.delete(targetId)
+  // 模拟历史记录：写入时没有记下 sessionTitle，才会进入回填
+  const reviewStatePath = resolveReviewStateFile(f.config)
+  const persisted = JSON.parse(await readFile(reviewStatePath, 'utf8'))
+  for (const record of persisted.requests) delete record.sessionTitle
+  await writeFile(reviewStatePath, JSON.stringify(persisted))
+  let listCalls = 0
+  f.sessionController.list = async () => {
+    listCalls += 1
+    throw new Error('full list should not be called when projections is available')
+  }
+  let projectionCalls = 0
+  f.sessionController.projections = async ({ sessionId }) => {
+    projectionCalls += 1
+    const title = f.titles.get(sessionId)
+    return { kind: 'sequenced', asOfSeq: 1, values: { title: typeof title === 'string' ? title : null } }
+  }
+  const backfilled = await reviews.backfillReviewTitles()
+  assert.deepEqual(backfilled, { renamed: 1, failed: 0 })
+  assert.equal(listCalls, 0)
+  assert.ok(projectionCalls >= 2)
+  assert.equal(f.renames.at(-1).title, '审查：方案评审')
+})
+
+test('backfillReviewTitles never falls back to full list when targeted projections error or return nothing', async t => {
+  const setupPending = async (label, project) => {
+    const f = await fixture()
+    t.after(f.dispose)
+    const sourceWorkspace = await f.registry.create(f.repository)
+    sourceWorkspace.sessionIds.push(f.exec.agent.id)
+    const reviews = f.createService()
+    await reviews.create({
+      sourceSessionId: f.exec.agent.id, task: `回填降级 ${label}`, acceptance: '不回退全量', requestId: `req-backfill-${label}`,
+    }, f.exec)
+    const reviewStatePath = resolveReviewStateFile(f.config)
+    const persisted = JSON.parse(await readFile(reviewStatePath, 'utf8'))
+    for (const record of persisted.requests) delete record.sessionTitle
+    await writeFile(reviewStatePath, JSON.stringify(persisted))
+    let listCalls = 0
+    f.sessionController.list = async () => {
+      listCalls += 1
+      throw new Error('full list must not be called when projections exists')
+    }
+    f.sessionController.projections = project
+    return { f, reviews, get listCalls() { return listCalls } }
+  }
+
+  const errored = await setupPending('error', async () => { throw new Error('projection transient failure') })
+  const erroredResult = await errored.reviews.backfillReviewTitles()
+  assert.deepEqual(erroredResult, { renamed: 1, failed: 0 })
+  assert.equal(errored.listCalls, 0)
+  assert.ok(errored.f.warnings.some(message => message.includes('review title projection failed')))
+
+  const empty = await setupPending('undefined', async () => undefined)
+  const emptyResult = await empty.reviews.backfillReviewTitles()
+  assert.deepEqual(emptyResult, { renamed: 1, failed: 0 })
+  assert.equal(empty.listCalls, 0)
+})
+
+test('backfillReviewTitles uses and warns about legacy full list only when projections API is missing', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const reviews = f.createService()
+  await reviews.create({
+    sourceSessionId: f.exec.agent.id, task: '旧宿主回填', acceptance: '仅缺 API 时兜底', requestId: 'req-backfill-legacy',
+  }, f.exec)
+  const reviewStatePath = resolveReviewStateFile(f.config)
+  const persisted = JSON.parse(await readFile(reviewStatePath, 'utf8'))
+  for (const record of persisted.requests) delete record.sessionTitle
+  await writeFile(reviewStatePath, JSON.stringify(persisted))
+  f.sessionController.projections = undefined
+  let listCalls = 0
+  f.sessionController.list = async () => {
+    listCalls += 1
+    return { items: [{ sessionId: 'session-source', projections: { values: { title: '方案评审' } } }] }
+  }
+  const backfilled = await reviews.backfillReviewTitles()
+  assert.deepEqual(backfilled, { renamed: 1, failed: 0 })
+  assert.equal(listCalls, 1)
+  assert.equal(f.warnings.filter(message => message.includes('legacy sessionController.list()')).length, 1)
 })

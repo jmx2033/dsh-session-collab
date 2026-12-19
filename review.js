@@ -660,24 +660,69 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   async function backfillReviewTitles() {
     const controller = hostService(ctx, 'sessionController')
-    if (typeof controller?.rename !== 'function' || typeof controller?.list !== 'function') return { renamed: 0, failed: 0 }
+    if (typeof controller?.rename !== 'function') return { renamed: 0, failed: 0 }
     const state = await loadReviewState(config)
-    let page
-    try {
-      page = await controller.list({}, new AbortController().signal)
-    } catch {
-      return { renamed: 0, failed: 0 }
+    const delegated = state.requests.filter(record => record && typeof record.sessionId === 'string' && record.status === 'delegated')
+    // 已记录过 sessionTitle 的请求无需每次启动复核：回填只为补历史上缺失的标题。
+    // 每条记录都要查一次会话投影，量大且老会话会触发宿主冷读，所以只处理真正缺标题的记录。
+    const pending = delegated.filter(record => !(typeof record.sessionTitle === 'string' && record.sessionTitle.trim() && record.sessionTitle !== record.sessionId))
+    if (pending.length === 0) return { renamed: 0, failed: 0 }
+    const signal = new AbortController().signal
+    // 优先按单个会话查投影（controller.projections），避免每次回填都 controller.list() 全量枚举：
+    // 会话多、投影缓存冷时 list() 会把所有历史会话日志解码一遍，正是启动卡顿的来源。
+    // 只有宿主确实缺少单会话投影 API 时才懒加载一次 list() 兜底（兼容旧宿主/测试桩）；
+    // 投影查询报错或返回 undefined 视为本次查不到标题，绝不退回全量枚举，并留下可观测告警。
+    const supportsProjections = typeof controller.projections === 'function'
+    const titleCache = new Map()
+    let legacyListFallbackWarned = false
+    let allRowsPromise
+    const allRows = () => {
+      if (!allRowsPromise) {
+        allRowsPromise = (async () => {
+          if (typeof controller.list !== 'function') return null
+          try {
+            const page = await controller.list({}, signal)
+            return new Map((Array.isArray(page?.items) ? page.items : []).map(row => [row?.sessionId, row]))
+          } catch (error) {
+            ctx.logger?.warn?.('session-collab: legacy sessionController.list() fallback failed during review title backfill: ' + (error?.message || error))
+            return null
+          }
+        })()
+      }
+      return allRowsPromise
     }
-    const rows = Array.isArray(page?.items) ? page.items : []
-    const byId = new Map(rows.map(row => [row?.sessionId, row]))
+    const titleOf = async sessionId => {
+      if (typeof sessionId !== 'string' || !sessionId) return undefined
+      if (titleCache.has(sessionId)) return titleCache.get(sessionId)
+      let title
+      if (supportsProjections) {
+        try {
+          const projection = await controller.projections({ sessionId }, signal)
+          if (projection !== undefined) {
+            const value = projection?.values?.title
+            if (typeof value === 'string') title = value
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`session-collab: review title projection failed for ${sessionId}: ${error?.message || error}`)
+        }
+      } else if (typeof controller.list === 'function') {
+        if (!legacyListFallbackWarned) {
+          legacyListFallbackWarned = true
+          ctx.logger?.warn?.('session-collab: review title backfill is using legacy sessionController.list() because single-session projections API is unavailable')
+        }
+        const rows = await allRows()
+        const value = rows?.get(sessionId)?.projections?.values?.title
+        if (typeof value === 'string') title = value
+      }
+      titleCache.set(sessionId, title)
+      return title
+    }
     let renamed = 0
     let failed = 0
-    for (const record of state.requests) {
-      if (!record || typeof record.sessionId !== 'string' || record.status !== 'delegated') continue
-      const current = byId.get(record.sessionId)
-      const currentTitle = current?.projections?.values?.title
+    for (const record of pending) {
+      const currentTitle = await titleOf(record.sessionId)
       if (typeof currentTitle === 'string' && currentTitle.trim() && currentTitle !== record.sessionId) continue
-      const requesterTitle = byId.get(record.requesterId)?.projections?.values?.title
+      const requesterTitle = await titleOf(record.requesterId)
       const title = record.sessionTitle || reviewSessionTitle(requesterTitle, record.requesterId, record.review?.repoPath)
       const ok = await applyReviewSessionTitle(ctx, controller, record.sessionId, title)
       if (!ok) {

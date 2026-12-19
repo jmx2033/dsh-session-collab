@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.1.5] - 2026-12-19
+
+- 修复 BUG「宿主启动卡在 Loading plugins…（启动期全量枚举/冷解压所有会话）」：启动期归档巡检改用 `deferReconcile` 延后 20 秒并限制 `workerLimit: 2`，标题回填延后 45 秒；`host-archive.js` 改用单会话 `projections({ sessionId })`，`review.js` 标题回填优先单会话投影，全量巡检先跳过已归档会话。只有宿主缺少 `projections` API 时才走旧 `list()` fallback，且 fallback 使用与失败均记录告警；投影查询抛错或返回 `undefined` 不再退回全量 `list()`。
+- 修复 BUG「旧宿主 list 摘要的 `running`/`agentAvailable` 被丢弃，运行中审查会话可能被误判空闲并被归档」：恢复 legacy summary 活动态映射（`running: true → active`，`running: false + agentAvailable → idle`）。
+- 修复 BUG「启动/卸载竞态下延迟定时器残留或归档器被复活」：标题回填与延迟巡检定时器均 `unref` 并在 `stop()`/`dispose()`/effect cleanup 时清理；`service.ready` 在初始化、write-safety guard 安装、`archiver.start` 前后检查 `disposed`，guard 安装期间卸载会清理晚到的守卫，卸载后不会重新启动归档器。
+- 测试：新增路由回填不退回全量 list、旧宿主 fallback 告警/活动态、延迟巡检 timer `unref` 与 `stop` 清理、ready 前/guard 安装期间/ready 后 effect cleanup 卸载竞态回归；`npm test` 345/345、`node test/ui-acceptance.mjs` 126/126；独立复审 APPROVE。
+
 ## [1.1.4] - 2026-12-18
 
 - 审查会话默认「完全权限」：`reviewFullAccess` 默认 `true`，同砚创建/再次获取审查会话时应用宿主 `permissionPresets` 的 `danger-full-access`（sandbox `danger-full-access` + approval `never`）；关闭时应用 `workspace-write`。宿主无权限服务、预设不可用或应用失败时跳过/告警，不阻断审查。

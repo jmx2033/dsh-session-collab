@@ -152,12 +152,18 @@ function fixture({ tasks = [task()], time = baseTime, settingsPatch = {}, inspec
     logger,
     now: () => time,
     setTimeoutFn(callback, delay) {
-      const id = ++timerId
+      const entry = {
+        id: ++timerId,
+        callback,
+        delay,
+        unrefCalled: false,
+        unref() { this.unrefCalled = true },
+      }
       timerHistory.push({ delay })
-      scheduledTimers.set(id, { callback, delay, unref() {} })
-      return id
+      scheduledTimers.set(entry.id, entry)
+      return entry
     },
-    clearTimeoutFn(id) { scheduledTimers.delete(id) },
+    clearTimeoutFn(handle) { scheduledTimers.delete(typeof handle === 'object' ? handle?.id : handle) },
   })
   return {
     manager, adapter, taskRows, archived, snapshots, streams, logs, ledgerFile, timerHistory,
@@ -886,4 +892,66 @@ test('archiveConcurrency bounds workers and zero uses the candidate count', asyn
   await f.manager.reconcile()
   assert.equal(maximum, 2)
   await f.manager.stop()
+})
+
+test('full reconcile skips sessions the workspace already reports as archived without inspecting them', async () => {
+  const f = fixture()
+  f.adapter.archivedSessionIds = async () => ['session-review']
+  await f.manager.start()
+  const result = await f.manager.reconcile()
+  assert.equal(result.archived.length, 0)
+  assert.equal(result.skipped.length, 0)
+  assert.equal(f.inspectCalls, 0)
+  await f.manager.stop()
+})
+
+test('deferred startup reconcile stays off the ready path and bounds startup workers', async () => {
+  let active = 0
+  let maximum = 0
+  const extra = id => task({
+    id: `collab-${id}`,
+    targetSessionId: `session-review-${id}`,
+    participants: [
+      { sessionId: 'session-source', role: 'requester' },
+      { sessionId: `session-review-${id}`, role: 'reviewer' },
+    ],
+  })
+  const f = fixture({
+    tasks: [task(), extra(2), extra(3)],
+    createdIds: ['session-review', 'session-review-2', 'session-review-3'],
+  })
+  await f.manager.start({ deferReconcile: true, reconcileDelayMs: 5000, workerLimit: 2 })
+  assert.equal(f.archived.size, 0)
+  assert.equal(f.inspectCalls, 0, 'start({ deferReconcile: true }) must not sweep sessions synchronously')
+  for (const id of ['session-review', 'session-review-2', 'session-review-3']) {
+    assert.equal(await f.manager.registerCreatedCandidate(id), true)
+    assert.equal(await f.manager.confirmCreatedCandidate(id), true)
+  }
+  f.adapter.archiveSession = async ({ sessionId }) => {
+    active += 1
+    maximum = Math.max(maximum, active)
+    await new Promise(resolve => setImmediate(resolve))
+    f.archived.add(sessionId)
+    active -= 1
+    return { archivedSessionIds: [...f.archived] }
+  }
+  f.settings = { ...settings(), archiveConcurrency: 0 }
+  const deferred = f.timers.find(timer => timer.delay === 5000)
+  assert.ok(deferred, 'deferred reconcile timer is scheduled')
+  assert.equal(deferred.unrefCalled, true, 'deferred reconcile timer must not keep the host alive')
+  deferred.callback()
+  for (let i = 0; i < 40; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual([...f.archived].sort(), ['session-review', 'session-review-2', 'session-review-3'])
+  assert.equal(maximum, 2, 'startup sweep must not fan out to one worker per candidate')
+  await f.manager.stop()
+})
+
+test('stop clears a pending deferred startup reconcile timer', async () => {
+  const f = fixture({ tasks: [task()] })
+  await f.manager.start({ deferReconcile: true, reconcileDelayMs: 5000, workerLimit: 2 })
+  const deferred = f.timers.find(timer => timer.delay === 5000)
+  assert.ok(deferred, 'deferred reconcile timer is scheduled')
+  assert.equal(deferred.unrefCalled, true)
+  await f.manager.stop()
+  assert.equal(f.timers.length, 0, 'stop() must clear the deferred reconcile timer')
 })

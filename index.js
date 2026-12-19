@@ -41,6 +41,13 @@ function register(ctx, service, definition) {
 export function apply(ctx, config = {}) {
   const service = createCollaborationService(ctx, config)
   let injectedQuery
+  let backfillTimer
+  let disposed = false
+  const clearBackfillTimer = () => {
+    if (backfillTimer === undefined) return
+    clearTimeout(backfillTimer)
+    backfillTimer = undefined
+  }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['sessionQuery'], (scoped) => {
       injectedQuery = scoped.sessionQuery
@@ -109,30 +116,56 @@ export function apply(ctx, config = {}) {
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
   service.ready = (async () => {
     await service.initialize()
+    if (disposed) return undefined
     const disposeWriteSafety = await installWriteSafetyGuard(ctx, { listTasks: () => service.listTasks() })
+    if (disposed) {
+      await disposeWriteSafety()
+      return undefined
+    }
     try {
       service.setWriteSafetyInstaller(disposeWriteSafety)
     } catch (error) {
       await disposeWriteSafety()
       throw error
     }
-    await archiver.start()
+    await archiver.start({ deferReconcile: true, reconcileDelayMs: 20_000, workerLimit: 2 })
+    if (disposed) {
+      await archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error)))
+      return undefined
+    }
     const settings = await loadSettings(config)
     service.setConcurrency(settings.maxConcurrent)
     const pumping = service.pump()
-    void reviews.backfillReviewTitles?.().catch(error => {
-      ctx.logger?.warn?.('session-collab review title backfill failed: ' + (error?.message || error))
-    })
+    // 回填只是补历史标题，没必要在宿主启动时和界面加载抢 CPU：
+    // 它内部会调 sessionController.list()，会话多且投影缓存冷时是全量日志解码。
+    // 延迟到启动稳定后再跑，并按需只查询缺标题的会话（见 review.js backfillReviewTitles）。
+    if (!disposed) {
+      clearBackfillTimer()
+      backfillTimer = setTimeout(() => {
+        backfillTimer = undefined
+        void reviews.backfillReviewTitles?.().catch(error => {
+          ctx.logger?.warn?.('session-collab review title backfill failed: ' + (error?.message || error))
+        })
+      }, 45_000)
+      backfillTimer?.unref?.()
+    }
     return pumping
   })()
   service.ready.catch(error => ctx.logger?.error?.('session-collab initialization: ' + (error?.message || error)))
   const disposeRuntime = service.dispose
   service.dispose = async () => {
+    disposed = true
+    clearBackfillTimer()
     await service.ready.catch(() => {})
+    clearBackfillTimer()
     await archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error)))
     await disposeRuntime()
   }
-  ctx.effect?.(() => () => archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error))))
+  ctx.effect?.(() => () => {
+    disposed = true
+    clearBackfillTimer()
+    return archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error)))
+  })
   ctx.provide?.('sessionCollab', service)
   ctx.inject?.(['systemPrompt', 'tools'], scoped => {
     scoped.systemPrompt.context({

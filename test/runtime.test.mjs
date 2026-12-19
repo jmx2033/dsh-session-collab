@@ -1367,6 +1367,102 @@ test('individually valid task and acceptance survive the combined delivery promp
   assert.ok(messages.get('session-worker')[0].content[0].text.length > 48000)
 })
 
+async function backfillTimerHarness(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-timer-race-'))
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  const pending = new Map()
+  let sequence = 0
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 45_000 && delay !== 20_000) return originalSetTimeout(callback, delay, ...args)
+    const handle = {
+      id: ++sequence, callback, delay, args, unrefCalled: false,
+      unref() { this.unrefCalled = true },
+    }
+    pending.set(handle.id, handle)
+    return handle
+  }
+  globalThis.clearTimeout = handle => {
+    if (handle && typeof handle === 'object' && pending.delete(handle.id)) return
+    return originalClearTimeout(handle)
+  }
+  t.after(async () => {
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.clearTimeout = originalClearTimeout
+    await rm(root, { recursive: true, force: true })
+  })
+  const cleanups = []
+  const routes = new Map()
+  const query = { async readSession() { return { events: [] } } }
+  const ctx = {
+    connection: { fetch: { register(route) { routes.set(route.path, route); return async () => routes.delete(route.path) } } },
+    tools: { register() {} },
+    get(key) { return key === 'sessionQuery' ? query : undefined },
+    inject(keys, callback) { if (keys.includes('sessionQuery')) callback({ sessionQuery: query }) },
+    effect(register) {
+      const cleanup = register()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
+    },
+    logger: { warn() {}, error() {} },
+    on() { return () => {} },
+    provide() {},
+  }
+  return { ctx, pending, cleanups, stateFile: path.join(root, 'tasks.json') }
+}
+
+test('dispose during startup prevents the delayed title backfill timer from being scheduled', async t => {
+  const h = await backfillTimerHarness(t)
+  const service = apply(h.ctx, { stateFile: h.stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await service.dispose()
+  assert.equal(h.pending.size, 0, 'dispose during startup must not leave a backfill timer scheduled')
+})
+
+test('effect cleanup before startup completes does not revive the archive sweep or delayed timers', async t => {
+  const h = await backfillTimerHarness(t)
+  const service = apply(h.ctx, { stateFile: h.stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await Promise.all([...h.cleanups].reverse().map(cleanup => cleanup()))
+  await service.ready.catch(() => {})
+  assert.equal(h.pending.size, 0, 'cleanup before ready must not leave deferred reconcile or backfill timers')
+})
+
+test('effect cleanup during write-safety guard installation disposes the late guard and keeps the archiver stopped', async t => {
+  const h = await backfillTimerHarness(t)
+  const cleanups = []
+  const installations = globalThis[Symbol.for('dsh-session-collab.write-safety.installations')]
+  const originalGet = h.ctx.get
+  h.ctx.get = key => {
+    if (key === 'agents') {
+      return {
+        list() {
+          if (cleanups.length === 0) {
+            for (const cleanup of [...h.cleanups].reverse()) cleanups.push(Promise.resolve(cleanup()))
+          }
+          return []
+        },
+      }
+    }
+    return originalGet(key)
+  }
+  const service = apply(h.ctx, { stateFile: h.stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await service.ready.catch(() => {})
+  await Promise.allSettled(cleanups)
+  assert.equal(cleanups.length, 2, 'effect cleanup ran while the write-safety guard was installing')
+  assert.equal(installations?.get(h.ctx), undefined, 'late write-safety guard must be disposed')
+  assert.equal(h.pending.size, 0, 'cleanup during guard installation must not start the archiver')
+})
+
+test('plugin effect cleanup clears the delayed title backfill timer', async t => {
+  const h = await backfillTimerHarness(t)
+  const service = apply(h.ctx, { stateFile: h.stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await service.ready
+  assert.equal(h.pending.size, 2, 'startup schedules deferred reconcile and title backfill timers')
+  assert.deepEqual([...h.pending.values()].map(timer => timer.delay).sort((a, b) => a - b), [20_000, 45_000])
+  for (const timer of h.pending.values()) assert.equal(timer.unrefCalled, true, 'delayed timers must not keep the host alive')
+  for (const cleanup of h.cleanups) await cleanup()
+  assert.equal(h.pending.size, 0, 'plugin cleanup must clear deferred reconcile and title backfill timers')
+})
+
 test('an early completion during delivery cannot be overwritten by the delivery acknowledgment', async (t) => {
   const { service, repo, requesterExec, targetExec, live } = await setup(t)
   live.set('session-worker', {
