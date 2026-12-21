@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.1.6] - 2026-12-21
+
+- 修复 BUG「面板『正在读取协作关系』几十秒」：`rpc.js` 的 snapshot 每页/每 5 秒轮询都调用 `sessionController.list()` 全量枚举（当时 1903 个会话，热态约 1.1s、冷态更慢）。改为只为当前分页任务的参与会话调用单会话 `projections({ sessionId })` 并缓存（单会话 0–6ms），无投影 API 的旧宿主 fallback 每个 snapshot 共享一次 `list()`，api 缺失/错误/undefined 与旧宿主降级均有告警回归。
+- 修复 BUG「投递审查之后没有审查对话（任务 dispatched 无进度）」：复用已自动归档（`temporaryArchiveMinutes=5`）的审查会话时，DSH `ArchivedSessionGate` 在 `agent/pre-step` 拒绝导致 turn/end blocked、消息被 inbox claim 后移除；并非会话被删除。`runtime.js` dispatch 投递前检查 `workspaceRegistry.archivedSessionIds`：只读/审查目标先 `restoreReviewTarget` 并确认已移出归档集；registry 未就绪时 fail-closed 暂不投递并保留自动恢复（后续 registry 注入自动重排）；归档写任务、无恢复接口、恢复失败、恢复后仍在归档集、恢复后状态再次不可用均明确失败且不 followup；确定性归档失败关闭 `autoRecoverable`（含启动恢复分支），避免跨重启重复尝试。新增两条审查会话归档恢复回归与 registry 时序回归。
+- 修复 BUG「设置页保存 WorkBuddy Hy4-Flash（`workbuddy/cn:hy4flash-free`）后审查仍走旧模型」：该模型只支持 off/low/medium/high，旧逻辑强制 max/xhigh 判不可用并静默回落旧池。推理等级扩展为 `max → xhigh → high → medium → low → off` 取最高可用者：`review.js` 选路与校验、`fallback.js` 路由解析、`runtime.js`/`write-safety.js` 完整审查路由判断、`client.js` 设置提示与 README 全部一致；high-only 模型显式选择回归确认不再回落。
+- 测试：新增快照按需 projections/旧宿主单次 list、归档目标投递前恢复/不可恢复/registry 延迟与恢复中消失、启动恢复关闭自动恢复、high-only WorkBuddy 选路回归；`npm test` 353/353、`node test/ui-acceptance.mjs` 126/126，独立复审（含两轮 CHANGES 修复）APPROVE。
+
 ## [1.1.5] - 2026-12-19
 
 - 修复 BUG「宿主启动卡在 Loading plugins…（启动期全量枚举/冷解压所有会话）」：启动期归档巡检改用 `deferReconcile` 延后 20 秒并限制 `workerLimit: 2`，标题回填延后 45 秒；`host-archive.js` 改用单会话 `projections({ sessionId })`，`review.js` 标题回填优先单会话投影，全量巡检先跳过已归档会话。只有宿主缺少 `projections` API 时才走旧 `list()` fallback，且 fallback 使用与失败均记录告警；投影查询抛错或返回 `undefined` 不再退回全量 `list()`。
