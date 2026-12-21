@@ -107,7 +107,7 @@ function reviewTask(task) {
   return Boolean(review && !review.existingSession
     && typeof review.preset === 'string' && review.preset.trim()
     && review.provider && review.model
-    && (review.reasoningEffort === 'max' || review.reasoningEffort === 'xhigh'))
+    && ['max', 'xhigh', 'high', 'medium', 'low', 'off'].includes(review.reasoningEffort))
 }
 
 function taskAccess(task) {

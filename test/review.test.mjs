@@ -628,11 +628,29 @@ test('candidate pool omits unavailable and unsupported-depth routes and fails wh
   const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'omniai'] })
   t.after(f.dispose)
   const resolveInfo = f.llm.resolveModelInfo
-  f.llm.resolveModelInfo = async (provider, model) => provider === 'omniai' ? { reasoning: { efforts: [{ id: 'high' }] } } : resolveInfo(provider, model)
+  f.llm.resolveModelInfo = async (provider, model) => provider === 'omniai' ? { reasoning: { efforts: [{ id: 'unsupported-depth' }] } } : resolveInfo(provider, model)
   const receipt = await f.createService().create({ task: 'Available routes only', acceptance: 'No low-depth fallback', requestId: 'partial-pool' }, f.exec)
   assert.ok(receipt.review.fallbackRoutes.every(row => row.provider !== 'omniai' && row.provider !== 'xingchiapi'))
-  f.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'high' }] } })
+  f.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'unsupported-depth' }] } })
   await assert.rejects(() => f.createService().create({ task: 'No routes', acceptance: 'Fail closed', requestId: 'exhausted-pool' }, f.exec), /max\/xhigh/)
+})
+
+test('explicit review model with only lower reasoning efforts uses its highest supported level', async t => {
+  const f = await fixture({ globalEfforts: ['off', 'low', 'medium', 'high'] })
+  t.after(f.dispose)
+  f.modelRows.set('workbuddy', [{ id: 'cn:hy4flash-free', name: 'WorkBuddy Hy4-Flash' }])
+  const baseInfo = f.llm.resolveModelInfo
+  f.llm.resolveModelInfo = async (provider, model) => provider === 'workbuddy'
+    ? { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }] } }
+    : baseInfo(provider, model)
+  await f.createService().updateSettings({ reviewProvider: 'workbuddy', reviewModel: 'cn:hy4flash-free' })
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id, task: '使用 WorkBuddy Hy4-Flash', acceptance: '按所选模型选路', requestId: 'high-only-model',
+  }, f.exec)
+  assert.equal(receipt.review.provider, 'workbuddy')
+  assert.equal(receipt.review.model, 'cn:hy4flash-free')
+  assert.equal(receipt.review.reasoningEffort, 'high')
+  assert.equal(receipt.review.fallbackReason, '')
 })
 
 test('review retry reuses the reserved Session and recovers the delegated receipt before creating again', async t => {

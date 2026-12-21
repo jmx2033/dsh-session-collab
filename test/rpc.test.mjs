@@ -82,7 +82,7 @@ async function setup(t, ready) {
   }
   const sessionController = { async list(_request, signal) { signal?.throwIfAborted(); return { items } } }
   const workspaceRegistry = { list() { return workspaces }, get archivedSessionIds() { return archivedSessionIds } }
-  const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : undefined } }
+  const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : name === 'workspaceRegistry' ? workspaceRegistry : undefined } }
   const service = createCollaborationService(runtimeCtx, { stateFile })
   t.after(async () => {
     await service.dispose()
@@ -231,6 +231,22 @@ test('snapshot queries participant sessions via projections and never enumerates
   assert.equal(sessions.get(source).title, '发起方')
   assert.equal(sessions.get(source).workspace, root)
   assert.equal(sessions.get(target).title, '目标审查')
+})
+
+test('snapshot legacy list fallback enumerates at most once per request', async t => {
+  const { call, createTask, sessionController, items } = await setup(t)
+  await createTask()
+  await createTask({ targetSessionId: 'session-unrelated' })
+  let listCalls = 0
+  sessionController.list = async (_request, signal) => {
+    listCalls += 1
+    signal?.throwIfAborted()
+    return { items }
+  }
+  const { ok, value } = await call('snapshot', { sessionId: source })
+  assert.equal(ok, true)
+  assert.equal(listCalls, 1)
+  assert.equal(value.sessions.some(row => row.id === 'session-unrelated'), true)
 })
 
 test('snapshot retains the task timeline and only projects associated session summaries', async t => {

@@ -26,7 +26,7 @@ const FALLBACK_ROUTE_CANDIDATES = [
   ['xingchiapi', 'gpt-6.2-sol'], ['openminds-me', 'gpt-6.1-sol'], ['openminds', 'gpt-6.1-sol'], ['jarvisai', 'gpt-6.1-sol'],
   ['openminds-me', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['jarvisai', MAIN_MODEL],
 ]
-const EFFORT_PRIORITY = ['max', 'xhigh']
+const EFFORT_PRIORITY = ['max', 'xhigh', 'high', 'medium', 'low', 'off']
 const FLOATING_SESSION_APPEND = /cannot append outside a SessionStore/i
 const requestLocks = new Map()
 
@@ -195,7 +195,7 @@ async function findRoutes(ctx, providerIds, model) {
       const supported = new Set((info?.reasoning?.efforts || []).map(row => row.id))
       const reasoningEffort = EFFORT_PRIORITY.find(value => supported.has(value))
       if (!reasoningEffort) {
-        errors.push(`${provider}/${model} supports neither max nor xhigh reasoning`)
+        errors.push(`${provider}/${model} supports none of max/xhigh/high/medium/low/off reasoning`)
         continue
       }
       const resolved = await llm.resolveCallConfig({ provider, model, reasoningEffort })
@@ -261,7 +261,7 @@ async function chooseRoutePlan(ctx, catalog, settings) {
   let fallbackReason = ''
   if (!primary) {
     primary = pool[0]
-    if (!primary) throw new Error(`审查模型不可用；${requestedModel}及批准的候选池没有支持 max/xhigh 的可用路由。`)
+    if (!primary) throw new Error(`审查模型不可用；${requestedModel}及批准的候选池没有支持 max/xhigh/high/medium/low/off 的可用路由。`)
     fallbackReason = `首选 ${requestedModel} 路由不可用，创建前切换为 ${primary.provider}/${primary.model} (${primary.reasoningEffort})。`
   }
   const fallbackPool = await routePool(ctx, catalog, fallbackCandidates(settings))

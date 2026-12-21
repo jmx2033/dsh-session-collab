@@ -585,8 +585,32 @@ test('dispatch fails clearly without followup when an archived target cannot be 
   }
   assert.equal(task.status, 'failed')
   assert.match(task.deliveryError, /已归档且无法自动恢复/)
+  assert.equal(task.autoRecoverable, false)
   assert.equal(followups, 0)
   assert.equal(messages.get('session-worker')?.length ?? 0, 0)
+})
+
+test('dispatch waits fail-closed for workspaceRegistry and recovers once it becomes available', async t => {
+  const { service, repo, requesterExec, messages, activateWorkspaceRegistry } = await setup(t, 1, { deferWorkspaceRegistry: true })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'registry unavailable'), requesterExec)
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'failed') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'failed')
+  assert.match(task.deliveryError, /workspaceRegistry 未就绪/)
+  assert.equal(task.autoRecoverable, true)
+  assert.equal(messages.get('session-worker')?.length ?? 0, 0)
+  activateWorkspaceRegistry()
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'dispatched') break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.equal(messages.get('session-worker')?.length, 1)
 })
 
 test('legacy fallback-only review metadata resumes as a generic deliverable without a review route', async t => {

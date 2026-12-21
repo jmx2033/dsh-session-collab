@@ -145,7 +145,11 @@ async function runtimeDispatchHarness(t, scenario = 'retry') {
       listeners.set(name, group)
       return () => group.delete(callback)
     },
-    get(key) { return key === 'agents' ? agents : undefined },
+    get(key) {
+      if (key === 'agents') return agents
+      if (key === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
     logger: { warn() {}, error() {} },
   }
   target.ctx = ctx

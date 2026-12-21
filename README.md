@@ -24,11 +24,11 @@ DSH 设置页中的「同砚」可持久调节：审查供应商、模型、自�
 
 旧 `maxConcurrent` 只保留历史值和只读展示，不再限制任务派发或归档批次；调度策略固定为 `target-session`。`archiveConcurrency` 只控制后台归档并发，0 表示按候选数量不限 worker，不影响任务队列。归档等待时间为 0 时立即进入候选，但仍要满足全部安全守卫。
 
-新建审查首选默认 `xingchiapi-me/gpt-6.3-astra`（显式选定供应商/模型优先），思考深度采用模型目录支持的 `max` 或 `xhigh`。自动重跑失败兜底默认顺序（可在设置页自定义覆盖）：
+新建审查首选默认 `xingchiapi-me/gpt-6.3-astra`（显式选定供应商/模型优先），思考深度按 `max` → `xhigh` → `high` → `medium` → `low` → `off` 取模型目录支持的最高可用者。自动重跑失败兜底默认顺序（可在设置页自定义覆盖）：
 
 `xingchiapi-me/gpt-6.3-astra` → `omniai-me/gpt-6.3-astra` → `xingchiapi/gpt-6.3-astra` → `omniai/gpt-6.3-astra` → `xingchiapi/gpt-6.2-sol` → `openminds-me/gpt-6.1-sol` → `openminds/gpt-6.1-sol` → `jarvisai/gpt-6.1-sol` → `openminds-me/gpt-6.3-astra` → `jarvisai-me/gpt-6.3-astra` → `jarvisai/gpt-6.3-astra`（默认兜底池不含 `openminds/gpt-6.3-astra`）。设置页可逐行编辑该顺序；空列表恢复内置顺序，自动跳过当前目录没有或不支持 `max`/`xhigh` 的条目。
 
-真实模型目录确认缺失或不支持 `max`/`xhigh` 的组合不会进入候选，候选耗尽时失败。每个供应商/模型组合连续两次可核实的上游 HTTP 失败才切换到下一个组合，不循环；成功响应清零连续失败，已有工具结果、待处理输入、路由外部变化、未知错误和投递不确定时停止，不重放已完成步骤。网络超时和未知错误保持保守处理；本地测试不冒充真实上游重试证据。
+真实模型目录确认缺失或不支持 `max`/`xhigh`/`high`/`medium`/`low`/`off` 任一等级的模型不会进入候选，候选耗尽时失败。每个供应商/模型组合连续两次可核实的上游 HTTP 失败才切换到下一个组合，不循环；成功响应清零连续失败，已有工具结果、待处理输入、路由外部变化、未知错误和投递不确定时停止，不重放已完成步骤。网络超时和未知错误保持保守处理；本地测试不冒充真实上游重试证据。
 
 重复投递同一 `requestId` 会返回同一任务，不同载荷冲突；`accessMode`/`writeScopes` 也进入幂等载荷。未确认投递结果时保留待核查状态，不自动重发。
 

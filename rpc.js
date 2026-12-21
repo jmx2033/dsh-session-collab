@@ -80,7 +80,7 @@ function targetedSummaryRow(ctx, sessionId, projection) {
   }
 }
 
-async function targetedSummaries(ctx, signal, sessionIds) {
+async function targetedSummaries(ctx, signal, sessionIds, loadLegacyItems) {
   const controller = hostService(ctx, 'sessionController')
   const ids = [...sessionIds]
   if (!controller || ids.length === 0) return new Map()
@@ -103,9 +103,11 @@ async function targetedSummaries(ctx, signal, sessionIds) {
     legacySnapshotSummaryWarned.add(controller)
     ctx.logger?.warn?.('session-collab: snapshot is using legacy sessionController.list() because single-session projections API is unavailable')
   }
-  const page = await controller.list({}, signal)
+  const items = typeof loadLegacyItems === 'function'
+    ? await loadLegacyItems()
+    : (await controller.list({}, signal))?.items
   const wanted = new Set(ids)
-  return new Map((Array.isArray(page?.items) ? page.items : [])
+  return new Map((Array.isArray(items) ? items : [])
     .filter(row => wanted.has(row?.sessionId))
     .map(row => [row.sessionId, row]))
 }
@@ -479,6 +481,18 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     return true
   }
   const summaryCache = new Map()
+  let legacyListPromise
+  const loadLegacyItems = () => {
+    if (!legacyListPromise) {
+      const controller = hostService(ctx, 'sessionController')
+      legacyListPromise = (async () => {
+        if (typeof controller?.list !== 'function') return []
+        const page = await controller.list({}, signal)
+        return Array.isArray(page?.items) ? page.items : []
+      })()
+    }
+    return legacyListPromise
+  }
   const loadSummaries = async ids => {
     const missing = []
     for (const id of ids) {
@@ -487,7 +501,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
       missing.push(id)
     }
     if (missing.length === 0) return
-    const rows = await targetedSummaries(ctx, signal, missing)
+    const rows = await targetedSummaries(ctx, signal, missing, loadLegacyItems)
     for (const id of missing) summaryCache.set(id, rows.get(id) ?? null)
   }
   const linkedSessionIds = new Set()

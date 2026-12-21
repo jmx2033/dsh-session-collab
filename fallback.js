@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-const EFFORTS = new Set(['max', 'xhigh'])
+const EFFORTS = new Set(['max', 'xhigh', 'high', 'medium', 'low', 'off'])
 const OFFICIAL_INJECTION_SOURCES = new Set([
   'agent-instructions',
   'runtime-context',
