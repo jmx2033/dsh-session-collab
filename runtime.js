@@ -259,13 +259,27 @@ export function createCollaborationService(ctx, config = {}) {
       const agents = getService('agents')
       if (typeof agents?.get === 'function' && agents.get(task.targetSessionId)?.status === 'running') continue
       if (archived.has(task.targetSessionId)) {
-        if (task.accessMode === 'write') continue
+        const disableRecovery = async reason => {
+          try {
+            await store.update(task.id, { autoRecoverable: false })
+          } catch (error) {
+            ctx.logger?.warn?.(`session-collab: could not disable auto-recovery for task ${task.id}: ${error?.message || error}`)
+          }
+          ctx.logger?.warn?.(`session-collab: task ${task.id} auto-recovery disabled: ${reason}`)
+        }
+        if (task.accessMode === 'write') {
+          await disableRecovery(`archived target ${task.targetSessionId} cannot be auto-restored for a write task`)
+          continue
+        }
         const restore = service.reviews?.restoreReviewTarget
-        if (typeof restore !== 'function') continue
+        if (typeof restore !== 'function') {
+          await disableRecovery('review target restore API is unavailable')
+          continue
+        }
         try {
           await restore(task.targetSessionId)
         } catch (error) {
-          ctx.logger?.warn?.(`session-collab: archived target ${task.targetSessionId} could not be restored for task ${task.id}: ${error?.message || error}`)
+          await disableRecovery(`archived target ${task.targetSessionId} could not be restored: ${error?.message || error}`)
           continue
         }
       }
@@ -548,8 +562,15 @@ export function createCollaborationService(ctx, config = {}) {
               { autoRecoverable: false },
             )
           }
-          const latestRegistry = getService('workspaceRegistry') ?? targetRegistry
-          if (Array.isArray(latestRegistry?.archivedSessionIds) && latestRegistry.archivedSessionIds.includes(task.targetSessionId)) {
+          const latestRegistry = getService('workspaceRegistry')
+          const latestArchived = latestRegistry?.archivedSessionIds
+          if (!Array.isArray(latestArchived)) {
+            throw Object.assign(
+              new Error(`目标会话 ${task.targetSessionId} 的归档状态在恢复后不可用（workspaceRegistry 未就绪），暂不投递`),
+              { autoRecoverable: true },
+            )
+          }
+          if (latestArchived.includes(task.targetSessionId)) {
             throw Object.assign(
               new Error(`目标会话 ${task.targetSessionId} 已归档，自动恢复未生效，请先取消归档后重试`),
               { autoRecoverable: false },

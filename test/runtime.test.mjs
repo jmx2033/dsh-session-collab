@@ -590,6 +590,57 @@ test('dispatch fails clearly without followup when an archived target cannot be 
   assert.equal(messages.get('session-worker')?.length ?? 0, 0)
 })
 
+test('dispatch fails closed when workspaceRegistry disappears during archived target restore', async t => {
+  const { service, repo, requesterExec, live, messages, archivedSessionIds, ctx } = await setup(t)
+  const originalGet = ctx.get.bind(ctx)
+  let registryAvailable = true
+  ctx.get = key => key === 'workspaceRegistry' ? (registryAvailable ? { archivedSessionIds } : undefined) : originalGet(key)
+  service.reviews = {
+    async restoreReviewTarget(sessionId) {
+      const index = archivedSessionIds.indexOf(sessionId)
+      if (index >= 0) archivedSessionIds.splice(index, 1)
+      registryAvailable = false
+      return { sessionId, restored: true }
+    },
+  }
+  let followups = 0
+  live.set('session-worker', {
+    id: 'session-worker', status: 'idle', ctx: { tools: { guard() { return () => {} } } },
+    followup() { followups += 1 },
+  })
+  archivedSessionIds.push('session-worker')
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'registry disappears after restore'), requesterExec)
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'failed') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'failed')
+  assert.match(task.deliveryError, /恢复后不可用/)
+  assert.equal(task.autoRecoverable, true)
+  assert.equal(followups, 0)
+  assert.equal(messages.get('session-worker')?.length ?? 0, 0)
+})
+
+test('startup recovery disables auto-recovery for archived targets that cannot be restored', async t => {
+  const { service, ctx, stateFile, repo, archivedSessionIds } = await setup(t)
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'archived delivery needs restore', acceptance: 'recover only when target is restorable',
+    accessMode: 'read', writeScopes: [],
+  })
+  await service.store.update(created.task.id, { status: 'delivery-unknown', deliveryError: 'interrupted' })
+  archivedSessionIds.push('session-worker')
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  t.after(() => restarted.dispose())
+  await restarted.ready
+  const task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.autoRecoverable, false)
+})
+
 test('dispatch waits fail-closed for workspaceRegistry and recovers once it becomes available', async t => {
   const { service, repo, requesterExec, messages, activateWorkspaceRegistry } = await setup(t, 1, { deferWorkspaceRegistry: true })
   const receipt = await service.tools.delegate(delegateArgs(repo, 'registry unavailable'), requesterExec)
