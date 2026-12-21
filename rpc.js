@@ -58,6 +58,58 @@ async function summaries(ctx, signal) {
   return controller ? (await controller.list({}, signal)).items : []
 }
 
+const legacySnapshotSummaryWarned = new WeakSet()
+
+// Snapshot only needs summaries for participants of the tasks in the current page.
+// Never enumerate all sessions here: sessionController.list() cold-decodes every
+// session log and the panel repeats this on every page and every poll.
+function targetedSummaryRow(ctx, sessionId, projection) {
+  let agent
+  try {
+    agent = hostService(ctx, 'agents')?.get?.(sessionId)
+  } catch {
+    agent = undefined
+  }
+  const running = agent?.status === 'running'
+  return {
+    sessionId,
+    running,
+    agentAvailable: running || agent?.status === 'idle',
+    ...(typeof projection?.values?.workingDirectory === 'string' ? { cwd: projection.values.workingDirectory } : {}),
+    projections: projection,
+  }
+}
+
+async function targetedSummaries(ctx, signal, sessionIds) {
+  const controller = hostService(ctx, 'sessionController')
+  const ids = [...sessionIds]
+  if (!controller || ids.length === 0) return new Map()
+  if (typeof controller.projections === 'function') {
+    const rows = new Map()
+    for (const sessionId of ids) {
+      try {
+        const projection = await controller.projections({ sessionId }, signal)
+        if (projection !== undefined && projection !== null) {
+          rows.set(sessionId, targetedSummaryRow(ctx, sessionId, projection))
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`session-collab: snapshot session projection failed for ${sessionId}: ${error?.message || error}`)
+      }
+    }
+    return rows
+  }
+  if (typeof controller.list !== 'function') return new Map()
+  if (!legacySnapshotSummaryWarned.has(controller)) {
+    legacySnapshotSummaryWarned.add(controller)
+    ctx.logger?.warn?.('session-collab: snapshot is using legacy sessionController.list() because single-session projections API is unavailable')
+  }
+  const page = await controller.list({}, signal)
+  const wanted = new Set(ids)
+  return new Map((Array.isArray(page?.items) ? page.items : [])
+    .filter(row => wanted.has(row?.sessionId))
+    .map(row => [row.sessionId, row]))
+}
+
 const CATALOG_BUDGET = 400_000
 const CATALOG_TEXT_LIMIT = 4096
 
@@ -426,7 +478,18 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     rows.push(item)
     return true
   }
-  const sessionRows = candidates.length > offset ? await summaries(ctx, signal) : []
+  const summaryCache = new Map()
+  const loadSummaries = async ids => {
+    const missing = []
+    for (const id of ids) {
+      if (summaryCache.has(id)) continue
+      summaryCache.set(id, null)
+      missing.push(id)
+    }
+    if (missing.length === 0) return
+    const rows = await targetedSummaries(ctx, signal, missing)
+    for (const id of missing) summaryCache.set(id, rows.get(id) ?? null)
+  }
   const linkedSessionIds = new Set()
   let cursor = offset
   let stopAfterTask = false
@@ -435,11 +498,14 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     const state = { clipped: false }
     const item = projectTask(task, state, settings)
     const needed = new Set(participants(item).filter(value => typeof value === 'string'))
+    await loadSummaries([...needed].filter(id => !summaryCache.has(id)))
     const projectedSessions = []
     const plannedSessionIds = new Set(linkedSessionIds)
-    for (const row of sessionRows) {
-      if (!needed.has(row.sessionId) || plannedSessionIds.has(row.sessionId)) continue
-      plannedSessionIds.add(row.sessionId)
+    for (const sessionId of needed) {
+      if (plannedSessionIds.has(sessionId)) continue
+      const row = summaryCache.get(sessionId)
+      if (!row) continue
+      plannedSessionIds.add(sessionId)
       const sessionState = { clipped: false }
       projectedSessions.push({ value: projectSessionSummary(ctx, row, sessionState), state: sessionState })
     }

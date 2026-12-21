@@ -130,7 +130,7 @@ async function setup(t, ready) {
   const createTask = async (extra = {}) => (await service.store.create({
     requesterId: source, targetSessionId: target, task: '业务变更', acceptance: '验证', repoPath: root, ...extra,
   })).task
-  return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories }
+  return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories, sessionController }
 }
 
 test('registers exact routes and dispatch waits for readiness', async t => {
@@ -205,6 +205,32 @@ test('session catalog reports clipping when its metadata safety budget is reache
   assert.equal(value.truncated, true)
   assert.ok(JSON.stringify(value).length <= 400000)
   assert.ok(value.workspaces[0].title.length < 500000)
+})
+
+test('snapshot queries participant sessions via projections and never enumerates the full session list', async t => {
+  const { call, createTask, sessionController, root } = await setup(t)
+  await createTask({ participants: [{ sessionId: source, role: 'requester' }] })
+  let listCalls = 0
+  sessionController.list = async () => {
+    listCalls += 1
+    throw new Error('snapshot must not call sessionController.list when projections exists')
+  }
+  const projectedIds = []
+  sessionController.projections = async ({ sessionId }) => {
+    projectedIds.push(sessionId)
+    if (sessionId === source || sessionId === target) {
+      return { kind: 'sequenced', asOfSeq: 2, values: { title: sessionId === source ? '发起方' : '目标审查', workingDirectory: root } }
+    }
+    return null
+  }
+  const { ok, value } = await call('snapshot', { sessionId: source })
+  assert.equal(ok, true)
+  assert.equal(listCalls, 0)
+  assert.deepEqual(new Set(projectedIds), new Set([source, target]))
+  const sessions = new Map(value.sessions.map(row => [row.id, row]))
+  assert.equal(sessions.get(source).title, '发起方')
+  assert.equal(sessions.get(source).workspace, root)
+  assert.equal(sessions.get(target).title, '目标审查')
 })
 
 test('snapshot retains the task timeline and only projects associated session summaries', async t => {

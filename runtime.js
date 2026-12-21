@@ -518,6 +518,25 @@ export function createCollaborationService(ctx, config = {}) {
       }
       const reviewSnapshot = task.review ? JSON.stringify(task.review) : ''
       try {
+        const targetRegistry = getService('workspaceRegistry')
+        if (Array.isArray(targetRegistry?.archivedSessionIds) && targetRegistry.archivedSessionIds.includes(task.targetSessionId)) {
+          if (task.accessMode === 'write') {
+            throw new Error(`目标会话 ${task.targetSessionId} 已归档；写任务不能自动恢复已归档会话，请先取消归档后重试`)
+          }
+          const restore = service.reviews?.restoreReviewTarget
+          if (typeof restore !== 'function') {
+            throw new Error(`目标会话 ${task.targetSessionId} 已归档且审查会话恢复接口不可用，请先取消归档后重试`)
+          }
+          try {
+            await restore(task.targetSessionId)
+          } catch (error) {
+            throw new Error(`目标会话 ${task.targetSessionId} 已归档且无法自动恢复：${error?.message || error}`)
+          }
+          const latestRegistry = getService('workspaceRegistry') ?? targetRegistry
+          if (Array.isArray(latestRegistry?.archivedSessionIds) && latestRegistry.archivedSessionIds.includes(task.targetSessionId)) {
+            throw new Error(`目标会话 ${task.targetSessionId} 已归档，自动恢复未生效，请先取消归档后重试`)
+          }
+        }
         if (task.review?.existingSession) {
           target = await acquireAgent(task.targetSessionId)
         } else if (taskKind === 'review') {

@@ -91,7 +91,7 @@ async function setup(t, maxConcurrent = 2, options = {}) {
   const requesterExec = { agent: { id: 'session-requester', session: { header: { cwd: repo } } } }
   const targetExec = { agent: { id: 'session-worker', session: { header: { cwd: repo } } } }
   return {
-    service, tools, routes, messages, live, resumes, repo, requesterExec, targetExec, agents, query, emit, listeners, ctx, stateFile, guardedAgents, writeSafetyInstaller, warnings,
+    service, tools, routes, messages, live, resumes, repo, requesterExec, targetExec, agents, query, emit, listeners, ctx, stateFile, guardedAgents, writeSafetyInstaller, warnings, archivedSessionIds,
     activateWorkspaceRegistry() {
       registryReady = true
       for (const callback of pendingRegistryInject.splice(0)) callback({ workspaceRegistry: { archivedSessionIds } })
@@ -529,6 +529,64 @@ test('deferred recovery runs after workspaceRegistry becomes available following
   }
   assert.notEqual(task.status, 'delivery-unknown', `warnings: ${JSON.stringify(warnings)}`)
   await restarted.dispose()
+})
+
+test('dispatch restores an archived review target before delivering the follow-up', async t => {
+  const { service, repo, requesterExec, live, messages, archivedSessionIds } = await setup(t)
+  const restored = []
+  service.reviews = {
+    async restoreReviewTarget(sessionId) {
+      restored.push(sessionId)
+      const index = archivedSessionIds.indexOf(sessionId)
+      if (index >= 0) archivedSessionIds.splice(index, 1)
+      return { sessionId, restored: true }
+    },
+  }
+  live.set('session-worker', {
+    id: 'session-worker', status: 'idle', ctx: { tools: { guard() { return () => {} } } },
+    followup(message) {
+      if (!messages.has('session-worker')) messages.set('session-worker', [])
+      messages.get('session-worker').push(message)
+    },
+  })
+  archivedSessionIds.push('session-worker')
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'rereview after archive'), requesterExec)
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'dispatched') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'dispatched')
+  assert.deepEqual(restored, ['session-worker'])
+  assert.equal(archivedSessionIds.includes('session-worker'), false)
+  assert.equal(messages.get('session-worker')?.length, 1)
+})
+
+test('dispatch fails clearly without followup when an archived target cannot be restored', async t => {
+  const { service, repo, requesterExec, live, messages, archivedSessionIds } = await setup(t)
+  let followups = 0
+  service.reviews = {
+    async restoreReviewTarget(sessionId) {
+      throw new Error(`session ${sessionId} has no verified review provenance`)
+    },
+  }
+  live.set('session-worker', {
+    id: 'session-worker', status: 'idle', ctx: { tools: { guard() { return () => {} } } },
+    followup() { followups += 1 },
+  })
+  archivedSessionIds.push('session-worker')
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'cannot deliver archived'), requesterExec)
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'failed') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'failed')
+  assert.match(task.deliveryError, /已归档且无法自动恢复/)
+  assert.equal(followups, 0)
+  assert.equal(messages.get('session-worker')?.length ?? 0, 0)
 })
 
 test('legacy fallback-only review metadata resumes as a generic deliverable without a review route', async t => {
