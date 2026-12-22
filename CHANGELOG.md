@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.7] - 2026-12-22
+
+- 修复 BUG「缺失目标会话的任务每次宿主/插件重载反复重新排队→唤醒失败→遇到问题，拖住对话」：`runtime.js` 只把 `cannot append outside a SessionStore` 判为不可逆错误；而目标会话已不存在时 `sessionController.resolveAgent` 返回 `code: session/not-found` / `session "…" not found`，任务仍保留 `failureStage: resume`、`autoRecoverable: true`，启动恢复 `recoverInterruptedTasks` 每次都将它重排再失败，界面出现「遇到问题 / 1 项待处理」，截图两个案例持续循环。现将 `session/not-found` 与精确的完整 `session "…" not found`（含可选 `(not attached)`）统一经 `isIrreversibleTargetError` 判定：获取 Agent 失败与 followup 失败都落为 `failed / target-unavailable / autoRecoverable=false`，并提示来源重新发起审查，不再自动重试；正常 `temporarily unavailable` 等可恢复错误不受影响。
+- 测试：新增缺失目标会话 `sessionController.resolveAgent` 返回 `session/not-found` 的 runtime 回归（failed、target-unavailable、autoRecoverable=false、无 followup）；`npm test` 354/354、runtime 67/67、`git diff --check` 通过；独立复审 APPROVE（仅提示未单独覆盖 `agents.resume`/followup 抛错专项回归与未连真实宿主验证错误对象形状）。
+
 ## [1.1.6] - 2026-12-21
 
 - 修复 BUG「面板『正在读取协作关系』几十秒」：`rpc.js` 的 snapshot 每页/每 5 秒轮询都调用 `sessionController.list()` 全量枚举（当时 1903 个会话，热态约 1.1s、冷态更慢）。改为只为当前分页任务的参与会话调用单会话 `projections({ sessionId })` 并缓存（单会话 0–6ms），无投影 API 的旧宿主 fallback 每个 snapshot 共享一次 `list()`，api 缺失/错误/undefined 与旧宿主降级均有告警回归。
