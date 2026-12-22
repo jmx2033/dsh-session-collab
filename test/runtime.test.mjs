@@ -641,6 +641,34 @@ test('startup recovery disables auto-recovery for archived targets that cannot b
   assert.equal(task.autoRecoverable, false)
 })
 
+test('delegate wait can be aborted by the user while delivery is still pending', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  let releaseDelivery
+  let markEntered
+  const entered = new Promise(resolve => { markEntered = resolve })
+  const blocked = new Promise(resolve => { releaseDelivery = resolve })
+  service.setWriteSafetyInstaller(Object.assign(async () => {}, {
+    async ensureAgent() {
+      markEntered()
+      await blocked
+    },
+  }))
+  const controller = new AbortController()
+  const pending = service.tools.delegate(delegateArgs(repo, 'abort pending delivery'), { ...requesterExec, signal: controller.signal })
+  await entered
+  controller.abort()
+  await assert.rejects(pending, error => error?.name === 'AbortError')
+  releaseDelivery()
+  let task
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const tasks = await service.store.list()
+    task = tasks.find(row => row.task === 'abort pending delivery')
+    if (task?.status === 'dispatched') break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(task?.status, 'dispatched')
+})
+
 test('dispatch waits fail-closed for workspaceRegistry and recovers once it becomes available', async t => {
   const { service, repo, requesterExec, messages, activateWorkspaceRegistry } = await setup(t, 1, { deferWorkspaceRegistry: true })
   const receipt = await service.tools.delegate(delegateArgs(repo, 'registry unavailable'), requesterExec)

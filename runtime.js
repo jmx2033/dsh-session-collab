@@ -722,6 +722,26 @@ export function createCollaborationService(ctx, config = {}) {
     return pumpPromise
   }
 
+  function abortWaitError() {
+    const error = new Error('collaboration tool wait aborted by user')
+    error.name = 'AbortError'
+    return error
+  }
+
+  function waitForAbort(operation, signal) {
+    if (!signal) return operation()
+    if (signal.aborted) return Promise.reject(abortWaitError())
+    const pending = operation()
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(abortWaitError())
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        error => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
+
   async function pumpTask(taskId) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const task = await getTask(taskId)
@@ -782,7 +802,7 @@ export function createCollaborationService(ctx, config = {}) {
         requestId: requestId || undefined,
       })
     })()
-    if (options?.deferDelivery !== true) await pumpTask(created.task.id)
+    if (options?.deferDelivery !== true) await waitForAbort(() => pumpTask(created.task.id), exec?.signal)
     const tasks = await store.list()
     const current = tasks.find((row) => row.id === created.task.id) || created.task
     const ordered = tasks.filter((row) => row.targetSessionId === current.targetSessionId && (row.status === 'queued' || ACTIVE_TASK_STATES.has(row.status))).sort(taskSort)
@@ -966,7 +986,7 @@ export function createCollaborationService(ctx, config = {}) {
       if (!retried.changed) throw new Error(`task ${taskId} was already recovered`)
       fallbackHandles.get(taskId)?.()
       fallbackHandles.delete(taskId)
-      await pumpTask(taskId)
+      await waitForAbort(() => pumpTask(taskId), exec?.signal)
       return { taskId, status: (await getTask(taskId))?.status }
     }
     const abandoned = await store.transition(taskId, ['delivery-unknown', 'failed'], {
