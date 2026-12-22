@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.10] - 2026-12-22
+
+- 修复「审查者把结论写成普通最终回复、不调用 `collab_finish`，任务永远挂在 `dispatched`」：dispatch 现在把投递消息 ID 记录为 `deliveryMessageId`；runtime 监听 `session/event`，只有在该任务消息被目标会话消费（`user/message` 匹配该 ID）且该轮 `turn/end` 为 `completed` 时，才捕获该轮最后一条助手文字回复并自动调用收尾，写入 `result.summary` 与 `openIssues`（明确标注“协作者未调用 collab_finish；本条由同砚自动捕获最终回复收尾，不是协作者主动提交”）；没有捕获到文字也以说明性结果结束。无关 turn、失败/阻塞 turn、已由 `collab_finish` 收尾的任务不触发。新增 runtime 回归模拟最终回复+turn/end，`npm test` 357/357、runtime 69/69。
+- 本版同时包含 v1.1.9 的归档恢复租约死锁修复（`727731b`）与工具等待可中断兜底（`c44645d`）。
+
 ## [1.1.9] - 2026-12-22
 
 - 修复严重 BUG「按已归档审查会话派发后 `collab_delegate` 永不返回，整轮对话卡死且无法发新消息/中断，只能强杀 DSH 进程」：`runtime.js dispatch` 已持有目标 `withTargetSessionLease(targetSessionId)`，内部调用 `service.reviews.restoreReviewTarget(targetSessionId)` 恢复归档审查会话时，`archive.js restore` 又申请同一把目标租约 → 外等内、内等外，形成永久 Promise 死锁；任务停在 `dispatching`，没有投递事件，工具调用不返回。修复：`archive.js restore(sessionId, afterRestore, options)` 支持 `{ lease: false }` 复用调用方已持有的同目标租约（默认仍加锁，recovery/RPC 路径不变）；`review.js restoreReviewTarget` 透传 options；`runtime.js dispatch` 的恢复调用传 `{ lease: false }`，外层租约仍覆盖恢复、投递和状态转换。新增 archive 租约回归（持外层租约内恢复不再死锁）与 runtime 参数断言；复现案例 `collab-3d1fe87e…`（会话 28e47fe5→ee55caab）与 `collab-95fee719…`（会话 b03bede4→f871709d）目标均实测已归档且卡 `dispatching`。
