@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.1.9] - 2026-12-22
+
+- 修复严重 BUG「按已归档审查会话派发后 `collab_delegate` 永不返回，整轮对话卡死且无法发新消息/中断，只能强杀 DSH 进程」：`runtime.js dispatch` 已持有目标 `withTargetSessionLease(targetSessionId)`，内部调用 `service.reviews.restoreReviewTarget(targetSessionId)` 恢复归档审查会话时，`archive.js restore` 又申请同一把目标租约 → 外等内、内等外，形成永久 Promise 死锁；任务停在 `dispatching`，没有投递事件，工具调用不返回。修复：`archive.js restore(sessionId, afterRestore, options)` 支持 `{ lease: false }` 复用调用方已持有的同目标租约（默认仍加锁，recovery/RPC 路径不变）；`review.js restoreReviewTarget` 透传 options；`runtime.js dispatch` 的恢复调用传 `{ lease: false }`，外层租约仍覆盖恢复、投递和状态转换。新增 archive 租约回归（持外层租约内恢复不再死锁）与 runtime 参数断言；复现案例 `collab-3d1fe87e…`（会话 28e47fe5→ee55caab）与 `collab-95fee719…`（会话 b03bede4→f871709d）目标均实测已归档且卡 `dispatching`。
+- 新增中断兜底：`collab_delegate` 与 `collab_recover retry` 等待投递时通过 `exec.signal` 响应取消，用户停止对话会以 `AbortError` 结束等待，不再被未返回的工具 Promise 锁死（后台 dispatch 仍继续，按任务状态可查询）；新增 runtime 回归（投递中 abort 立即返回，随后任务仍能正常完成）。
+- 验证：`npm test` 356/356、runtime 68/68、`git diff --check` 通过；死锁修复提交 `727731b` 获独立复审 APPROVE（审查者以普通消息给出结论、未调用 collab_finish）；`git diff --check` 通过。
+
 ## [1.1.8] - 2026-12-22
 
 - 修复「在插件页面找不到同砚」：插件其实已安装并启用（`@local/dsh-session-collab`、active），但 DSH 插件页的显示名回退为包名，页面里搜“同砚”找不到。新增 `locale/zh-CN.json`（标题「同砚」、描述）与 `locale/en.json`（Tongyan），在 `package.json` 声明 `icon: icon.svg`、导出 `./icon` 与 `./locale/*`，并把 `locale` 加入发布文件；宿主重启/重载后插件页会以图标和「同砚」显示（「设置 → 内置插件」仅列内置插件视图，不是本地插件安装列表）。
