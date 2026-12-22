@@ -22,7 +22,7 @@ async function setup(t, maxConcurrent = 2, options = {}) {
   const routes = new Map()
   const listeners = new Map()
   const warnings = []
-  const emit = (name, data) => { for (const listener of listeners.get(name) || []) listener(data) }
+  const emit = (name, ...args) => { for (const listener of listeners.get(name) || []) listener(...args) }
   const query = {
     async readSession(id) {
       return { events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] }
@@ -639,6 +639,32 @@ test('startup recovery disables auto-recovery for archived targets that cannot b
   const task = await restarted.getTask(created.task.id)
   assert.equal(task.status, 'delivery-unknown')
   assert.equal(task.autoRecoverable, false)
+})
+
+test('a completed turn without collab_finish auto-captures the final reply', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'reviewer replies without finish'), requesterExec)
+  assert.equal(receipt.status, 'dispatched')
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: {
+      turn: 1, step: 4,
+      message: { role: 'assistant', content: [{ type: 'reasoning', text: 'ignored' }, { type: 'text', text: 'APPROVE — final reply from reviewer.' }] },
+    },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'completed')
+  assert.equal(task.result.summary, 'APPROVE — final reply from reviewer.')
+  assert.match(task.result.openIssues[0], /未调用 collab_finish/)
 })
 
 test('delegate wait can be aborted by the user while delivery is still pending', async t => {

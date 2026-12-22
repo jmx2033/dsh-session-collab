@@ -167,6 +167,10 @@ export function createCollaborationService(ctx, config = {}) {
   const activeNotificationSends = new Map()
   const notificationReceipts = new Map()
   const notificationConsumptionTimers = new Map()
+  const deliveredTaskMessages = new Set()
+  const lastAssistantByTurn = new Map()
+  const autoFinishingIds = new Set()
+  let stopTurnGuard
   let archiveLifecycle = {}
   async function notifyArchive(event, sessionId, taskId) {
     try {
@@ -232,6 +236,56 @@ export function createCollaborationService(ctx, config = {}) {
     if (!receipt || agent?.id !== receipt.sourceId) return
     if (!Number.isInteger(receipt.claimedTurn)) receipt.claimedTurn = turn
     void persistNotificationConsumption(message.id, receipt, receipt.claimedTurn)
+  })
+
+  async function autoCompleteUnfinishedTurn(sessionId, turn) {
+    const key = `${sessionId}\u0000${turn}`
+    const summary = (lastAssistantByTurn.get(key) || '').slice(0, 16000)
+    lastAssistantByTurn.delete(key)
+    const tasks = await store.list()
+    const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
+      && typeof row.deliveryMessageId === 'string' && deliveredTaskMessages.has(row.deliveryMessageId))
+    if (!task || autoFinishingIds.has(task.id)) return
+    autoFinishingIds.add(task.id)
+    deliveredTaskMessages.delete(task.deliveryMessageId)
+    try {
+      await finish({
+        taskId: task.id,
+        summary: summary || '协作者结束了回合，但没有调用 collab_finish，也没有捕获到最终文字回复。',
+        changedFiles: [],
+        openIssues: ['协作者未调用 collab_finish；本条由同砚在回合结束时自动捕获最终回复收尾，不是协作者主动提交的结果。'],
+      }, { agent: { id: sessionId } })
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: could not auto-complete task ${task.id} after turn end: ${error?.message || error}`)
+    } finally {
+      autoFinishingIds.delete(task.id)
+    }
+  }
+
+  stopTurnGuard = ctx.on?.('session/event', (session, event) => {
+    const sessionId = session?.header?.id ?? session?.id
+    if (typeof sessionId !== 'string' || !event || typeof event.type !== 'string') return
+    const data = event.data || {}
+    if (event.type === 'user/message') {
+      const incoming = data.message || data
+      if (typeof incoming?.id === 'string') {
+        deliveredTaskMessages.add(incoming.id)
+        if (deliveredTaskMessages.size > 5000) deliveredTaskMessages.delete(deliveredTaskMessages.values().next().value)
+      }
+      return
+    }
+    if (event.type === 'assistant/message') {
+      if (!Number.isInteger(data.turn)) return
+      const content = Array.isArray(data.message?.content) ? data.message.content : []
+      const text = content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('').trim()
+      if (text) lastAssistantByTurn.set(`${sessionId}\u0000${data.turn}`, text)
+      return
+    }
+    if (event.type === 'turn/end' && data.reason?.kind === 'completed' && Number.isInteger(data.turn)) {
+      void autoCompleteUnfinishedTurn(sessionId, data.turn).catch(error => {
+        ctx.logger?.warn?.(`session-collab: auto-capture turn end failed for ${sessionId}: ${error?.message || error}`)
+      })
+    }
   })
   let maxConcurrent = config.maxConcurrent ?? 0
 
@@ -638,7 +692,11 @@ export function createCollaborationService(ctx, config = {}) {
           fallbackHandles.set(taskId, stopFallback)
         }
         await target.followup(message)
-        const delivery = await store.transition(taskId, ['dispatching'], { status: 'dispatched', dispatchedAt: new Date().toISOString() })
+        const delivery = await store.transition(taskId, ['dispatching'], {
+          status: 'dispatched',
+          dispatchedAt: new Date().toISOString(),
+          deliveryMessageId: message.id,
+        })
         if (delivery.changed) stopFallback?.dispatched?.()
         else { stopFallback?.(); fallbackHandles.delete(taskId) }
       } catch (error) {
@@ -1029,6 +1087,10 @@ export function createCollaborationService(ctx, config = {}) {
       notificationRetryTimer = undefined
       for (const stop of fallbackHandles.values()) stop?.()
       fallbackHandles.clear()
+      stopTurnGuard?.()
+      stopTurnGuard = undefined
+      deliveredTaskMessages.clear()
+      lastAssistantByTurn.clear()
       disposePromise = (async () => {
         if (pumpPromise) await pumpPromise
         await Promise.allSettled([...dispatchingTargets.values()].map(({ promise }) => promise))
