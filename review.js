@@ -758,11 +758,11 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     refreshReviewRoutes,
     backfillReviewTitles,
     listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
-    restoreReviewTarget: async (sessionId, afterRestore) => {
+    restoreReviewTarget: async (sessionId, afterRestore, options) => {
       if (!archiver || typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
       const created = await listCreatedReviewSessionIds(config)
       if (!created.includes(sessionId)) throw new Error(`session ${sessionId} has no verified review provenance`)
-      return archiver.restore(sessionId, afterRestore)
+      return archiver.restore(sessionId, afterRestore, options)
     },
   }
 }

@@ -816,6 +816,15 @@ test('restore only touches an archived plugin-created target and verifies the fu
   await badReceipt.manager.stop()
 })
 
+test('restore can reuse an already held target lease without deadlocking dispatch', async () => {
+  const f = fixture()
+  f.archived.add('session-review')
+  const result = await withTargetSessionLease('session-review', () => f.manager.restore('session-review', undefined, { lease: false }))
+  assert.deepEqual(result, { sessionId: 'session-review', restored: true })
+  assert.equal(f.archived.has('session-review'), false)
+  await f.manager.stop()
+})
+
 test('restore holds the target lease until its afterRestore task publication completes', async () => {
   const f = fixture()
   f.archived.add('session-review')

@@ -561,7 +561,8 @@ export function createCollaborationService(ctx, config = {}) {
             )
           }
           try {
-            await restore(task.targetSessionId)
+            // dispatch already holds the target lease; re-entering restore's lease would deadlock.
+            await restore(task.targetSessionId, undefined, { lease: false })
           } catch (error) {
             throw Object.assign(
               new Error(`目标会话 ${task.targetSessionId} 已归档且无法自动恢复：${error?.message || error}`),

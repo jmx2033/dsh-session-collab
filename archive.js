@@ -815,10 +815,10 @@ export function createReviewArchiver({
     return reconcile(sessionId)
   }
 
-  async function restore(sessionId, afterRestore) {
+  async function restore(sessionId, afterRestore, options = {}) {
     requiredId(sessionId, 'sessionId')
     if (afterRestore !== undefined && typeof afterRestore !== 'function') throw new TypeError('afterRestore must be a function')
-    return withTargetSessionLease(sessionId, async () => {
+    const run = async () => {
       const createdIds = await readCreatedIds()
       if (!createdIds.has(sessionId)) throw new Error(`session ${sessionId} has no verified session-collab review provenance`)
       const snapshot = await adapter.inspectSession(sessionId)
@@ -835,7 +835,8 @@ export function createReviewArchiver({
       // Runs inside the target lease; callers must not await a same-target delegate that pumps.
       if (afterRestore) await afterRestore()
       return { sessionId, restored }
-    })
+    }
+    return options?.lease === false ? run() : withTargetSessionLease(sessionId, run)
   }
 
   async function start({ deferReconcile = false, reconcileDelayMs = 15_000, workerLimit = 2 } = {}) {

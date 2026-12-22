@@ -535,8 +535,8 @@ test('dispatch restores an archived review target before delivering the follow-u
   const { service, repo, requesterExec, live, messages, archivedSessionIds } = await setup(t)
   const restored = []
   service.reviews = {
-    async restoreReviewTarget(sessionId) {
-      restored.push(sessionId)
+    async restoreReviewTarget(sessionId, _afterRestore, options) {
+      restored.push({ sessionId, options })
       const index = archivedSessionIds.indexOf(sessionId)
       if (index >= 0) archivedSessionIds.splice(index, 1)
       return { sessionId, restored: true }
@@ -558,7 +558,7 @@ test('dispatch restores an archived review target before delivering the follow-u
     await new Promise(setImmediate)
   }
   assert.equal(task.status, 'dispatched')
-  assert.deepEqual(restored, ['session-worker'])
+  assert.deepEqual(restored, [{ sessionId: 'session-worker', options: { lease: false } }])
   assert.equal(archivedSessionIds.includes('session-worker'), false)
   assert.equal(messages.get('session-worker')?.length, 1)
 })
