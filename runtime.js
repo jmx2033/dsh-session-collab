@@ -62,6 +62,12 @@ function requiresManualAutoResume(task) {
 
 const LEGACY_REVIEW_PRESET_MISMATCH = /is not physically mounted with /
 const IRREVERSIBLE_TARGET_ERROR = /cannot append outside a SessionStore/i
+const SESSION_NOT_FOUND_MESSAGE = /^session ".*" not found(?: \(not attached\))?$/i
+
+function isIrreversibleTargetError(error) {
+  const text = error instanceof Error ? error.message : String(error)
+  return IRREVERSIBLE_TARGET_ERROR.test(text) || error?.code === 'session/not-found' || SESSION_NOT_FOUND_MESSAGE.test(text)
+}
 
 async function resolveRepository(candidate, exec, allowPlain = false) {
   let requested = candidate
@@ -598,7 +604,7 @@ export function createCollaborationService(ctx, config = {}) {
         }
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error)
-        const irreversible = IRREVERSIBLE_TARGET_ERROR.test(text)
+        const irreversible = isIrreversibleTargetError(error)
         await store.update(taskId, {
           status: 'failed',
           failureStage: irreversible ? 'target-unavailable' : 'resume',
@@ -638,7 +644,7 @@ export function createCollaborationService(ctx, config = {}) {
         stopFallback?.()
         fallbackHandles.delete(taskId)
         const text = error instanceof Error ? error.message : String(error)
-        if (IRREVERSIBLE_TARGET_ERROR.test(text)) {
+        if (isIrreversibleTargetError(error)) {
           await store.transition(taskId, ['dispatching'], {
             status: 'failed',
             failureStage: 'target-unavailable',

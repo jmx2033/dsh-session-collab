@@ -826,6 +826,26 @@ test('new delegated tasks persist an explicit taskKind', async t => {
   assert.equal((await service.getTask(delegated.taskId)).taskKind, 'delegate')
 })
 
+test('a missing target session fails permanently and disables auto-recovery', async t => {
+  const { service, repo, requesterExec, ctx, messages } = await setup(t)
+  const originalGet = ctx.get.bind(ctx)
+  ctx.get = key => key === 'sessionController'
+    ? { async resolveAgent() { return { error: { code: 'session/not-found', message: 'session "session-worker" not found' } } } }
+    : originalGet(key)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'missing target session'), requesterExec)
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'failed') break
+    await new Promise(setImmediate)
+  }
+  assert.equal(task.status, 'failed')
+  assert.equal(task.failureStage, 'target-unavailable')
+  assert.equal(task.autoRecoverable, false)
+  assert.match(task.deliveryError, /session "session-worker" not found/)
+  assert.equal(messages.get('session-worker')?.length ?? 0, 0)
+})
+
 test('a target detached from the host SessionStore fails permanently instead of looping', async t => {
   const { service, messages, repo, requesterExec } = await setup(t)
   service.setReviewAcquirer(async () => { throw new Error('review session session-worker cannot append outside a SessionStore') })
