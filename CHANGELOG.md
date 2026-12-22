@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.1.8] - 2026-12-22
+
+- 修复「在插件页面找不到同砚」：插件其实已安装并启用（`@local/dsh-session-collab`、active），但 DSH 插件页的显示名回退为包名，页面里搜“同砚”找不到。新增 `locale/zh-CN.json`（标题「同砚」、描述）与 `locale/en.json`（Tongyan），在 `package.json` 声明 `icon: icon.svg`、导出 `./icon` 与 `./locale/*`，并把 `locale` 加入发布文件；宿主重启/重载后插件页会以图标和「同砚」显示（「设置 → 内置插件」仅列内置插件视图，不是本地插件安装列表）。
+- 发布包文件数 20 → 22（新增两个 locale 文件）。
+
 ## [1.1.7] - 2026-12-22
 
 - 修复 BUG「缺失目标会话的任务每次宿主/插件重载反复重新排队→唤醒失败→遇到问题，拖住对话」：`runtime.js` 只把 `cannot append outside a SessionStore` 判为不可逆错误；而目标会话已不存在时 `sessionController.resolveAgent` 返回 `code: session/not-found` / `session "…" not found`，任务仍保留 `failureStage: resume`、`autoRecoverable: true`，启动恢复 `recoverInterruptedTasks` 每次都将它重排再失败，界面出现「遇到问题 / 1 项待处理」，截图两个案例持续循环。现将 `session/not-found` 与精确的完整 `session "…" not found`（含可选 `(not attached)`）统一经 `isIrreversibleTargetError` 判定：获取 Agent 失败与 followup 失败都落为 `failed / target-unavailable / autoRecoverable=false`，并提示来源重新发起审查，不再自动重试；正常 `temporarily unavailable` 等可恢复错误不受影响。

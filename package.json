@@ -1,14 +1,17 @@
 {
   "name": "@local/dsh-session-collab",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "private": true,
   "type": "module",
   "description": "同砚：本机跨对话协作、独立审查、过程追踪与模型工作区设置",
   "license": "MIT",
+  "icon": "icon.svg",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
-    "./client": "./client.js"
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*": "./locale/*"
   },
   "files": [
     "index.js",
@@ -27,6 +30,7 @@
     "client.js",
     "client.css",
     "icon.svg",
+    "locale",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md"
