@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.2.1] - 2026-12-25
+
+- 修复 DSH 0.3.0（Cordis 4.2）下同砚启动期写守卫安装失败：`write-safety.js` 不再直接访问 `ctx.root`（0.3.0 会抛 `cannot get property "root" without inject`），改为优先使用 `ctx[Symbol.for('cordis.root')]`，旧 Cordis 回退 `ctx.root`；新增对应回归测试。
+- 双宿主实测：`node test/host-rpc-acceptance.mjs D:\dsh-plugins\artifacts\refs\dsh-0.3.0-rc.5\app\dsh` 通过（插件 ESM 加载、catalog/settings/styles、关系、访客 403 等），现装 DSH 0.2.2-rc.5 同一验收通过；`write-safety` 22/22，全量 `npm test` 360/360。
+- 审查后续修正：过滤模型目录中无有效 `id` 的行，记录 `listModels`/`agentPresets.list` 失败 warning，更新 README 的测试计数与发布包条目（24）。0.3.0 的宿主加载与写守卫已验证；React 19 下的客户端 UI 尚未做真实端到端验收。
+
 ## [1.2.0] - 2026-12-25
 
 - 修复/加固「打开同砚个人设置显示『操作未能确认，请刷新核对状态』」的诊断与降级：`rpc.js` 失败时记录 endpoint、原始异常类型/消息/堆栈（不含请求 payload），并在 `details.endpoint` 返回失败请求；`review.js` 的 `getSettings()` 分开记录设置读取、模型供应商目录、可用预设的结果与慢耗时；模型目录 `listProviders` 与每个 provider 的 `listModels` 限时（3s/5s），目录缺失、返回非数组、单项超时或抛错时降级为相应空列表/空模型，不再让整页设置读取失败；预设读取限时 3s。新增“provider 目录读取失败时设置仍能打开”的回归。当前宿主实测 `settings/get`、`session/catalog`、`styles` 均 HTTP 200（约 8.1s/12.0s/2ms）；DSH 0.2.2-rc.5→0.3.0-rc.5 的 `sessionController.list`、`llm`、`agentPresets`、`workspaceRegistry`、`connection.fetch.register` 签名核对未发现断点；rc.4→rc.5 仅 `dsh-client-modules` commit 标识与 `dsh-tool-pwsh` 变化。未在真实 0.3.0 宿主上做端到端验收。
