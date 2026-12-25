@@ -351,6 +351,32 @@ test('deterministic spawn rejection unlocks pending for editing while unknown fa
   sessionStore.clear()
 })
 
+test('writeScopes enforces 50-item and 1024-character backend limits before RPC', async () => {
+  sessionStore.clear()
+  let calls = 0
+  const api = { spawn: async () => { calls++; return { taskId: 'spawn-limit', status: 'queued' } } }
+  const props = { api, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  for (const scopes of [Array.from({ length: 51 }, (_, i) => `src/f${i}.js`).join('\n'), 'a'.repeat(1025)]) {
+    const rejected = component(ui.CreateCollaboration, props, [
+      null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: scopes }, false, '', false,
+    ])
+    await find(rejected, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    assert.equal(calls, 0)
+    const textValue = text(component(ui.CreateCollaboration, props, stateValues))
+    assert.match(textValue, scopes.includes('\n') ? /writeScopes 最多 50 项/ : /单个 writeScope 最长 1024 字符/)
+  }
+  for (const scopes of [Array.from({ length: 50 }, (_, i) => `src/f${i}.js`).join('\n'), 'a'.repeat(1024)]) {
+    let accepted = 0
+    const okApi = { spawn: async () => { accepted++; return { taskId: 'spawn-limit-ok', status: 'queued' } } }
+    const ok = component(ui.CreateCollaboration, { ...props, api: okApi }, [
+      null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: scopes }, false, '', true,
+    ])
+    await find(ok, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    assert.equal(accepted, 1)
+    sessionStore.clear()
+  }
+})
+
 test('review fails closed when pending session storage cannot be read or is corrupt', async () => {
   sessionStore.clear()
   const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }

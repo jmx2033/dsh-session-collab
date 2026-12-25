@@ -620,6 +620,8 @@ window.__ModuleLoader__.load({
         if (write && !form.repoPath.trim()) return 'write 必须填写仓库绝对路径 repoPath。'
         if (write && !/^(?:[a-z]:[\\/]|[\\/])/i.test(form.repoPath.trim())) return 'write 的 repoPath 必须是绝对路径。'
         if (write && !scopes.length) return 'write 必须填写至少一个合法的相对 writeScopes。'
+        if (write && scopes.length > 50) return 'writeScopes 最多 50 项。'
+        if (write && scopes.some(scope => scope.length > 1024)) return '单个 writeScope 最长 1024 字符。'
         if (write && scopes.some(invalidWriteScope)) return 'writeScopes 必须是 repoPath 下的规范化相对路径，不能是绝对路径、包含 ..、冒号或受保护的共享配置/仓库元数据。'
         return ''
       }
