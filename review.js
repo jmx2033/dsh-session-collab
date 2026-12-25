@@ -901,7 +901,12 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
       if (!record) {
         const settings = await loadSettings(config)
-        const workspace = await resolveReviewWorkspace(ctx, { ...args, repoPath: args?.repoPath, sourceSessionId }, settings, exec)
+        let workspace
+        try {
+          workspace = await resolveReviewWorkspace(ctx, { ...args, repoPath: args?.repoPath, sourceSessionId }, settings, exec)
+        } catch (error) {
+          throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
+        }
         const effectivePreset = await resolveReviewPreset(ctx, role.defaultAgentPreset)
         const sessionTitle = buildCollabSessionTitle(role.id, task, await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
         record = {

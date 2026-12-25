@@ -155,6 +155,17 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
   assert.equal(calls.some(row => row.spawnArgs), false)
 
   agents.set('session-origin', { id: 'session-origin', session: { id: 'session-origin', header: { id: 'session-origin', cwd: root } } })
+  for (const bad of [
+    { writeScopes: ['package.json'], requestId: 'bad-scope' },
+    { writeScopes: ['src//'], requestId: 'bad-trailing-slash' },
+    { accessMode: 'admin', requestId: 'bad-mode' },
+    { collabRoleId: 'verify', requestId: 'bad-role' },
+  ]) {
+    const rejected = await call('collab/spawn', { ...payload, ...bad })
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.error.code, 'invalid-input')
+  }
+  assert.equal(calls.some(row => row.spawnArgs), false)
   const accepted = await call('collab/spawn', payload)
   assert.equal(accepted.ok, true)
   assert.equal(accepted.value.taskId, 'spawn-1')

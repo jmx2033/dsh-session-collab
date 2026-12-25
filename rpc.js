@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
+import { normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -600,6 +601,14 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     ...(payload.accessMode === undefined ? {} : { accessMode: text(payload.accessMode, 'accessMode', 16) }),
     ...(payload.requestId === undefined ? {} : { requestId: text(payload.requestId, 'requestId', 160) }),
   }
+  try {
+    normalizeCollabRoleId(args.collabRoleId)
+    resolveCollabSpawnAccess({
+      collabRoleId: args.collabRoleId, accessMode: args.accessMode, writeScopes: args.writeScopes, repoPath: args.repoPath,
+    })
+  } catch (error) {
+    throw Object.assign(new Error(error?.message || '协作角色或权限字段无效。'), { rpcCode: 'invalid-input' })
+  }
   let rows
   let row
   let agent = hostService(ctx, 'agents')?.get(id)
@@ -613,7 +622,14 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
   check(agent.id === id && header && (header.id ?? id) === id && (agent.session.id ?? id) === id
     && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
   signal?.throwIfAborted()
-  return reviews.spawn(args, { agent, signal })
+  try {
+    return await reviews.spawn(args, { agent, signal })
+  } catch (error) {
+    if (error?.message === 'requestId was already used for a different collaboration request') {
+      throw Object.assign(new Error('此 requestId 已用于不同协作请求。'), { rpcCode: 'conflict' })
+    }
+    throw error
+  }
 }
 
 async function createReview(ctx, service, reviews, payload, signal) {

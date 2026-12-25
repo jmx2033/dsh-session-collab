@@ -129,7 +129,8 @@ window.__ModuleLoader__.load({
     ])
     const SCOPE_CONFIG_DIRS = new Set(['.dsh', '.github', '.husky', '.vscode'])
     function invalidWriteScope(value) {
-      const relative = value.trim().replaceAll('\\', '/')
+      let relative = value.trim().replaceAll('\\', '/')
+      if (relative.endsWith('/')) relative = relative.slice(0, -1)
       if (!relative || relative.startsWith('/') || relative.startsWith('//') || /^[a-z]:/i.test(relative)) return true
       if (/[*?[\]{}]/.test(relative) || /[\u0000-\u001f\u007f]/.test(relative)) return true
       const segments = relative.split('/')
@@ -362,6 +363,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const previous = document.activeElement
         const root = ref.current
+        if (!root) return
+        const addedTabIndex = !root.hasAttribute('tabindex')
+        if (addedTabIndex) root.setAttribute('tabindex', '-1')
         const controls = () => [...root.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),a[href]')]
         controls()[0]?.focus()
         function onKey(event) {
@@ -374,8 +378,20 @@ window.__ModuleLoader__.load({
           if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
           else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
         }
+        function onFocus(event) {
+          if (event.target && !root.contains(event.target)) {
+            event.stopPropagation()
+            root.focus()
+          }
+        }
         root.addEventListener('keydown', onKey)
-        return () => { root.removeEventListener('keydown', onKey); if (previous?.isConnected) previous.focus() }
+        document.addEventListener('focusin', onFocus, true)
+        return () => {
+          root.removeEventListener('keydown', onKey)
+          document.removeEventListener('focusin', onFocus, true)
+          if (addedTabIndex) root.removeAttribute('tabindex')
+          if (previous?.isConnected) previous.focus()
+        }
       }, [ref])
     }
     function Status({ value }) {
@@ -602,6 +618,7 @@ window.__ModuleLoader__.load({
       function validForm() {
         if (!form.task.trim() || !form.acceptance.trim()) return '请填写协作任务和验收标准。'
         if (write && !form.repoPath.trim()) return 'write 必须填写仓库绝对路径 repoPath。'
+        if (write && !/^(?:[a-z]:[\\/]|[\\/])/i.test(form.repoPath.trim())) return 'write 的 repoPath 必须是绝对路径。'
         if (write && !scopes.length) return 'write 必须填写至少一个合法的相对 writeScopes。'
         if (write && scopes.some(invalidWriteScope)) return 'writeScopes 必须是 repoPath 下的规范化相对路径，不能是绝对路径、包含 ..、冒号或受保护的共享配置/仓库元数据。'
         return ''
