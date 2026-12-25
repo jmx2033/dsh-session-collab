@@ -396,6 +396,11 @@ window.__ModuleLoader__.load({
         }
       }, [ref])
     }
+    function useBusyDialogFocus(ref, busy) {
+      useEffect(() => {
+        if (busy) ref.current?.focus?.()
+      }, [ref, busy])
+    }
     function Status({ value }) {
       const [label, tone] = statusOf(value)
       return h('span', { className: 'ty-status', 'data-tone': tone }, label)
@@ -591,6 +596,7 @@ window.__ModuleLoader__.load({
       const locked = Boolean(pendingRequest || restored || pendingError)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
+      useBusyDialogFocus(ref, busy)
       const roleOption = collabRoleOption(form.collabRoleId)
       const scopes = form.writeScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean)
       const write = form.accessMode === 'write'
@@ -696,7 +702,7 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, className: 'ty-dialog ty-create-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-create-title' },
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog ty-create-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-create-title' },
         h('h3', { id: 'ty-collab-create-title' }, pendingError ? '待核查协作请求不可读取' : locked ? '协作状态待核实' : confirming ? '确认发起协作' : '发起协作'),
         h('p', null, pendingError ? '为避免重复发送，本次已停止协作请求。' : locked ? '上次没有收到明确 taskId。原请求已保存在当前标签页，字段已锁定。' : '选择协作角色并创建新的独立协作会话；旧“发起审查”入口仍然保留。'),
         h('form', { className: 'ty-form', onSubmit: submit },
@@ -733,6 +739,7 @@ window.__ModuleLoader__.load({
       const requestId = useRef(restoredReview?.requestId || globalThis.crypto?.randomUUID?.() || `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
+      useBusyDialogFocus(ref, busy)
       useEffect(() => {
         let alive = true
         setCatalog(old => ({ ...old, loading: true, error: '' }))
@@ -839,7 +846,7 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, className: 'ty-dialog ty-create-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-create-title' },
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog ty-create-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-create-title' },
         h('h3', { id: 'ty-create-title' }, pendingError ? '待核查请求不可读取' : locked ? '委托状态待核实' : confirming ? '确认审查委托' : '发起审查'), h('p', null, pendingError ? '为避免重复发送，本次已停止委托操作。' : locked ? '上次没有收到明确taskId。原请求已保存在当前标签页，字段已锁定。' : '选择被审对话与接手审查的对话，过程和结果会回到同砚。'),
         h('form', { className: 'ty-form', onSubmit: submit },
           confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '审查任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), form.repoPath.trim() && h('p', { className: 'ty-prose' }, `任务仓库：${form.repoPath.trim()}`)) : h(React.Fragment, null,
@@ -876,6 +883,7 @@ window.__ModuleLoader__.load({
       const ref = useRef(null)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
+      useBusyDialogFocus(ref, busy)
       const label = { cancel: '取消排队', retry: '重新交接', abandon: '结束委托' }[action]
       const needCheck = action !== 'cancel'
       async function submit(event) {
@@ -885,7 +893,7 @@ window.__ModuleLoader__.load({
         try { onDone(await api.taskAction({ taskId: task.id, sourceSessionId: sessionId, action, ...(needCheck ? { confirmedSafe: true } : {}) })) }
         catch (err) { setError(err?.message || '没有收到任务回执，请刷新核对。'); setBusy(false) }
       }
-      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-action-title' },
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-action-title' },
         h('h3', { id: 'ty-action-title' }, label), h('p', { className: 'ty-prose' }, taskTitle(task)),
         h('p', null, needCheck ? '请先查看协作会话与仓库。交接状态不明时，重复交接可能让两个会话同时修改代码。' : '这项委托将从该审查对话的队列中移出。'),
         h('form', { className: 'ty-form', onSubmit: submit }, needCheck && h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked, disabled: busy, onChange: event => setChecked(event.target.checked) }), '我已核实，协作会话没有继续执行这项任务'),
