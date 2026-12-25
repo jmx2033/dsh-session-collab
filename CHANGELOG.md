@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.2.0] - 2026-12-25
+
+- 修复/加固「打开同砚个人设置显示『操作未能确认，请刷新核对状态』」的诊断与降级：`rpc.js` 失败时记录 endpoint、原始异常类型/消息/堆栈（不含请求 payload），并在 `details.endpoint` 返回失败请求；`review.js` 的 `getSettings()` 分开记录设置读取、模型供应商目录、可用预设的结果与慢耗时；模型目录 `listProviders` 与每个 provider 的 `listModels` 限时（3s/5s），目录缺失、返回非数组、单项超时或抛错时降级为相应空列表/空模型，不再让整页设置读取失败；预设读取限时 3s。新增“provider 目录读取失败时设置仍能打开”的回归。当前宿主实测 `settings/get`、`session/catalog`、`styles` 均 HTTP 200（约 8.1s/12.0s/2ms）；DSH 0.2.2-rc.5→0.3.0-rc.5 的 `sessionController.list`、`llm`、`agentPresets`、`workspaceRegistry`、`connection.fetch.register` 签名核对未发现断点；rc.4→rc.5 仅 `dsh-client-modules` commit 标识与 `dsh-tool-pwsh` 变化。未在真实 0.3.0 宿主上做端到端验收。
+- 修复发布包缺运行文件：把 `index.js` 已导入的 `role-sessions.js`、`session-api.js` 纳入 `package.json.files`（v1.1.10 的 npm 包会漏这两个文件；profile 的 link 安装不受影响）。
+- 测试夹具兼容当前 DSH 把共享 `cordis`/工具包放在 `resources/app/node_modules` 的布局；`npm test` 358/358 通过。
+
 ## [1.1.10] - 2026-12-22
 
 - 修复「审查者把结论写成普通最终回复、不调用 `collab_finish`，任务永远挂在 `dispatched`」：dispatch 现在把投递消息 ID 记录为 `deliveryMessageId`；runtime 监听 `session/event`，只有在该任务消息被目标会话消费（`user/message` 匹配该 ID）且该轮 `turn/end` 为 `completed` 时，才捕获该轮最后一条助手文字回复并自动调用收尾，写入 `result.summary` 与 `openIssues`（明确标注“协作者未调用 collab_finish；本条由同砚自动捕获最终回复收尾，不是协作者主动提交”）；没有捕获到文字也以说明性结果结束。无关 turn、失败/阻塞 turn、已由 `collab_finish` 收尾的任务不触发。新增 runtime 回归模拟最终回复+turn/end，`npm test` 357/357、runtime 69/69。

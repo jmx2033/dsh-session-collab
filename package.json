@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-collab",
-  "version": "1.1.10",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "同砚：本机跨对话协作、独立审查、过程追踪与模型工作区设置",
@@ -19,7 +19,9 @@
     "runtime.js",
     "fallback.js",
     "store.js",
+    "role-sessions.js",
     "review.js",
+    "session-api.js",
     "settings.js",
     "workspace.js",
     "archive.js",
