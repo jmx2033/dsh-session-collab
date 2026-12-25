@@ -311,6 +311,32 @@ test('pending collaboration request restores role/access/scopes and retries with
   sessionStore.clear()
 })
 
+test('deterministic spawn rejection unlocks pending for editing while unknown failures stay locked', async () => {
+  sessionStore.clear()
+  const props = { api: { spawn: async () => { throw Object.assign(new Error('请求字段不符合要求。'), { code: 'invalid-input' }) } }, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  let dialog = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'review', task: '确定性拒绝', acceptance: '可修改重试', repoPath: '', accessMode: 'read', writeScopes: '' }, false, '', true,
+  ])
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(sessionStore.has('session-collab-pending-collaboration'), false)
+  dialog = component(ui.CreateCollaboration, props, stateValues)
+  assert.match(text(dialog), /未创建协作会话，可修改后重新发起/)
+  assert.doesNotMatch(text(dialog), /使用原请求键重试核查/)
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-role').props.disabled, false)
+
+  sessionStore.clear()
+  const unknownProps = { api: { spawn: async () => { throw new Error('网络中断') } }, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  let unknown = component(ui.CreateCollaboration, unknownProps, [
+    null, { collabRoleId: 'review', task: '未知投递', acceptance: '保持锁定', repoPath: '', accessMode: 'read', writeScopes: '' }, false, '', true,
+  ])
+  await find(unknown, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.ok(sessionStore.has('session-collab-pending-collaboration'))
+  unknown = component(ui.CreateCollaboration, unknownProps, stateValues)
+  assert.match(text(unknown), /使用原请求键重试核查/)
+  assert.equal(find(unknown, node => node.props?.id === 'ty-collab-role'), undefined)
+  sessionStore.clear()
+})
+
 test('review fails closed when pending session storage cannot be read or is corrupt', async () => {
   sessionStore.clear()
   const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }

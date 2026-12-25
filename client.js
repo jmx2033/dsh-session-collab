@@ -262,7 +262,9 @@ window.__ModuleLoader__.load({
         const value = result?.value
         if (result?.ok !== true || value?.ok === false || value?.error) {
           const error = result?.error || value?.error
-          throw new Error(typeof error === 'string' ? error : error?.message || '同砚请求失败，请刷新核对。')
+          const failure = new Error(typeof error === 'string' ? error : error?.message || '同砚请求失败，请刷新核对。')
+          if (error && typeof error === 'object' && typeof error.code === 'string' && error.code) failure.code = error.code
+          throw failure
         }
         if (endpoint === 'styles') {
           if (typeof value !== 'string' || !value.trim()) throw new Error('未能读取同砚样式。')
@@ -638,7 +640,16 @@ window.__ModuleLoader__.load({
             },
           })
         } catch (err) {
-          setError(`${err?.message || '没有收到回执，请核查原协作请求。'} 原请求和请求键已保留；重试将使用相同内容。`)
+          if (['invalid-input', 'source-unavailable', 'conflict'].includes(err?.code)) {
+            if (payload) clearPendingCollab(payload.requestId)
+            pendingRequestRef.current = null
+            setPendingRequest(null)
+            setConfirming(false)
+            requestId.current = globalThis.crypto?.randomUUID?.() || `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`
+            setError(`${err?.message || '请求未通过校验。'} 未创建协作会话，可修改后重新发起。`)
+          } else {
+            setError(`${err?.message || '没有收到回执，请核查原协作请求。'} 原请求和请求键已保留；重试将使用相同内容。`)
+          }
           setBusy(false)
         }
       }
