@@ -122,6 +122,23 @@ window.__ModuleLoader__.load({
       { id: 'research', label: '调研', defaultAccessMode: 'read', hint: '默认只读，取证、比较并给建议' },
     ]
     function collabRoleOption(id) { return COLLAB_ROLE_OPTIONS.find(row => row.id === id) || COLLAB_ROLE_OPTIONS[0] }
+    const SCOPE_CONFIG_FILES = new Set([
+      '.editorconfig', '.gitattributes', '.gitignore', '.npmrc', '.yarnrc', '.yarnrc.yml',
+      'bun.lock', 'bun.lockb', 'lerna.json', 'nx.json', 'package-lock.json', 'package.json',
+      'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'turbo.json', 'tsconfig.json', 'yarn.lock',
+    ])
+    const SCOPE_CONFIG_DIRS = new Set(['.dsh', '.github', '.husky', '.vscode'])
+    function invalidWriteScope(value) {
+      const relative = value.trim().replaceAll('\\', '/')
+      if (!relative || relative.startsWith('/') || relative.startsWith('//') || /^[a-z]:/i.test(relative)) return true
+      if (/[*?[\]{}]/.test(relative) || /[\u0000-\u001f\u007f]/.test(relative)) return true
+      const segments = relative.split('/')
+      if (segments.some(segment => !segment || segment === '.' || segment === '..' || segment.includes(':'))) return true
+      const folded = segments.map(segment => segment.toLocaleLowerCase('en-US'))
+      const base = folded.at(-1) || ''
+      return folded.includes('.git') || folded.some(segment => SCOPE_CONFIG_DIRS.has(segment))
+        || SCOPE_CONFIG_FILES.has(base) || /^tsconfig(?:\..+)?\.json$/.test(base) || /^package(?:-lock)?\.json$/.test(base)
+    }
     function readPendingCollab() {
       let value
       try { value = window.sessionStorage.getItem(PENDING_COLLAB_KEY) }
@@ -557,13 +574,6 @@ window.__ModuleLoader__.load({
       useDialogFocus(ref, close)
       const roleOption = collabRoleOption(form.collabRoleId)
       const scopes = form.writeScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean)
-      const invalidScope = value => {
-        let relative = value.replace(/\\/g, '/')
-        if (relative.endsWith('/')) relative = relative.slice(0, -1)
-        return !relative || relative.startsWith('/') || /^[a-z]:/i.test(relative)
-          || /[*?[\]{}]/.test(relative) || /[\u0000-\u001f\u007f]/.test(relative)
-          || relative.split('/').some(part => !part || part === '.' || part === '..')
-      }
       const write = form.accessMode === 'write'
       const explicitOverride = form.accessMode !== roleOption.defaultAccessMode
       function rereadPending() {
@@ -593,7 +603,7 @@ window.__ModuleLoader__.load({
         if (!form.task.trim() || !form.acceptance.trim()) return '请填写协作任务和验收标准。'
         if (write && !form.repoPath.trim()) return 'write 必须填写仓库绝对路径 repoPath。'
         if (write && !scopes.length) return 'write 必须填写至少一个合法的相对 writeScopes。'
-        if (write && scopes.some(invalidScope)) return 'writeScopes 必须是 repoPath 下的相对路径，不能是绝对路径、包含 .. 或通配符。'
+        if (write && scopes.some(invalidWriteScope)) return 'writeScopes 必须是 repoPath 下的规范化相对路径，不能是绝对路径、包含 ..、冒号或受保护的共享配置/仓库元数据。'
         return ''
       }
       async function submit(event) {
