@@ -569,8 +569,9 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     if (typeof controller?.create !== 'function' || typeof controller?.resolveAgent !== 'function') {
       throw new Error('DSH sessionController create/resolveAgent APIs are unavailable')
     }
-    const effectivePreset = await resolveReviewPreset(ctx, record.preset || role.defaultAgentPreset)
-    if (record.preset !== effectivePreset) {
+    let effectivePreset = record.agentPresetId || record.preset
+    if (!effectivePreset) {
+      effectivePreset = await resolveReviewPreset(ctx, role.defaultAgentPreset)
       record.preset = effectivePreset
       record.agentPresetId = effectivePreset
       await updateReviewState(config, next => {

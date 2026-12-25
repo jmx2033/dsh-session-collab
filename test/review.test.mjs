@@ -156,7 +156,7 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
     },
   }
   return {
-    root, config, ctx, exec, llm, registry, sessionController, sessionMap, workspaces, modelRows,
+    root, config, ctx, exec, llm, registry, sessionController, sessionMap, workspaces, modelRows, presetService,
     repository, defaultWorkspace, delegateCalls, renames, titles, teamModeCalls, warnings, permissionCalls, permissionState, permissionFlushes,
     service,
     get resolveCount() { return resolveCount },
@@ -309,6 +309,28 @@ test('concurrent spawn calls with the same requestId create one session and one 
   assert.equal(f.delegateCalls.length, 1)
   assert.equal(f.createCount, 1)
   assert.equal([first.duplicateRequest, second.duplicateRequest].filter(Boolean).length, 1)
+})
+
+test('spawn resume keeps the persisted/mounted preset snapshot instead of downgrading by current catalog', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const originalDelegate = f.service.tools.delegate
+  let failOnce = true
+  f.service.tools.delegate = async function (...args) {
+    if (failOnce) { failOnce = false; throw new Error('injected resume failure') }
+    return originalDelegate.apply(this, args)
+  }
+  const reviews = f.createService()
+  const args = { collabRoleId: 'develop', sourceSessionId: f.exec.agent.id, task: '续建不降级', acceptance: '保持挂载预设', repoPath: f.repository, writeScopes: ['src'], requestId: 'spawn-preset-resume' }
+  await assert.rejects(reviews.spawn(args, f.exec), /injected resume failure/)
+  const targetId = f.delegateCalls.length ? f.delegateCalls[0].args.targetSessionId : [...f.sessionMap.keys()][0]
+  assert.equal(f.sessionMap.get(targetId).ctx.preset, 'dsh-stack')
+  f.presetService.resolve = async id => ({ id, broken: 'missing' })
+  const resumed = await reviews.spawn(args, f.exec)
+  assert.equal(resumed.agentPresetId ?? f.delegateCalls[0].options.metadata.agentPresetId, 'dsh-stack')
+  assert.equal(f.sessionMap.get(targetId).ctx.preset, 'dsh-stack')
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].options.metadata.agentPresetId, 'dsh-stack')
 })
 
 test('review session title falls back to repo name for prompt-like source titles', async t => {
