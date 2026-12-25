@@ -653,6 +653,16 @@ test('explicit review model with only lower reasoning efforts uses its highest s
   assert.equal(receipt.review.fallbackReason, '')
 })
 
+test('settings load degrades when the host provider catalog read fails', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  f.llm.listProviders = async () => { throw new Error('provider catalog broken') }
+  const data = await f.createService().getSettings()
+  assert.deepEqual(data.providers, [])
+  assert.equal(data.settings.defaultWorkspace, f.defaultWorkspace)
+  assert.equal(f.warnings.some(message => message.includes('llm.listProviders failed')), true)
+})
+
 test('review retry reuses the reserved Session and recovers the delegated receipt before creating again', async t => {
   const f = await fixture()
   t.after(f.dispose)

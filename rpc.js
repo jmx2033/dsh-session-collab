@@ -741,7 +741,7 @@ function requestId(body) {
   return typeof body?.rpcId === 'string' && body.rpcId ? body.rpcId : INVALID_RPC_ID
 }
 
-async function handleFetch(endpoint, dispatch, ready, request) {
+async function handleFetch(endpoint, dispatch, ready, request, logger) {
   const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
   if (mediaType !== 'application/json') return new Response('content type must be application/json', { status: 415 })
   let body
@@ -767,7 +767,13 @@ async function handleFetch(endpoint, dispatch, ready, request) {
   } catch (error) {
     const code = error?.rpcCode ?? 'operation-failed'
     const message = error?.rpcCode ? error.message : '操作未能确认，请刷新核对状态。'
-    return failure(body.rpcId, code, message)
+    const detail = String(error?.message ?? error).replace(/\s+/g, ' ').slice(0, 400)
+    logger?.warn?.(`session-collab: RPC ${endpoint} failed (${code}) ${error?.name || 'Error'}: ${detail}`)
+    const stack = error instanceof Error && error.stack
+      ? String(error.stack).split('\n').slice(0, 6).map(line => line.trim()).join(' | ').slice(0, 1200)
+      : ''
+    if (stack) logger?.warn?.(`session-collab: RPC ${endpoint} stack ${stack}`)
+    return failure(body.rpcId, code, message, { endpoint })
   }
 }
 export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
@@ -806,6 +812,6 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
     path: `/api/session-collab/${endpoint}`,
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: request => handleFetch(endpoint, dispatch, ready, request),
+    fetch: request => handleFetch(endpoint, dispatch, ready, request, scoped.logger),
   }))
 }

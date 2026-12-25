@@ -28,7 +28,20 @@ const FALLBACK_ROUTE_CANDIDATES = [
 ]
 const EFFORT_PRIORITY = ['max', 'xhigh', 'high', 'medium', 'low', 'off']
 const FLOATING_SESSION_APPEND = /cannot append outside a SessionStore/i
+const PROVIDER_CATALOG_CALL_TIMEOUT_MS = 5000
+const PRESET_LIST_TIMEOUT_MS = 3000
 const requestLocks = new Map()
+
+function withTimeout(promise, ms, label) {
+  let timer
+  return Promise.race([
+    Promise.resolve().then(() => promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+      timer.unref?.()
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
 
 function hostService(ctx, key) {
   try {
@@ -164,15 +177,32 @@ function modelIdentity(value) {
 async function providerCatalog(ctx) {
   const llm = hostService(ctx, 'llm')
   if (typeof llm?.listProviders !== 'function' || typeof llm?.listModels !== 'function') {
-    throw new Error('DSH llm provider catalog is unavailable')
+    ctx.logger?.warn?.('session-collab: llm provider catalog is unavailable; settings will load without provider models')
+    return []
   }
-  const providers = llm.listProviders()
-  if (!Array.isArray(providers)) throw new Error('DSH llm provider catalog returned an invalid result')
+  let rows
+  try {
+    rows = await withTimeout(llm.listProviders(), PRESET_LIST_TIMEOUT_MS, 'llm.listProviders')
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: llm.listProviders failed: ${error instanceof Error ? error.message : String(error)}`)
+    return []
+  }
+  if (!Array.isArray(rows)) {
+    ctx.logger?.warn?.('session-collab: llm.listProviders returned a non-array; settings will load without provider models')
+    return []
+  }
+  const providers = []
+  for (const provider of rows) {
+    if (provider && typeof provider.id === 'string' && provider.id) providers.push(provider)
+    else ctx.logger?.warn?.('session-collab: llm.listProviders returned an invalid provider entry')
+  }
   return Promise.all(providers.map(async provider => {
-    if (!provider || typeof provider.id !== 'string') throw new Error('DSH llm provider catalog contains an invalid provider')
     try {
-      const models = await llm.listModels(provider.id)
-      return { ...provider, models: models.map(model => ({ id: model.id, name: model.name })) }
+      const models = await withTimeout(llm.listModels(provider.id), PROVIDER_CATALOG_CALL_TIMEOUT_MS, `llm.listModels(${provider.id})`)
+      return {
+        ...provider,
+        models: (Array.isArray(models) ? models : []).map(model => ({ id: model?.id, name: model?.name })),
+      }
     } catch (error) {
       return { ...provider, models: [], modelError: error instanceof Error ? error.message : String(error) }
     }
@@ -280,7 +310,7 @@ async function availablePresets(ctx) {
   const presets = hostService(ctx, 'agentPresets')
   if (typeof presets?.list !== 'function') return []
   try {
-    const rows = await presets.list()
+    const rows = await withTimeout(presets.list(), PRESET_LIST_TIMEOUT_MS, 'agentPresets.list')
     if (!Array.isArray(rows)) return []
     return rows
       .filter(row => row && typeof row.id === 'string' && row.id)
@@ -465,14 +495,49 @@ function requestRecord(state, requesterId, requestId) {
 }
 
 export function createReviewService(ctx, config = {}, service, archiver) {
+  function failureText(error) {
+    return error instanceof Error ? `${error.name || 'Error'}: ${error.message}` : String(error)
+  }
+
   async function getSettings() {
-    const [settings, providers, presets] = await Promise.all([loadSettings(config), providerCatalog(ctx), availablePresets(ctx)])
-    return { settings, providers, presets, version: currentPluginVersion() }
+    const started = Date.now()
+    const [settingsResult, providersResult, presetsResult] = await Promise.allSettled([
+      loadSettings(config), providerCatalog(ctx), availablePresets(ctx),
+    ])
+    for (const [label, result] of [['settings', settingsResult], ['providers', providersResult], ['presets', presetsResult]]) {
+      if (result.status === 'rejected') {
+        ctx.logger?.warn?.(`session-collab: getSettings ${label} failed: ${failureText(result.reason)}`)
+      }
+    }
+    if (settingsResult.status !== 'fulfilled') throw settingsResult.reason
+    const providers = providersResult.status === 'fulfilled' ? providersResult.value : []
+    const presets = presetsResult.status === 'fulfilled' ? presetsResult.value : []
+    const elapsed = Date.now() - started
+    if (elapsed >= 2500) {
+      ctx.logger?.warn?.(`session-collab: getSettings slow ${elapsed}ms settings=ok providers=${providers.length} presets=${presets.length}`)
+    }
+    return { settings: settingsResult.value, providers, presets, version: currentPluginVersion() }
   }
 
   async function updateSettings(patch) {
-    const [settings, providers, presets] = await Promise.all([saveSettings(config, patch), providerCatalog(ctx), availablePresets(ctx)])
-    return { settings, providers, presets, version: currentPluginVersion() }
+    const [settingsResult, providersResult, presetsResult] = await Promise.allSettled([
+      saveSettings(config, patch), providerCatalog(ctx), availablePresets(ctx),
+    ])
+    if (settingsResult.status !== 'fulfilled') {
+      ctx.logger?.warn?.(`session-collab: updateSettings save failed: ${failureText(settingsResult.reason)}`)
+      throw settingsResult.reason
+    }
+    for (const [label, result] of [['providers', providersResult], ['presets', presetsResult]]) {
+      if (result.status === 'rejected') {
+        ctx.logger?.warn?.(`session-collab: updateSettings ${label} failed: ${failureText(result.reason)}`)
+      }
+    }
+    return {
+      settings: settingsResult.value,
+      providers: providersResult.status === 'fulfilled' ? providersResult.value : [],
+      presets: presetsResult.status === 'fulfilled' ? presetsResult.value : [],
+      version: currentPluginVersion(),
+    }
   }
 
   async function create(args, exec) {

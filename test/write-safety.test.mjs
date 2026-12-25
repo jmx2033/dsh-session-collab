@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import test from 'node:test'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const hostRoot = process.env.DSH_RUNTIME_ROOT || String.raw`D:\DeepSeek Harness\resources\app\dsh`
-const hostModule = relative => import(pathToFileURL(path.resolve(hostRoot, relative)).href)
+const hostModule = relative => {
+  const fromHost = path.resolve(hostRoot, relative)
+  return import(pathToFileURL(existsSync(fromHost) ? fromHost : path.resolve(hostRoot, '..', relative)).href)
+}
 const [{ Context }, { ToolsService, defineTool }, { ToolExecutionPipeline }, { createScope }] = await Promise.all([
   hostModule('node_modules/@deepseek-ai/cordis/lib/index.js'),
   hostModule('node_modules/@deepseek-ai/dsh-tools/lib/index.js'),

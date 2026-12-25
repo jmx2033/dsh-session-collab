@@ -830,7 +830,7 @@ test('fixed local stylesheet, bounded input, cancellation and sanitized failures
   reviews.getSettings = async () => { throw new Error('internal diagnostics') }
   const error = (await call('settings/get', null)).error
   assert.equal(error.code, 'operation-failed')
-  assert.deepEqual(error.details, {})
+  assert.deepEqual(error.details, { endpoint: 'settings/get' })
   assert.doesNotMatch(error.message, /internal diagnostics/)
 })
 

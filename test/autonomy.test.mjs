@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { access, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,7 +8,9 @@ import { pathToFileURL } from 'node:url'
 import * as plugin from '../index.js'
 
 const hostRoot = process.env.DSH_HOST_ROOT || 'D:/DeepSeek Harness/resources/app/dsh'
-const hostEntry = name => path.join(hostRoot, 'node_modules', '@deepseek-ai', name, 'lib', 'index.js')
+const hostEntry = name => [hostRoot, path.resolve(hostRoot, '..')]
+  .map(root => path.join(root, 'node_modules', '@deepseek-ai', name, 'lib', 'index.js'))
+  .find(file => existsSync(file)) ?? path.join(hostRoot, 'node_modules', '@deepseek-ai', name, 'lib', 'index.js')
 let host
 try {
   await access(hostEntry('dsh-system-prompt'))
