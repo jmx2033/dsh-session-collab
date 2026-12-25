@@ -29,6 +29,7 @@
     "write-safety.js",
     "collaboration.js",
     "collab-roles.js",
+    "collab-role-config.js",
     "rpc.js",
     "client.js",
     "client.css",
