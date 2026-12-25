@@ -42,7 +42,7 @@ if(Array.isArray(persistedServer.tasks))tasks.splice(0,tasks.length,...persisted
 if(Array.isArray(persistedServer.sessions))for(const saved of persistedServer.sessions){const row=sessions.find(item=>item.id===saved.id);if(row)Object.assign(row,saved)}
 reviewSequence=persistedServer.reviewSequence||0;
 const calls=[], navigation=[];
-const control={hold:false,pending:[],errors:{},loseNextReviewResponse:false,reviewLedger:persistedServer.reviewLedger||{},reviewFollowups:persistedServer.reviewFollowups||0,followupsAtLoss:persistedServer.followupsAtLoss||null,lostPayload:persistedServer.lostPayload||null,updatedFirstAfterPage:false,badCursor:false,pendingReadFailure:false};
+const control={hold:false,pending:[],collabHold:false,collabPending:[],errors:{},loseNextReviewResponse:false,reviewLedger:persistedServer.reviewLedger||{},reviewFollowups:persistedServer.reviewFollowups||0,followupsAtLoss:persistedServer.followupsAtLoss||null,lostPayload:persistedServer.lostPayload||null,updatedFirstAfterPage:false,badCursor:false,pendingReadFailure:false};
 function persistServer(){window.name=JSON.stringify({fixtureTag:'session-collab-server',settings,tasks,reviewSequence,reviewLedger:control.reviewLedger,reviewFollowups:control.reviewFollowups,followupsAtLoss:control.followupsAtLoss,lostPayload:control.lostPayload,sessions})}
 const nativeStorageGet=Storage.prototype.getItem;
 Storage.prototype.getItem=function(key){if(key==='session-collab-pending-review'&&control.pendingReadFailure)throw new Error('样本：sessionStorage首次读取失败');return nativeStorageGet.call(this,key)};
@@ -68,6 +68,12 @@ async function call(channel,endpoint,payload){
    const receipt={taskId:created.id,status:created.status};control.reviewLedger[payload.requestId]={payload:clone(payload),receipt};control.reviewFollowups++;tasks.push(created);persistServer();if(control.loseNextReviewResponse){control.loseNextReviewResponse=false;control.lostPayload=clone(payload);persistServer();return {ok:false,error:{message:'样本：服务端已保存并followup，响应丢失'}}}
    return {ok:true,value:clone(receipt)};
   }
+ if(endpoint==='collab/spawn'){
+   if(control.collabHold)await new Promise(resolve=>control.collabPending.push(resolve));
+   const created={id:'sample-collab-'+(++reviewSequence),title:'同砚·开发：'+String(payload.task||'').slice(0,24),requesterId:payload.sourceSessionId,targetSessionId:'sample-collab-target-'+reviewSequence,status:'queued',task:payload.task,acceptance:payload.acceptance,repoPath:payload.repoPath||'',accessMode:payload.accessMode||'read',writeScopes:payload.writeScopes||[],origin:'spawn',collabRoleId:payload.collabRoleId,roleLabel:'开发',agentPresetId:'dsh-stack',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()};
+   tasks.push(created);persistServer();
+   return {ok:true,value:{taskId:created.id,status:created.status,targetSessionId:created.targetSessionId,collabRoleId:created.collabRoleId,roleLabel:created.roleLabel,accessMode:created.accessMode,writeScopes:created.writeScopes,agentPresetId:created.agentPresetId}};
+ }
  if(endpoint==='task/action')return {ok:true,value:{taskId:payload.taskId,status:'cancelled'}};
  throw Error('Unexpected endpoint '+endpoint);
 }
@@ -571,6 +577,31 @@ try {
    await check('report search excludes reasoning events from its public index',`document.querySelectorAll('.ty-task').length===0`)
    await fillProduct('.ty-search','')
    await wait(`document.querySelectorAll('.ty-task').length>0`)
+
+   await click('发起协作')
+   await wait(`!!document.querySelector('#ty-collab-task')`)
+   await check('new collaboration dialog opens separately from legacy review',`!document.querySelector('#ty-source-session')&&document.querySelector('#ty-collab-role').value==='review'&&document.querySelector('#ty-collab-access').value==='read'`)
+   await evaluate(`(()=>{const s=document.querySelector('#ty-collab-role');s.value='develop';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+   await wait(`document.querySelector('#ty-collab-access').value==='write'`)
+   await fillProduct('#ty-collab-task','样本新协作任务')
+   await fillProduct('#ty-collab-acceptance','样本新协作验收')
+   await fillProduct('#ty-collab-repo','D:\\\\sample\\\\repo')
+   await fillProduct('#ty-collab-scopes','src')
+   await click('核对发起协作')
+   await wait(`document.querySelector('[role=dialog]')?.innerText.includes('确认发起协作')`)
+   await check('collaboration first submit only confirms',`!fixture.calls.some(c=>c.endpoint==='collab/spawn')`)
+   await evaluate(`fixture.control.collabHold=true`)
+   await click('确认创建协作会话')
+   await wait(`fixture.control.collabPending.length>0`)
+   await wait(`document.querySelector('[role=dialog]')?.innerText.includes('正在核查')`)
+   await check('busy collaboration dialog keeps focus inside',`document.querySelector('[role=dialog]')?.contains(document.activeElement)===true`)
+   await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+   await cdp('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+   await pause(25)
+   await check('Tab in busy collaboration dialog stays inside',`document.querySelector('[role=dialog]')?.contains(document.activeElement)===true`)
+   await evaluate(`fixture.control.collabHold=false;fixture.control.collabPending.splice(0).forEach(fn=>fn())`)
+   await wait(`!document.querySelector('[role=dialog]')`)
+   await check('collaboration spawn payload omits local origin and creates a task',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='collab/spawn').at(-1);return !!call&&call.payload.collabRoleId==='develop'&&call.payload.accessMode==='write'&&!Object.hasOwn(call.payload,'origin')&&fixture.tasks.some(row=>row.origin==='spawn'&&row.collabRoleId==='develop')})()`)
 
    assert.deepEqual(errors, [], 'no uncaught browser exceptions')
  measurements.push({check:'no uncaught browser exceptions',passed:true})
