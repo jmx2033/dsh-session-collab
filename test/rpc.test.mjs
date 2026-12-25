@@ -149,6 +149,9 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
   const mismatched = await call('collab/spawn', { ...payload, requestId: 'bad-header' })
   assert.equal(mismatched.ok, false)
   assert.equal(mismatched.error.code, 'source-unavailable')
+  const withOrigin = await call('collab/spawn', { ...payload, origin: 'spawn', requestId: 'spawn-origin-rejected' })
+  assert.equal(withOrigin.ok, false)
+  assert.equal(withOrigin.error.code, 'invalid-input')
   assert.equal(calls.some(row => row.spawnArgs), false)
 
   agents.set('session-origin', { id: 'session-origin', session: { id: 'session-origin', header: { id: 'session-origin', cwd: root } } })

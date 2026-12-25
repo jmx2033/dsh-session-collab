@@ -617,7 +617,9 @@ window.__ModuleLoader__.load({
             pendingRequestRef.current = payload
             setPendingRequest(payload)
           }
-          const result = await api.spawn(payload)
+          const requestPayload = { ...payload }
+          delete requestPayload.origin
+          const result = await api.spawn(requestPayload)
           if (typeof result.taskId !== 'string' || !result.taskId.trim()) throw new Error('尚未收到有效 taskId；原请求已保留，请使用同一请求核查。')
           clearPendingCollab(payload.requestId)
           pendingRequestRef.current = null
@@ -915,8 +917,8 @@ window.__ModuleLoader__.load({
         h(Header, { subtitle: observedSessionId ? '当前观察 · ' + sessionName(sessions, observedSessionId) : '跨会话协作' },
           h(Button, { icon: 'settings', onClick: () => setEditingSettings(true) }, '协作设置'),
           h(Button, { icon: 'refresh', onClick: () => { setNotice(null); refresh() }, disabled: loading, 'aria-label': '刷新协作关系' }, '刷新'),
-          h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreatingCollab(true) } }, '发起协作'),
-          h(Button, { icon: 'plus', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreating(true) } }, '发起审查')),
+          h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreating(false); setCreateSeed(null); setCreatingCollab(true) } }, '发起协作'),
+          h(Button, { icon: 'plus', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreatingCollab(false); setCreating(true) } }, '发起审查')),
         settings.showStats && data && h('dl', { className: 'ty-stats', 'aria-label': '全局协作统计' }, [['running', '进行中'], ['queued', '排队'], ['attention', '异常待处理'], ['completedToday', '今日完成']].map(([key, label]) => h('div', { key, 'data-stat': key }, h('dt', null, label), h('dd', null, stats[key])))),
         h('div', { className: 'ty-viewbar' },
           h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
