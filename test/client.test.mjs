@@ -78,6 +78,18 @@ test('Connection RPC uses the shared API channel with slash-separated feature en
   ])
 })
 
+test('spawn API uses collab/spawn without changing legacy review/create', async () => {
+  const calls = []
+  const api = ui.createApi(async (...args) => {
+    calls.push(args)
+    return { ok: true, value: { taskId: 'spawn-1', status: 'queued', collabRoleId: 'develop' } }
+  })
+  await api.spawn({ sourceSessionId: 'session-author', collabRoleId: 'develop', task: '实现', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: ['src'], requestId: 'spawn-key' })
+  assert.deepEqual(plain(calls), [['/api', 'session-collab/collab/spawn', {
+    sourceSessionId: 'session-author', collabRoleId: 'develop', task: '实现', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: ['src'], requestId: 'spawn-key',
+  }]])
+})
+
 test('RPC failures and incomplete mutation receipts cannot produce success', async () => {
   const failed = ui.createApi(async () => ({ ok: false, error: { message: '配置无效' } }))
   await assert.rejects(failed.getSettings(), /配置无效/)
@@ -211,6 +223,60 @@ test('recovery requires explicit confirmation and otherwise sends no action', as
   await find(dialog(true), node => node.type === 'form').props.onSubmit({ preventDefault() {} })
   assert.deepEqual(plain(calls), [{ taskId: task.id, sourceSessionId: task.requesterId, action: 'retry', confirmedSafe: true }])
   assert.equal(done, true)
+})
+
+test('create collaboration confirms and submits a spawn request without touching legacy review pending', async () => {
+  sessionStore.clear()
+  sessionStore.set('session-collab-pending-review', JSON.stringify({ sourceSessionId: 'session-old', task: 'legacy pending', acceptance: 'legacy', requestId: 'legacy-key' }))
+  const calls = []
+  let created = null
+  const api = { spawn: async payload => { calls.push(plain(payload)); return { taskId: 'spawn-1', status: 'queued', targetSessionId: 'session-new', collabRoleId: payload.collabRoleId } } }
+  const props = { api, sessionId: 'session-author', onClose() {}, onCreated: task => { created = task } }
+  let dialog = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'review', task: '审查新入口', acceptance: '检查证据', repoPath: 'D:\\repo', accessMode: 'read', writeScopes: '' }, false, '', false,
+  ])
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 0)
+  dialog = component(ui.CreateCollaboration, props, stateValues)
+  assert.match(text(dialog), /确认发起协作/)
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].origin, 'spawn')
+  assert.equal(calls[0].collabRoleId, 'review')
+  assert.equal(calls[0].accessMode, 'read')
+  assert.equal(calls[0].repository, undefined)
+  assert.equal(calls[0].sourceSessionId, 'session-author')
+  assert.equal(typeof calls[0].requestId, 'string')
+  assert.equal(created.task.targetSessionId, 'session-new')
+  assert.equal(created.task.origin, 'spawn')
+  assert.equal(created.task.collabRoleId, 'review')
+  assert.ok(sessionStore.has('session-collab-pending-review'))
+  assert.equal(sessionStore.has('session-collab-pending-collaboration'), false)
+  sessionStore.clear()
+})
+
+test('create collaboration rejects write without repoPath/scopes and retains pending key on transport failure', async () => {
+  sessionStore.clear()
+  let calls = 0
+  const api = { spawn: async () => { calls++; throw new Error('transport unavailable') } }
+  const props = { api, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  let invalid = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: '', accessMode: 'write', writeScopes: '' }, false, '', false,
+  ])
+  await find(invalid, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls, 0)
+  invalid = component(ui.CreateCollaboration, props, stateValues)
+  assert.match(text(invalid), /write 必须填写/)
+  invalid = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: 'src' }, false, '', true,
+  ])
+  await find(invalid, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls, 1)
+  const pending = JSON.parse(sessionStore.get('session-collab-pending-collaboration'))
+  assert.deepEqual(plain(pending.writeScopes), ['src'])
+  assert.equal(pending.repoPath, 'D:\\repo')
+  assert.equal(pending.accessMode, 'write')
+  sessionStore.clear()
 })
 
 test('review fails closed when pending session storage cannot be read or is corrupt', async () => {

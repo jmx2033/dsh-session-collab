@@ -654,11 +654,14 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     const result = {
       ...receipt,
       repoPath: record.repoPath,
+      sessionId: record.sessionId,
+      targetSessionId: record.sessionId,
       collabRoleId: role.id,
       roleLabel: role.label,
       titlePrefix: role.titlePrefix,
       accessMode: record.accessMode,
       writeScopes: record.writeScopes,
+      agentPresetId: effectivePreset,
       duplicateRequest: Boolean(receipt.duplicateRequest),
     }
     await updateReviewState(config, next => {
