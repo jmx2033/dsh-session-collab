@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
+import { normalizeModelRoute } from './collab-role-config.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -388,6 +389,14 @@ function projectTask(task, state, settings = {}) {
   }
   const review = projectReview(task.review, state)
   if (review !== undefined) projected.review = review
+  if (task.modelRoute && typeof task.modelRoute === 'object' && !Array.isArray(task.modelRoute)) {
+    const route = {}
+    for (const key of ['provider', 'model', 'reasoningEffort']) {
+      const value = clippedText(task.modelRoute[key], key === 'reasoningEffort' ? 16 : 128, state)
+      if (value !== undefined) route[key] = value
+    }
+    if (route.provider && route.model) projected.modelRoute = route
+  }
   const result = projectResult(task.result, state)
   if (result !== undefined) projected.result = result
   const access = normalizeAccessControl(task.accessMode, task.writeScopes)
@@ -588,7 +597,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
 }
 
 async function createSpawn(ctx, service, reviews, payload, signal) {
-  fields(payload, ['sourceSessionId', 'collabRoleId', 'task', 'acceptance', 'repoPath', 'writeScopes', 'accessMode', 'requestId'])
+  fields(payload, ['sourceSessionId', 'collabRoleId', 'task', 'acceptance', 'repoPath', 'writeScopes', 'accessMode', 'requestId', 'modelRoute'])
   const id = sessionId(payload.sourceSessionId)
   check(typeof reviews?.spawn === 'function', '协作会话创建接口不可用。')
   if (payload.writeScopes !== undefined && !Array.isArray(payload.writeScopes)) throw new TypeError('writeScopes must be an array')
@@ -603,12 +612,17 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     ...(payload.requestId === undefined ? {} : { requestId: text(payload.requestId, 'requestId', 160) }),
   }
   try {
-    normalizeCollabRoleId(args.collabRoleId)
-    resolveCollabSpawnAccess({
-      collabRoleId: args.collabRoleId, accessMode: args.accessMode, writeScopes: args.writeScopes, repoPath: args.repoPath,
-    })
+    if (payload.modelRoute !== undefined) args.modelRoute = normalizeModelRoute(payload.modelRoute)
+    if (['review', 'develop', 'research', 'verify', 'docs'].includes(args.collabRoleId)) {
+      normalizeCollabRoleId(args.collabRoleId)
+      resolveCollabSpawnAccess({
+        collabRoleId: args.collabRoleId, accessMode: args.accessMode, writeScopes: args.writeScopes, repoPath: args.repoPath,
+      })
+    } else if (!/^custom\.[a-z0-9][a-z0-9_.-]{0,56}$/.test(args.collabRoleId)) {
+      throw new TypeError('unknown collab role')
+    }
   } catch (error) {
-    throw Object.assign(new Error(error?.message || '协作角色或权限字段无效。'), { rpcCode: 'invalid-input' })
+    throw Object.assign(new Error(error?.message || '协作角色、权限或模型路由字段无效。'), { rpcCode: 'invalid-input' })
   }
   let rows
   let row

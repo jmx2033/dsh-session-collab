@@ -1603,6 +1603,27 @@ test('startup recovery refuses archived spawn write targets', async t => {
   assert.notEqual(task.autoRecoverable, true)
 })
 
+test('spawn metadata persists custom role policy and modelRoute snapshot without granting delegate model input', async (t) => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const result = await service.tools.delegate(delegateArgs(repo, 'custom role task'), requesterExec, undefined, {
+    metadata: {
+      origin: 'spawn', collabRoleId: 'custom.architect', roleLabel: '架构', titlePrefix: '同砚·架构：',
+      rolePolicy: '当前任务只读：只检查并报告。\n角色补充说明：只读并引用证据', modelRoute: { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' },
+    },
+  })
+  const task = await service.getTask(result.taskId)
+  assert.equal(task.collabRoleId, 'custom.architect')
+  assert.equal(task.roleLabel, '架构')
+  assert.match(task.rolePolicy, /角色补充说明/)
+  assert.deepEqual(task.modelRoute, { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' })
+  const prompt = messages.get('session-worker')[0].content[0].text
+  assert.match(prompt, /协作角色：架构（custom.architect）/)
+  assert.match(prompt, /角色补充说明：只读并引用证据/)
+  assert.doesNotMatch(prompt, /openminds-me|gpt-6\.3-astra/)
+  const status = await service.tools.status({}, requesterExec)
+  assert.deepEqual(status.tasks.find(row => row.id === result.taskId).modelRoute, task.modelRoute)
+})
+
 test('delegate roleTag is persisted as display provenance without changing permissions or prompt', async (t) => {
   const { service, repo, requesterExec, messages } = await setup(t)
   const args = { ...delegateArgs(repo, 'tagged delegated work', 'role-tag-key'), accessMode: 'write', writeScopes: ['src'], roleTag: 'jingwei:architect' }

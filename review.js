@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
-import { buildCollabSessionTitle, getBuiltinCollabRole, normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
+import { buildCollabSessionTitleForRole, collabRolePolicyForDefinition, getBuiltinCollabRole, resolveCollabRoleAccess } from './collab-roles.js'
+import { normalizeModelRoute, resolveConfiguredCollabRole } from './collab-role-config.js'
 import { resolveReviewWorkspace } from './workspace.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -427,6 +428,53 @@ async function applyModelSelection(ctx, agent, route) {
   }
 }
 
+async function resolveRoleModelRoute(ctx, route) {
+  const llm = hostService(ctx, 'llm')
+  if (typeof llm?.listModels !== 'function' || typeof llm?.resolveModelInfo !== 'function' || typeof llm?.resolveCallConfig !== 'function') {
+    throw new Error('DSH model catalog APIs are unavailable for the role model route')
+  }
+  const candidates = []
+  const seen = new Set()
+  const push = candidate => {
+    if (!candidate?.provider || !candidate?.model) return
+    const key = `${candidate.provider}\u0000${candidate.model}\u0000${candidate.reasoningEffort ?? ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push(candidate)
+  }
+  if (route.provider && route.model) push({ provider: route.provider, model: route.model, ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) })
+  for (const candidate of route.routePool || []) push(candidate)
+  for (const candidate of route.fallback || []) push(candidate)
+  if (!candidates.length) throw new Error('role modelRoute has no candidates')
+  const errors = []
+  for (const candidate of candidates) {
+    try {
+      const models = await llm.listModels(candidate.provider)
+      if (!Array.isArray(models) || !models.some(row => row.id === candidate.model)) {
+        errors.push(`${candidate.provider}/${candidate.model} is absent from the live model catalog`)
+        continue
+      }
+      const info = await llm.resolveModelInfo(candidate.provider, candidate.model)
+      const supported = new Set((info?.reasoning?.efforts || []).map(row => row.id))
+      const effort = candidate.reasoningEffort || EFFORT_PRIORITY.find(value => supported.has(value))
+      if (!effort || !supported.has(effort)) {
+        errors.push(`${candidate.provider}/${candidate.model} does not support ${candidate.reasoningEffort || 'a known reasoning depth'}`)
+        continue
+      }
+      const resolved = await llm.resolveCallConfig({ provider: candidate.provider, model: candidate.model, reasoningEffort: effort })
+      const exact = modelIdentity(resolved)
+      if (!exact || exact.provider !== candidate.provider || exact.model !== candidate.model || resolved.reasoningEffort !== effort) {
+        errors.push(`${candidate.provider}/${candidate.model} did not resolve exactly at ${effort}`)
+        continue
+      }
+      return { provider: candidate.provider, model: candidate.model, reasoningEffort: effort }
+    } catch (error) {
+      errors.push(`${candidate.provider}/${candidate.model}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  throw new Error(`角色模型路由不可用：${errors.join('；')}`)
+}
+
 function sameSelection(left, right) {
   return Boolean(left && right && left.provider === right.provider && left.model === right.model
     && left.reasoningEffort === right.reasoningEffort)
@@ -504,6 +552,7 @@ function spawnRequestFingerprint(args, sourceSessionId, access) {
     kind: 'collab-spawn-v1',
     sourceSessionId,
     collabRoleId: args.collabRoleId,
+    ...(args.modelRoute ? { modelRoute: args.modelRoute } : {}),
     task: args.task,
     acceptance: args.acceptance,
     repoPath: typeof args.repoPath === 'string' ? args.repoPath.trim() : '',
@@ -563,7 +612,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
   }
 
   async function continueSpawn(record, { task, acceptance, requestId }, exec) {
-    const role = getBuiltinCollabRole(record.collabRoleId)
+    const role = { id: record.collabRoleId, label: record.roleLabel || record.collabRoleId, titlePrefix: record.titlePrefix || '同砚·协作：', defaultAgentPreset: record.preset || 'standard', policy: record.rolePolicy }
     const requesterId = record.requesterId
     const controller = hostService(ctx, 'sessionController')
     if (typeof controller?.create !== 'function' || typeof controller?.resolveAgent !== 'function') {
@@ -584,6 +633,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     }
     const resolved = await resolveSessionAgent(controller, record.sessionId)
     if (resolved.error && resolved.error.code !== 'session/not-found') throw resolutionError(resolved.error)
+    let targetAgent = resolved.agent
     if (!resolved.agent) {
       let candidateRegistered = false
       if (archiver !== undefined) {
@@ -612,6 +662,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         const again = await resolveSessionAgent(controller, record.sessionId)
         if (again.error) throw resolutionError(again.error)
         if (!again.agent) throw new Error(`collaboration session ${record.sessionId} could not be resolved`)
+        targetAgent = again.agent
         if (candidateRegistered && typeof archiver?.confirmCreatedCandidate === 'function') {
           await archiver.confirmCreatedCandidate(record.sessionId)
         }
@@ -626,6 +677,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         throw error
       }
     }
+    if (record.modelRoute) await applyModelSelection(ctx, targetAgent, record.modelRoute)
     await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
     await service.initialize?.()
 
@@ -646,6 +698,8 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         roleLabel: role.label,
         titlePrefix: role.titlePrefix,
         agentPresetId: effectivePreset,
+        ...(record.rolePolicy ? { rolePolicy: record.rolePolicy } : {}),
+        ...(record.modelRoute ? { modelRoute: record.modelRoute } : {}),
       },
     })
     if (!receipt || typeof receipt.taskId !== 'string' || typeof receipt.status !== 'string') {
@@ -662,6 +716,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       accessMode: record.accessMode,
       writeScopes: record.writeScopes,
       agentPresetId: effectivePreset,
+      ...(record.modelRoute ? { modelRoute: record.modelRoute } : {}),
       duplicateRequest: Boolean(receipt.duplicateRequest),
     }
     await updateReviewState(config, next => {
@@ -865,19 +920,27 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     const requesterId = inputText(exec?.agent?.id, 'exec.agent.id', 256)
     const sourceSessionId = inputText(args?.sourceSessionId || requesterId, 'sourceSessionId', 256)
     if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
-    const role = getBuiltinCollabRole(normalizeCollabRoleId(args?.collabRoleId))
     const task = inputText(args?.task, 'task')
     const acceptance = inputText(args?.acceptance, 'acceptance')
     const suppliedRequestId = typeof args?.requestId === 'string' ? args.requestId.trim() : ''
     if (suppliedRequestId.length > 160) throw new RangeError('requestId exceeds 160 characters')
     const requestId = suppliedRequestId || randomUUID()
-    const access = resolveCollabSpawnAccess({
-      collabRoleId: role.id,
-      accessMode: args?.accessMode,
-      writeScopes: args?.writeScopes,
-      repoPath: args?.repoPath,
-    })
-    const fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, task, acceptance }, sourceSessionId, access)
+    let role
+    let access
+    let explicitModelRoute
+    let requestedModelRoute
+    try {
+      role = await resolveConfiguredCollabRole(config, args?.collabRoleId)
+      access = resolveCollabRoleAccess(role, { accessMode: args?.accessMode, writeScopes: args?.writeScopes, repoPath: args?.repoPath })
+      explicitModelRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
+      requestedModelRoute = explicitModelRoute || role.modelRoute
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
+    }
+    const resolvedModelRoute = requestedModelRoute
+      ? await resolveRoleModelRoute(ctx, requestedModelRoute).catch(error => { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' }) })
+      : undefined
+    const fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance }, sourceSessionId, access)
     const lockKey = `${requesterId}\u0000${requestId}`
 
     let resumeLegacy = false
@@ -908,7 +971,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
         }
         const effectivePreset = await resolveReviewPreset(ctx, role.defaultAgentPreset)
-        const sessionTitle = buildCollabSessionTitle(role.id, task, await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
+        const sessionTitle = buildCollabSessionTitleForRole(role, task, await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
         record = {
           requesterId,
           requestId,
@@ -917,6 +980,8 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           collabRoleId: role.id,
           roleLabel: role.label,
           titlePrefix: role.titlePrefix,
+          rolePolicy: collabRolePolicyForDefinition(role, access.accessMode),
+          ...(resolvedModelRoute ? { modelRoute: resolvedModelRoute } : {}),
           sessionId: `session-${randomUUID()}`,
           workspaceId: workspace.workspaceId,
           workspace: workspace.workspace,

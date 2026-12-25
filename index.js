@@ -325,16 +325,28 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_spawn',
-    description: '按协作角色创建新的独立协作会话。collabRoleId: review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes）。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认 > 宿主默认；只在同角色候选内回退，全部不可用则报错，不读旧 review 模型设置。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
     parameters: {
       type: 'object',
       properties: {
-        collabRoleId: { type: 'string', enum: ['review', 'develop', 'research', 'verify', 'docs'], description: '协作角色 ID。' },
+        collabRoleId: { type: 'string', description: '内置协作角色 ID 或 custom.<slug>。' },
         task: { type: 'string', description: '任务内容。' },
         acceptance: { type: 'string', description: '验收标准。' },
         repoPath: { type: 'string', description: '仓库绝对路径；任何 write 必须显式提供。' },
         accessMode: { type: 'string', enum: ['read', 'write'], description: '可选；覆盖角色默认权限。' },
         writeScopes: { type: 'array', items: { type: 'string' }, description: '可选；write 时必填相对路径数组。' },
+        modelRoute: {
+          type: 'object',
+          additionalProperties: false,
+          description: '可选；仅本次 spawn 的模型路由，显式优先于角色默认；只在同角色候选中回退。',
+          properties: {
+            provider: { type: 'string' },
+            model: { type: 'string' },
+            reasoningEffort: { type: 'string', enum: ['max', 'xhigh', 'high', 'medium', 'low', 'off'] },
+            routePool: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string' }, model: { type: 'string' }, reasoningEffort: { type: 'string', enum: ['max', 'xhigh', 'high', 'medium', 'low', 'off'] } }, required: ['provider', 'model'] } },
+            fallback: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string' }, model: { type: 'string' }, reasoningEffort: { type: 'string', enum: ['max', 'xhigh', 'high', 'medium', 'low', 'off'] } }, required: ['provider', 'model'] } },
+          },
+        },
         requestId: { type: 'string', description: '可选幂等键。' },
       },
       required: ['collabRoleId', 'task', 'acceptance'], additionalProperties: false,

@@ -159,7 +159,7 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
     { writeScopes: ['package.json'], requestId: 'bad-scope' },
     { writeScopes: ['src//'], requestId: 'bad-trailing-slash' },
     { accessMode: 'admin', requestId: 'bad-mode' },
-    { collabRoleId: 'custom.unknown', requestId: 'bad-role' },
+    { collabRoleId: 'unknown-role', requestId: 'bad-role' },
   ]) {
     const rejected = await call('collab/spawn', { ...payload, ...bad })
     assert.equal(rejected.ok, false)

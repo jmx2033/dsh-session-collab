@@ -444,11 +444,18 @@ export function createCollaborationService(ctx, config = {}) {
 
   function buildTaskPrompt(task) {
     let roleLines = []
-    if (task.collabRoleId) {
-      try {
-        const role = getBuiltinCollabRole(task.collabRoleId)
-        roleLines = [`协作角色：${role.label}（${role.id}）`, `角色政策：${collabRolePolicy(role.id, task.accessMode === 'write' ? 'write' : 'read')}`]
-      } catch {}
+    if (task.collabRoleId || task.roleLabel || task.rolePolicy) {
+      let label = task.roleLabel
+      let policy = task.rolePolicy
+      if (task.collabRoleId) {
+        try {
+          const role = getBuiltinCollabRole(task.collabRoleId)
+          label ||= role.label
+          policy ||= collabRolePolicy(role.id, task.accessMode === 'write' ? 'write' : 'read')
+        } catch {}
+      }
+      if (label) roleLines.push(`协作角色：${label}（${task.collabRoleId || 'custom'}）`)
+      if (policy) roleLines.push(`角色政策：${policy}`)
     }
     return [
       `[DSH 跨对话协作任务 ${task.id}]`,
@@ -859,8 +866,16 @@ export function createCollaborationService(ctx, config = {}) {
       throw new TypeError('roleTag must be an opaque system:id label')
     }
     const taskMetadata = {}
-    for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix', 'agentPresetId']) {
+    for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix', 'agentPresetId', 'rolePolicy']) {
       if (typeof options?.metadata?.[key] === 'string' && options.metadata[key]) taskMetadata[key] = options.metadata[key]
+    }
+    const providedRoute = options?.metadata?.modelRoute
+    if (providedRoute && typeof providedRoute === 'object' && !Array.isArray(providedRoute)) {
+      const route = {}
+      for (const key of ['provider', 'model', 'reasoningEffort']) {
+        if (typeof providedRoute[key] === 'string' && providedRoute[key]) route[key] = providedRoute[key]
+      }
+      if (route.provider && route.model) taskMetadata.modelRoute = route
     }
     const created = await (async () => {
       await initialize()
@@ -927,6 +942,13 @@ export function createCollaborationService(ctx, config = {}) {
         ...(task.titlePrefix && { titlePrefix: task.titlePrefix }),
         ...(task.agentPresetId && { agentPresetId: task.agentPresetId }),
         ...(task.roleTag && { roleTag: task.roleTag }),
+        ...(task.modelRoute && typeof task.modelRoute === 'object' && !Array.isArray(task.modelRoute) && {
+          modelRoute: {
+            ...(typeof task.modelRoute.provider === 'string' && { provider: task.modelRoute.provider }),
+            ...(typeof task.modelRoute.model === 'string' && { model: task.modelRoute.model }),
+            ...(typeof task.modelRoute.reasoningEffort === 'string' && { reasoningEffort: task.modelRoute.reasoningEffort }),
+          },
+        }),
         task: task.task,
         ...(task.phase && { phase: task.phase }),
         events: task.events || [],

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { acquireReviewAgent, createReviewService } from '../review.js'
+import { saveCustomRole } from '../collab-role-config.js'
 import { loadSettings, resolveReviewStateFile } from '../settings.js'
 import { findGitRoot, resolveReviewWorkspace } from '../workspace.js'
 
@@ -331,6 +332,50 @@ test('spawn resume keeps the persisted/mounted preset snapshot instead of downgr
   assert.equal(f.sessionMap.get(targetId).ctx.preset, 'dsh-stack')
   assert.equal(f.delegateCalls.length, 1)
   assert.equal(f.delegateCalls[0].options.metadata.agentPresetId, 'dsh-stack')
+})
+
+test('custom role spawn applies role snapshot/policy and modelRoute fallback with explicit override', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  await saveCustomRole(f.config, {
+    id: 'custom.architect', label: '架构', titlePrefix: '同砚·架构：', defaultAccessMode: 'read', defaultAgentPreset: 'standard',
+    suggestedWriteScopes: ['docs/arch'], systemPrompt: '只读并引用证据', rules: ['不自动 commit'],
+    modelRoute: {
+      provider: 'openminds-me', model: 'missing-model', reasoningEffort: 'xhigh',
+      routePool: [{ provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' }],
+    },
+    enabled: true,
+  })
+  const reviews = f.createService()
+  const base = { collabRoleId: 'custom.architect', sourceSessionId: f.exec.agent.id, task: '设计接口', acceptance: '给出证据', repoPath: f.repository }
+  const first = await reviews.spawn({ ...base, requestId: 'custom-role-1' }, f.exec)
+  assert.equal(first.collabRoleId, 'custom.architect')
+  assert.equal(first.roleLabel, '架构')
+  assert.equal(first.titlePrefix, '同砚·架构：')
+  assert.equal(first.accessMode, 'read')
+  assert.deepEqual(first.modelRoute, { provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' })
+  assert.equal(f.titles.get(first.targetSessionId), '同砚·架构：设计接口')
+  assert.deepEqual(f.sessionMap.get(first.targetSessionId).model.current(), first.modelRoute)
+  const call = f.delegateCalls.find(row => row.args.requestId === 'custom-role-1')
+  assert.equal(call.options.metadata.origin, 'spawn')
+  assert.equal(call.options.metadata.collabRoleId, 'custom.architect')
+  assert.equal(call.options.metadata.roleLabel, '架构')
+  assert.match(call.options.metadata.rolePolicy, /当前任务只读/)
+  assert.match(call.options.metadata.rolePolicy, /只读并引用证据/)
+  assert.deepEqual(call.options.metadata.modelRoute, first.modelRoute)
+
+  const explicit = { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }
+  const second = await reviews.spawn({ ...base, requestId: 'custom-role-2', modelRoute: explicit }, f.exec)
+  assert.deepEqual(second.modelRoute, explicit)
+  assert.deepEqual(f.sessionMap.get(second.targetSessionId).model.current(), explicit)
+
+  await saveCustomRole(f.config, {
+    id: 'custom.unavailable', label: '不可用', defaultAccessMode: 'read', enabled: true,
+    modelRoute: { provider: 'openminds-me', model: 'missing-model' },
+  })
+  const count = f.delegateCalls.length
+  await assert.rejects(reviews.spawn({ ...base, collabRoleId: 'custom.unavailable', requestId: 'custom-unavailable' }, f.exec), /角色模型路由不可用/)
+  assert.equal(f.delegateCalls.length, count)
 })
 
 test('review session title falls back to repo name for prompt-like source titles', async t => {

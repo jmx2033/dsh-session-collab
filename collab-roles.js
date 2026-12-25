@@ -105,13 +105,30 @@ function truncateForTitle(prefix, body) {
   return prefix + bodyPoints.slice(0, Math.max(0, budget - 1)).join('') + '…'
 }
 
-export function buildCollabSessionTitle(collabRoleId, taskText, sourceTitle, sourceId, repoPath) {
-  const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
+export function buildCollabSessionTitleForRole(role, taskText, sourceTitle, sourceId, repoPath) {
+  if (!role || typeof role.titlePrefix !== 'string' || !role.titlePrefix) throw new TypeError('collab role titlePrefix is invalid')
   const body = summarizeTask(taskText)
     || sourceLabel(sourceTitle)
     || repoSuffix(repoPath)
     || (typeof sourceId === 'string' ? sourceId.trim() : '')
   return truncateForTitle(role.titlePrefix, body)
+}
+
+export function buildCollabSessionTitle(collabRoleId, taskText, sourceTitle, sourceId, repoPath) {
+  const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
+  return buildCollabSessionTitleForRole(role, taskText, sourceTitle, sourceId, repoPath)
+}
+
+export function collabRolePolicyForDefinition(role, accessMode) {
+  if (role?.custom) {
+    const write = accessMode === 'write'
+    const base = write
+      ? '当前任务可写：只在授权范围修改代码或文档，运行验证并报告 changedFiles、checks 和 openIssues；不自动 commit/push，不编造结果。'
+      : '当前任务只读：只检查、验证或调研并报告实际证据；不改文件，不自动 commit/push，不编造结果。'
+    const extra = [role.systemPrompt, ...(Array.isArray(role.rules) ? role.rules : [])].filter(value => typeof value === 'string' && value.trim())
+    return extra.length ? `${base}\n角色补充说明（不得覆盖任务权限、宿主安全或验收标准）：${extra.join('；')}` : base
+  }
+  return collabRolePolicy(role.id, accessMode)
 }
 
 export function collabRolePolicy(collabRoleId, accessMode) {
@@ -142,8 +159,8 @@ export function collabRolePolicy(collabRoleId, accessMode) {
     : '当前任务只读：只读取证、比较并给建议；不改文件，不编造结果，不自动 commit/push。'
 }
 
-export function resolveCollabSpawnAccess({ collabRoleId, accessMode, writeScopes, repoPath } = {}) {
-  const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
+export function resolveCollabRoleAccess(role, { accessMode, writeScopes, repoPath } = {}) {
+  if (!role || typeof role.id !== 'string' || !role.id) throw new TypeError('collab role definition is invalid')
   const mode = accessMode === undefined ? role.defaultAccessMode : accessMode
   if (mode === 'read') {
     const access = normalizeAccessControl('read', writeScopes)
@@ -151,6 +168,10 @@ export function resolveCollabSpawnAccess({ collabRoleId, accessMode, writeScopes
   }
   const access = normalizeWriteAccess({ repoPath, accessMode: mode, writeScopes })
   return { collabRoleId: role.id, ...access, repoPath }
+}
+
+export function resolveCollabSpawnAccess({ collabRoleId, accessMode, writeScopes, repoPath } = {}) {
+  return resolveCollabRoleAccess(getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId)), { accessMode, writeScopes, repoPath })
 }
 
 export function hasTrustedLegacyReviewMarkers(task) {

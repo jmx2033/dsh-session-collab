@@ -543,6 +543,7 @@ window.__ModuleLoader__.load({
           h('dt', null, '当前阶段'), h('dd', null, typeof task.phase === 'string' && task.phase ? task.phase : '尚未记录'),
           h('dt', null, '当前状态'), h('dd', null, h(Status, { value: task.status })),
           task.roleTag && h('dt', null, '角色标签'), task.roleTag && h('dd', null, h('code', null, task.roleTag)),
+          task.modelRoute && h('dt', null, '模型路由'), task.modelRoute && h('dd', null, h('code', null, `${task.modelRoute.provider || '?'}/${task.modelRoute.model || '?'}${task.modelRoute.reasoningEffort ? ` (${task.modelRoute.reasoningEffort})` : ''}`)),
           h('dt', null, '来源回传'), h('dd', { 'data-notification-status': task.notificationStatus || 'none', ...(notificationError ? { role: 'alert', className: 'ty-form-error' } : {}) }, notification, notificationError && h('span', null, notificationError), hasNotificationTurn && h('span', null, `来源轮次：${task.notificationTurn}`), task.notificationConsumedAt && h('span', null, `取出时间：${stamp(task.notificationConsumedAt, true)}`)),
            currentDeliveryError && h(React.Fragment, null, h('dt', null, '当前交接错误'), h('dd', { role: 'alert', className: 'ty-form-error', 'data-current-delivery-error': true }, currentDeliveryError)),
            task.queuePosition > 0 && h(React.Fragment, null, h('dt', null, '审查对话队列'), h('dd', null, `第 ${task.queuePosition} 位`)),

@@ -46,6 +46,13 @@ export function fingerprintTaskPayload(task) {
   }
   if (typeof task.collabRoleId === 'string' && task.collabRoleId) payload.collabRoleId = task.collabRoleId
   if (typeof task.roleTag === 'string' && task.roleTag) payload.roleTag = task.roleTag
+  if (task.modelRoute && typeof task.modelRoute === 'object' && !Array.isArray(task.modelRoute)) {
+    const route = {}
+    for (const key of ['provider', 'model', 'reasoningEffort']) {
+      if (typeof task.modelRoute[key] === 'string' && task.modelRoute[key]) route[key] = task.modelRoute[key]
+    }
+    if (route.provider || route.model) payload.modelRoute = route
+  }
   if (access.accessMode === 'write') {
     payload.accessMode = access.accessMode
     payload.writeScopes = access.writeScopes
