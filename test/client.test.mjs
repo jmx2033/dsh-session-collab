@@ -266,6 +266,12 @@ test('create collaboration rejects write without repoPath/scopes and retains pen
   assert.equal(calls, 0)
   invalid = component(ui.CreateCollaboration, props, stateValues)
   assert.match(text(invalid), /write 必须填写/)
+  const withBadScope = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: '../outside' }, false, '', false,
+  ])
+  await find(withBadScope, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls, 0)
+  assert.match(text(component(ui.CreateCollaboration, props, stateValues)), /writeScopes 必须是/)
   invalid = component(ui.CreateCollaboration, props, [
     null, { collabRoleId: 'develop', task: '写任务', acceptance: '测试', repoPath: 'D:\\repo', accessMode: 'write', writeScopes: 'src' }, false, '', true,
   ])

@@ -340,23 +340,26 @@ window.__ModuleLoader__.load({
       return { ...state, refresh: useCallback(() => setRevision(value => value + 1), []) }
     }
     function useDialogFocus(ref, close) {
+      const closeRef = useRef(close)
+      closeRef.current = close
       useEffect(() => {
         const previous = document.activeElement
         const root = ref.current
         const controls = () => [...root.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),a[href]')]
         controls()[0]?.focus()
         function onKey(event) {
-          if (event.key === 'Escape') { event.preventDefault(); close() }
+          if (event.key === 'Escape') { event.preventDefault(); closeRef.current() }
           if (event.key !== 'Tab') return
           const items = controls()
           const first = items[0]
           const last = items.at(-1)
+          if (!items.length) { event.preventDefault(); return }
           if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
           else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
         }
         root.addEventListener('keydown', onKey)
         return () => { root.removeEventListener('keydown', onKey); if (previous?.isConnected) previous.focus() }
-      }, [ref, close])
+      }, [ref])
     }
     function Status({ value }) {
       const [label, tone] = statusOf(value)
@@ -554,6 +557,13 @@ window.__ModuleLoader__.load({
       useDialogFocus(ref, close)
       const roleOption = collabRoleOption(form.collabRoleId)
       const scopes = form.writeScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean)
+      const invalidScope = value => {
+        let relative = value.replace(/\\/g, '/')
+        if (relative.endsWith('/')) relative = relative.slice(0, -1)
+        return !relative || relative.startsWith('/') || /^[a-z]:/i.test(relative)
+          || /[*?[\]{}]/.test(relative) || /[\u0000-\u001f\u007f]/.test(relative)
+          || relative.split('/').some(part => !part || part === '.' || part === '..')
+      }
       const write = form.accessMode === 'write'
       const explicitOverride = form.accessMode !== roleOption.defaultAccessMode
       function rereadPending() {
@@ -583,6 +593,7 @@ window.__ModuleLoader__.load({
         if (!form.task.trim() || !form.acceptance.trim()) return '请填写协作任务和验收标准。'
         if (write && !form.repoPath.trim()) return 'write 必须填写仓库绝对路径 repoPath。'
         if (write && !scopes.length) return 'write 必须填写至少一个合法的相对 writeScopes。'
+        if (write && scopes.some(invalidScope)) return 'writeScopes 必须是 repoPath 下的相对路径，不能是绝对路径、包含 .. 或通配符。'
         return ''
       }
       async function submit(event) {
@@ -943,7 +954,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
             h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
             tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false) }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
-            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId && task?.requesterId === observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreating(true); setNotice(null) } : undefined })),
+            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId && task?.requesterId === observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreatingCollab(false); setCreating(true); setNotice(null) } : undefined })),
         creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
         creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, onClose: closeCollab, onCreated: received }),
         action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
