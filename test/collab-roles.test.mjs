@@ -13,11 +13,13 @@ import {
 } from '../collab-roles.js'
 
 test('v1.3 built-in roles expose stable ids, prefixes, defaults and policies', () => {
-  assert.deepEqual(COLLAB_ROLE_IDS, ['review', 'develop', 'research'])
+  assert.deepEqual(COLLAB_ROLE_IDS, ['review', 'develop', 'research', 'verify', 'docs'])
   assert.deepEqual(listBuiltinCollabRoles().map(role => [role.id, role.label, role.titlePrefix, role.defaultAccessMode, role.defaultAgentPreset]), [
     ['review', '审查', '同砚·审查：', 'read', 'dsh-stack'],
     ['develop', '开发', '同砚·开发：', 'write', 'dsh-stack'],
     ['research', '调研', '同砚·调研：', 'read', 'standard'],
+    ['verify', '验证', '同砚·验证：', 'read', 'standard'],
+    ['docs', '文档', '同砚·文档：', 'write', 'standard'],
   ])
   for (const role of listBuiltinCollabRoles()) assert.match(role.policy, /\S/)
   assert.equal(getBuiltinCollabRole('develop').fallbackAgentPreset, 'standard')
@@ -30,6 +32,8 @@ test('new-session title uses the task summary first and clean markdown', () => {
   assert.equal(buildCollabSessionTitle('develop', '', '旧标题', 'session-1', 'D:\\repo'), '同砚·开发：旧标题')
   assert.equal(buildCollabSessionTitle('research', '', '', 'session-1', 'D:\\repo\\project'), '同砚·调研：project')
   assert.equal(buildCollabSessionTitle('research', '', '', 'session-1', ''), '同砚·调研：session-1')
+  assert.equal(buildCollabSessionTitle('verify', '运行检查', '', 'session-1', ''), '同砚·验证：运行检查')
+  assert.equal(buildCollabSessionTitle('docs', '更新文档', '', 'session-1', ''), '同砚·文档：更新文档')
   assert.equal(buildCollabSessionTitle('review', '', '（你的上下文非常宝贵，因此', 'session-1', ''), '同砚·调研：session-1'.replace('调研', '审查'))
 })
 

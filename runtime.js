@@ -854,6 +854,10 @@ export function createCollaborationService(ctx, config = {}) {
     const task = text(args?.task, 'task')
     const acceptance = text(args?.acceptance, 'acceptance')
     const requestId = text(args?.requestId ?? '', 'requestId', { required: false, max: 160 })
+    const roleTag = args?.roleTag === undefined ? undefined : text(args.roleTag, 'roleTag', { max: 128 })
+    if (roleTag !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(roleTag)) {
+      throw new TypeError('roleTag must be an opaque system:id label')
+    }
     const taskMetadata = {}
     for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix', 'agentPresetId']) {
       if (typeof options?.metadata?.[key] === 'string' && options.metadata[key]) taskMetadata[key] = options.metadata[key]
@@ -870,6 +874,7 @@ export function createCollaborationService(ctx, config = {}) {
         writeScopes: access.writeScopes,
         taskKind: review ? 'review' : 'delegate',
         ...(review && { review, participants: [{ sessionId: requester, role: 'requester' }, { sessionId: targetSessionId, role: 'reviewer' }] }),
+        ...(roleTag !== undefined && { roleTag }),
         task,
         acceptance,
         requestId: requestId || undefined,
@@ -921,6 +926,7 @@ export function createCollaborationService(ctx, config = {}) {
         ...(task.roleLabel && { roleLabel: task.roleLabel }),
         ...(task.titlePrefix && { titlePrefix: task.titlePrefix }),
         ...(task.agentPresetId && { agentPresetId: task.agentPresetId }),
+        ...(task.roleTag && { roleTag: task.roleTag }),
         task: task.task,
         ...(task.phase && { phase: task.phase }),
         events: task.events || [],

@@ -100,6 +100,9 @@ test('access scopes normalize safely and preserve legacy read fingerprints', () 
   const roleSpawn = { ...legacy, collabRoleId: 'review' }
   assert.notEqual(fingerprintTaskPayload(roleSpawn), fingerprintTaskPayload(legacy))
   assert.equal(fingerprintTaskPayload(roleSpawn), fingerprintTaskPayload({ ...roleSpawn }))
+  const tagged = { ...legacy, roleTag: 'jingwei:architect' }
+  assert.notEqual(fingerprintTaskPayload(tagged), fingerprintTaskPayload(legacy))
+  assert.notEqual(fingerprintTaskPayload({ ...tagged, roleTag: 'jingwei:reviewer' }), fingerprintTaskPayload(tagged))
 
   assert.throws(() => normalizeAccessControl('read', ['src/file.js']), /read.*empty/)
   assert.throws(() => normalizeAccessControl('write', []), /write.*scope/)

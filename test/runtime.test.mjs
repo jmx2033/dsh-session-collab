@@ -1603,6 +1603,25 @@ test('startup recovery refuses archived spawn write targets', async t => {
   assert.notEqual(task.autoRecoverable, true)
 })
 
+test('delegate roleTag is persisted as display provenance without changing permissions or prompt', async (t) => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const args = { ...delegateArgs(repo, 'tagged delegated work', 'role-tag-key'), accessMode: 'write', writeScopes: ['src'], roleTag: 'jingwei:architect' }
+  const result = await service.tools.delegate(args, requesterExec)
+  const task = await service.getTask(result.taskId)
+  assert.equal(task.roleTag, 'jingwei:architect')
+  assert.equal(task.accessMode, 'write')
+  assert.deepEqual(task.writeScopes, ['src'])
+  assert.equal(task.origin, undefined)
+  const prompt = messages.get('session-worker')[0].content[0].text
+  assert.doesNotMatch(prompt, /jingwei:architect/)
+  const status = await service.tools.status({}, requesterExec)
+  assert.equal(status.tasks.find(row => row.id === result.taskId).roleTag, 'jingwei:architect')
+  const duplicate = await service.tools.delegate(args, requesterExec)
+  assert.equal(duplicate.duplicateRequest, true)
+  await assert.rejects(service.tools.delegate({ ...args, roleTag: 'jingwei:reviewer' }, requesterExec), /requestId|already used/)
+  await assert.rejects(service.tools.delegate({ ...delegateArgs(repo, 'bad tag'), roleTag: 'bad tag' }, requesterExec), /roleTag/)
+})
+
 test('late result from the assigned reviewer is kept as an annotation on a cancelled task', async (t) => {
   const { service, repo, requesterExec, targetExec } = await setup(t)
   const { taskId } = await service.tools.delegate(delegateArgs(repo, 'review'), requesterExec)

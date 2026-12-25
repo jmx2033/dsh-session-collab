@@ -120,6 +120,8 @@ window.__ModuleLoader__.load({
       { id: 'review', label: '审查', defaultAccessMode: 'read', hint: '默认只读，审查证据与结论；不嵌套审查者' },
       { id: 'develop', label: '开发', defaultAccessMode: 'write', hint: '默认写，需要显式绝对 repoPath + 合法 writeScopes' },
       { id: 'research', label: '调研', defaultAccessMode: 'read', hint: '默认只读，取证、比较并给建议' },
+      { id: 'verify', label: '验证', defaultAccessMode: 'read', hint: '默认只读，运行实际检查/测试并报告命令、退出码与失败证据；需改测试时显式 write+范围' },
+      { id: 'docs', label: '文档', defaultAccessMode: 'write', hint: '默认写文档，需要显式绝对 repoPath + 合法 writeScopes；不会自动 commit/push' },
     ]
     function collabRoleOption(id) { return COLLAB_ROLE_OPTIONS.find(row => row.id === id) || COLLAB_ROLE_OPTIONS[0] }
     const SCOPE_CONFIG_FILES = new Set([
@@ -535,6 +537,7 @@ window.__ModuleLoader__.load({
             h('dt', null, '审查预设'), h('dd', null, h('code', null, task.review?.preset || '尚未记录'))),
           h('dt', null, '当前阶段'), h('dd', null, typeof task.phase === 'string' && task.phase ? task.phase : '尚未记录'),
           h('dt', null, '当前状态'), h('dd', null, h(Status, { value: task.status })),
+          task.roleTag && h('dt', null, '角色标签'), task.roleTag && h('dd', null, h('code', null, task.roleTag)),
           h('dt', null, '来源回传'), h('dd', { 'data-notification-status': task.notificationStatus || 'none', ...(notificationError ? { role: 'alert', className: 'ty-form-error' } : {}) }, notification, notificationError && h('span', null, notificationError), hasNotificationTurn && h('span', null, `来源轮次：${task.notificationTurn}`), task.notificationConsumedAt && h('span', null, `取出时间：${stamp(task.notificationConsumedAt, true)}`)),
            currentDeliveryError && h(React.Fragment, null, h('dt', null, '当前交接错误'), h('dd', { role: 'alert', className: 'ty-form-error', 'data-current-delivery-error': true }, currentDeliveryError)),
            task.queuePosition > 0 && h(React.Fragment, null, h('dt', null, '审查对话队列'), h('dd', null, `第 ${task.queuePosition} 位`)),
@@ -705,7 +708,8 @@ window.__ModuleLoader__.load({
             h('label', null, '验收标准', h('textarea', { required: true, maxLength: 24000, value: form.acceptance, disabled: busy || locked, onChange: event => update('acceptance', event.target.value), placeholder: '例如：指出可复现问题并附文件位置、验证命令，或说明完成的改动与实测结果' })),
             h('label', null, '访问模式', h('select', { id: 'ty-collab-access', value: form.accessMode, disabled: busy || locked, onChange: event => update('accessMode', event.target.value) }, h('option', { value: 'read' }, '只读（read）'), h('option', { value: 'write' }, '可写（write，需显式仓库与写入范围）'))),
             h('p', { className: 'ty-note' }, explicitOverride ? `已偏离角色默认权限（默认 ${roleOption.defaultAccessMode}）；显式任务权限优先，但 write 仍须合法 repoPath/writeScopes，不继承 reviewFullAccess。` : `角色只提供默认值，任务显式权限决定最终授权。`),
-            write && h('p', { className: 'ty-form-error' }, form.collabRoleId === 'review' ? '显式 write 的 review 会偏离独立审查性；仍按 writeScopes 授权且不继承 reviewFullAccess。' : form.collabRoleId === 'research' ? '显式 write 的 research 会偏离只读调研；仍按 writeScopes 授权。' : ''),
+            write && h('p', { className: 'ty-form-error' }, form.collabRoleId === 'review' ? '显式 write 的 review 会偏离独立审查性；仍按 writeScopes 授权且不继承 reviewFullAccess。' : form.collabRoleId === 'research' ? '显式 write 的 research 会偏离只读调研；仍按 writeScopes 授权。' : form.collabRoleId === 'verify' ? '显式 write 的 verify 可修改授权范围内的必要测试/文件；仍按 writeScopes 授权且不自动 commit/push。' : ''),
+            !write && form.collabRoleId === 'docs' && h('p', { className: 'ty-form-error' }, '显式 read 的 docs 会偏离默认写文档；仍按只读执行。'),
             h('label', null, write ? '任务仓库（write 必填，绝对路径）' : '任务仓库（可选，绝对路径）', h('input', { id: 'ty-collab-repo', value: form.repoPath, disabled: busy || locked, onChange: event => update('repoPath', event.target.value), placeholder: write ? '例如 D:\\repo' : '留空时按被协作会话的工作目录解析' })),
             write && h('label', null, '写入范围（每行或逗号一个，相对于 repoPath）', h('textarea', { id: 'ty-collab-scopes', value: form.writeScopes, disabled: busy || locked, onChange: event => update('writeScopes', event.target.value), placeholder: '例如：src\n docs' })),
             h('p', { className: 'ty-note' }, '新会话标题使用“同砚·<角色>：”。develop 默认 write，review/research 默认 read；任何角色显式 write+合法范围都可用。')),

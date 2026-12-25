@@ -25,7 +25,7 @@ export const version = currentPluginVersion()
 export const inject = ['tools', 'connection']
 
 const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true }
-const SPAWN_POLICY = '同砚新协作入口 collab_spawn 可按 collabRoleId 创建独立会话：review（审查，默认只读）、develop（开发，默认写，必须显式 repoPath 与非空 writeScopes）、research（调研，默认只读）。角色只给默认，任务显式 accessMode/writeScopes 决定最终权限；任何角色显式 write+合法范围可用。新会话标题使用“同砚·<角色>：”，旧 collab_review 与 collab_delegate 保持兼容，delegate 不用于新建。'
+const SPAWN_POLICY = '同砚新协作入口 collab_spawn 可按 collabRoleId 创建独立会话：review（审查，默认只读）、develop（开发，默认写，必须显式 repoPath 与非空 writeScopes）、research（调研，默认只读）、verify（验证，默认只读，运行实际检查并报告命令/退出码/证据）、docs（文档，默认写，必须显式 repoPath 与非空 writeScopes）。角色只给默认，任务显式 accessMode/writeScopes 决定最终权限；任何角色显式 write+合法范围可用。新会话标题使用“同砚·<角色>：”，旧 collab_review 保持兼容；collab_delegate 可选 roleTag 仅展示与对账，不改变权限、标题、预设或模型，也不向目标注入政策。'
 const REVIEW_POLICY = '同砚：非平凡代码变更、复杂逻辑或风险较大的修复完成自测后，可主动安排独立复核，无需用户点按钮、点名功能或再次提醒；标点等低风险小改动不必审查。先用 collab_status 查看本会话已有协作关系和任务状态；用户明确指定审查目标时优先遵从，否则自主选择 collab_delegate 复用旧审查者或 collab_review 新建。同一改动复审或旧上下文适合时优先复用；独立任务、旧上下文过长或不适合、旧审查者忙或持续失败时可新建。历史审查存在不强制复用，也不必每次询问用户。在 task 文本中写清复用或新建理由、范围、自测证据和验收标准。新审查使用同砚设置的审查预设（默认 dsh-stack，宿主无该预设时自动退化到 standard），默认与被审来源会话使用同一实际工作区。作为被分配的审查者，任务已由来源规划并获授权，不是新的直接人类项目规划请求；收到任务后按 scope 与验收标准自行判断并直接执行，不得询问用户是否使用 TODO 板、是否开始或再次请求规划授权。可用 todo_write 记内部步骤，不得创建、派发或修改跨会话 TODO 板。阻碍写入 collab_progress，最终在 collab_finish 的 openIssues 中交回来源，不弹规划问句；此规则仅限被分配的审查任务，来源会话的人类新任务规划流程照常。不得再创建或委派审查者；用 collab_progress 记录实际发现与检查，再用 collab_finish 提交结果与未决问题。通知自动回传来源并尝试唤醒；来源自行核对结果，必要时修复，再按上述原则选择复审，无问题即结束，避免无休止审查链。只调用当前可用工具。并发策略固定为 target-session：同一目标会话的任务严格串行，不同目标会话即使同仓库、同目录或权限范围重叠也并行，不按同仓库或全局并发数排队。maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务拒绝 write/edit，其余工具（read/read_image、grep/glob、shell/脚本/PTC、技能、MCP/Godot 等）全部放行；写任务按 writeScopes 校验 write/edit；shell/PTC 须自行保证不越权修改业务文件并控制输出规模；无法执行的验证如实列入未决项。'
 
 function register(ctx, service, definition) {
@@ -184,7 +184,7 @@ export function apply(ctx, config = {}) {
   register(ctx, service, {
     name: 'collab_delegate',
     description:
-      '把开发任务交给指定的另一个 DSH 会话。用户明确指定目标时优先交给该会话；否则可参考 collab_status 自主复用合适的原审查者或选择其他会话，无需询问用户。修复后的复审可继续委派同一审查者，但历史上存在审查者不代表必须复用。任务文字写清选择该目标的理由和验收标准；完成后自动回传摘要并尝试唤醒来源会话。调度固定 target-session：同一目标会话串行，不同目标会话并行（即使同仓库或目录/权限范围重叠）。',
+      '把开发任务交给指定的另一个 DSH 会话。用户明确指定目标时优先交给该会话；否则可参考 collab_status 自主复用合适的原审查者或选择其他会话，无需询问用户。修复后的复审可继续委派同一审查者，但历史上存在审查者不代表必须复用。任务文字写清选择该目标的理由和验收标准；完成后自动回传摘要并尝试唤醒来源会话。调度固定 target-session：同一目标会话串行，不同目标会话并行（即使同仓库或目录/权限范围重叠）。可选 roleTag 仅作展示/对账标签（如 jingwei:architect），不改变权限、标题、预设、模型或目标提示词。',
     parameters: {
       type: 'object',
       properties: {
@@ -192,6 +192,7 @@ export function apply(ctx, config = {}) {
         repoPath: { type: 'string', description: '代码仓库的绝对路径；省略时使用当前会话的工作区路径。' },
         accessMode: { type: 'string', enum: ['read', 'write'], description: '任务访问模式，默认 read；write 必须同时提供 writeScopes。' },
         writeScopes: { type: 'array', items: { type: 'string' }, description: 'write 模式下相对 repoPath 的允许写入路径列表；省略或为空只读。' },
+        roleTag: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$', description: '可选展示/对账标签（建议 system:id），不改变权限、标题、预设、模型或提示词。' },
         task: { type: 'string', description: '独立、明确的开发任务。' },
         acceptance: { type: 'string', description: '协作者完成任务时必须满足的验收标准。' },
         requestId: { type: 'string', description: '可选幂等键；重试同一委派调用时传入相同值，避免重复建任务。' },
@@ -324,11 +325,11 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_spawn',
-    description: '按协作角色创建新的独立协作会话。collabRoleId: review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    description: '按协作角色创建新的独立协作会话。collabRoleId: review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes）。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
     parameters: {
       type: 'object',
       properties: {
-        collabRoleId: { type: 'string', enum: ['review', 'develop', 'research'], description: '协作角色 ID。' },
+        collabRoleId: { type: 'string', enum: ['review', 'develop', 'research', 'verify', 'docs'], description: '协作角色 ID。' },
         task: { type: 'string', description: '任务内容。' },
         acceptance: { type: 'string', description: '验收标准。' },
         repoPath: { type: 'string', description: '仓库绝对路径；任何 write 必须显式提供。' },

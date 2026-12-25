@@ -32,6 +32,24 @@ const BUILTIN_ROLES = Object.freeze({
     fallbackAgentPreset: 'standard',
     policy: '只读取证、比较并给建议；不改文件，不编造结果。',
   }),
+  verify: Object.freeze({
+    id: 'verify',
+    label: '验证',
+    titlePrefix: '同砚·验证：',
+    defaultAccessMode: 'read',
+    defaultAgentPreset: 'standard',
+    fallbackAgentPreset: 'standard',
+    policy: '运行实际检查/测试、报告命令/退出码/失败证据；默认不改代码，需要修改测试用显式 write+范围或 develop；不自动 commit/push。',
+  }),
+  docs: Object.freeze({
+    id: 'docs',
+    label: '文档',
+    titlePrefix: '同砚·文档：',
+    defaultAccessMode: 'write',
+    defaultAgentPreset: 'standard',
+    fallbackAgentPreset: 'standard',
+    policy: '只修改文档；默认 write 但必须显式 repoPath+合法 writeScopes，不自动 commit/push。',
+  }),
 })
 
 export const COLLAB_ROLE_IDS = Object.freeze(Object.keys(BUILTIN_ROLES))
@@ -108,6 +126,16 @@ export function collabRolePolicy(collabRoleId, accessMode) {
     return write
       ? '当前任务可写：只在授权范围修改代码，运行验证并报告 changedFiles、checks 和 openIssues；不自动 commit/push。'
       : '当前任务显式只读：只检查并报告，不改文件；运行验证并报告 changedFiles、checks 和 openIssues；不自动 commit/push。'
+  }
+  if (role.id === 'verify') {
+    return write
+      ? '任务已显式授予 write 与合法范围：只能在范围内修改必要测试/文件并运行实际检查，报告命令、退出码和失败证据；不自动 commit/push，不编造结果。'
+      : '当前任务只读：运行实际检查/测试，报告命令、退出码和失败证据；不改文件，不编造结果，不自动 commit/push。'
+  }
+  if (role.id === 'docs') {
+    return write
+      ? '当前任务可写：只修改授权范围内的文档并保持事实准确，报告 changedFiles、checks 和 openIssues；不自动 commit/push。'
+      : '当前任务显式只读：只检查文档并报告建议，不改文件；不编造结果，不自动 commit/push。'
   }
   return write
     ? '任务已显式授予 write 与合法范围：只在授权范围修改并自测，报告实际证据；不编造结果，不自动 commit/push。'
