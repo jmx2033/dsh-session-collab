@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
 import { normalizeModelRoute } from './collab-role-config.js'
+import { listBuiltinCollabRoles } from './collab-roles.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -744,6 +745,43 @@ async function createReview(ctx, service, reviews, payload, signal) {
   return reviews.create(args, { agent, signal })
 }
 
+async function rolesList(ctx, service, reviews, payload, signal) {
+  fields(payload ?? {}, [])
+  check(typeof reviews?.listCustomCollabRoles === 'function', '协作角色管理接口不可用。')
+  signal?.throwIfAborted()
+  const builtins = listBuiltinCollabRoles().map(role => ({ ...role, builtin: true }))
+  const custom = (await reviews.listCustomCollabRoles()).map(role => ({ ...role, custom: true }))
+  return { roles: [...builtins, ...custom] }
+}
+
+async function rolesSave(ctx, service, reviews, payload, signal) {
+  fields(payload, ['role'])
+  check(payload.role && typeof payload.role === 'object' && !Array.isArray(payload.role), 'role must be an object')
+  check(typeof reviews?.saveCustomCollabRole === 'function', '协作角色管理接口不可用。')
+  signal?.throwIfAborted()
+  let role
+  try {
+    role = await reviews.saveCustomCollabRole(payload.role)
+  } catch (error) {
+    throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { rpcCode: 'invalid-input' })
+  }
+  return { role, roles: [...listBuiltinCollabRoles().map(row => ({ ...row, builtin: true })), ...(await reviews.listCustomCollabRoles()).map(row => ({ ...row, custom: true }))] }
+}
+
+async function rolesDelete(ctx, service, reviews, payload, signal) {
+  fields(payload, ['id'])
+  const id = text(payload.id, 'id', 64)
+  check(typeof reviews?.deleteCustomCollabRole === 'function', '协作角色管理接口不可用。')
+  signal?.throwIfAborted()
+  let role
+  try {
+    role = await reviews.deleteCustomCollabRole(id)
+  } catch (error) {
+    throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { rpcCode: 'invalid-input' })
+  }
+  return { id, role, roles: [...listBuiltinCollabRoles().map(row => ({ ...row, builtin: true })), ...(await reviews.listCustomCollabRoles()).map(row => ({ ...row, custom: true }))] }
+}
+
 async function relationshipAction(service, reviews, payload, serializeWrite) {
   fields(payload, ['taskId', 'sourceSessionId', 'action'])
   const taskId = text(payload.taskId, 'taskId', 256)
@@ -793,7 +831,7 @@ async function taskAction(service, payload, signal) {
   return service.tools.recover({ taskId, action, confirmedSafe }, exec)
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'task/action', 'relationship/action', 'styles']
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'relationship/action', 'styles']
 const INVALID_RPC_ID = 'invalid-request'
 
 function response(rpcId, result) {
@@ -868,6 +906,9 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
       }
       case 'review/create': return createReview(scoped, service, reviews, payload, signal)
     case 'collab/spawn': return createSpawn(scoped, service, reviews, payload, signal)
+    case 'collab/roles/list': return rolesList(scoped, service, reviews, payload, signal)
+    case 'collab/roles/save': return rolesSave(scoped, service, reviews, payload, signal)
+    case 'collab/roles/delete': return rolesDelete(scoped, service, reviews, payload, signal)
       case 'task/action': return taskAction(service, payload, signal)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'styles':

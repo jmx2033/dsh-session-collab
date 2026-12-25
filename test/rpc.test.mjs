@@ -64,7 +64,11 @@ async function setup(t, ready) {
   const reviewConfig = { reviewStateFile }
   await saveSettings(reviewConfig, { defaultWorkspace: root, maxConcurrent: 2 })
   const state = { settings: await loadSettings(reviewConfig), providers: [{ id: 'provider' }] }
+  const customRoles = new Map()
   const reviews = {
+    async listCustomCollabRoles() { return [...customRoles.values()] },
+    async saveCustomCollabRole(role) { customRoles.set(role.id, role); return role },
+    async deleteCustomCollabRole(id) { const role = customRoles.get(id); if (!role) throw new TypeError('unknown custom role'); customRoles.delete(id); return { ...role, deletedAt: new Date().toISOString() } },
     async getSettings() { calls.push('get'); state.settings = await loadSettings(reviewConfig); return state },
     async updateSettings(patch) { calls.push('update'); state.settings = await saveSettings(reviewConfig, patch); return state },
     async create(args, exec) { calls.push({ args, exec }); return { taskId: 'review-1', status: 'queued' } },
@@ -177,11 +181,31 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
   assert.deepEqual(spawned.spawnExec.agent.session.header, { id: 'session-origin', cwd: root })
 })
 
+test('collab role management RPC lists builtins, saves custom roles, deletes, and rejects unknown fields', async t => {
+  const { call } = await setup(t)
+  const initial = await call('collab/roles/list', {})
+  assert.equal(initial.ok, true)
+  assert.deepEqual(initial.value.roles.map(role => role.id), ['review', 'develop', 'research', 'verify', 'docs'])
+  const saved = await call('collab/roles/save', { role: { id: 'custom.architect', label: '架构', defaultAccessMode: 'read' } })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.role.id, 'custom.architect')
+  assert.ok(saved.value.roles.some(role => role.id === 'custom.architect' && role.custom === true))
+  const extra = await call('collab/roles/save', { role: { id: 'custom.architect', label: '架构' }, extra: true })
+  assert.equal(extra.ok, false)
+  assert.equal(extra.error.code, 'invalid-input')
+  const missing = await call('collab/roles/delete', { id: 'custom.missing' })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.error.code, 'invalid-input')
+  const deleted = await call('collab/roles/delete', { id: 'custom.architect' })
+  assert.equal(deleted.ok, true)
+  assert.equal(deleted.value.roles.some(role => role.id === 'custom.architect'), false)
+})
+
 test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'task/action', 'relationship/action']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'relationship/action']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {

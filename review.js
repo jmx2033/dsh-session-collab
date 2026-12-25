@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
 import { buildCollabSessionTitleForRole, collabRolePolicyForDefinition, getBuiltinCollabRole, resolveCollabRoleAccess } from './collab-roles.js'
-import { normalizeModelRoute, resolveConfiguredCollabRole } from './collab-role-config.js'
+import { listCustomRoles, normalizeModelRoute, resolveConfiguredCollabRole, saveCustomRole, softDeleteCustomRole } from './collab-role-config.js'
 import { resolveReviewWorkspace } from './workspace.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -1109,6 +1109,9 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     refreshReviewRoutes,
     backfillReviewTitles,
     listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
+    listCustomCollabRoles: () => listCustomRoles(config),
+    saveCustomCollabRole: input => saveCustomRole(config, input),
+    deleteCustomCollabRole: id => softDeleteCustomRole(config, id),
     restoreReviewTarget: async (sessionId, afterRestore, options) => {
       if (!archiver || typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
       const created = await listCreatedReviewSessionIds(config)

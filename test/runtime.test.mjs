@@ -111,7 +111,8 @@ test('registers the eight collaboration tools without webServer injection', asyn
   const { tools, routes } = await setup(t)
   assert.deepEqual(inject, ['tools', 'connection'])
   assert.deepEqual([...routes.keys()].sort(), [
-    '/api/session-collab/collab/spawn', '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
+    '/api/session-collab/collab/roles/delete', '/api/session-collab/collab/roles/list', '/api/session-collab/collab/roles/save', '/api/session-collab/collab/spawn',
+    '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
     '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action',
   ])
   assert.deepEqual([...tools.keys()], [
