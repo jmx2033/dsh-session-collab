@@ -90,6 +90,25 @@ test('spawn API uses collab/spawn without changing legacy review/create', async 
   }]])
 })
 
+test('collab role management API uses dedicated endpoints and validates receipts', async () => {
+  const calls = []
+  const roles = [{ id: 'review', label: '审查', builtin: true }]
+  const api = ui.createApi(async (...args) => {
+    calls.push(args)
+    if (args[1] === 'session-collab/collab/roles/save') return { ok: true, value: { role: { id: 'custom.architect', label: '架构' }, roles: [...roles, { id: 'custom.architect', label: '架构', custom: true }] } }
+    if (args[1] === 'session-collab/collab/roles/delete') return { ok: true, value: { id: 'custom.architect', roles } }
+    return { ok: true, value: { roles } }
+  })
+  await api.listCollabRoles()
+  await api.saveCollabRole({ role: { id: 'custom.architect', label: '架构' } })
+  await api.deleteCollabRole({ id: 'custom.architect' })
+  assert.deepEqual(plain(calls), [
+    ['/api', 'session-collab/collab/roles/list', {}],
+    ['/api', 'session-collab/collab/roles/save', { role: { id: 'custom.architect', label: '架构' } }],
+    ['/api', 'session-collab/collab/roles/delete', { id: 'custom.architect' }],
+  ])
+})
+
 test('RPC failures and incomplete mutation receipts cannot produce success', async () => {
   const failed = ui.createApi(async () => ({ ok: false, error: { message: '配置无效' } }))
   await assert.rejects(failed.getSettings(), /配置无效/)

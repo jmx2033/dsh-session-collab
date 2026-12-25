@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
       { id: 'verify', label: '验证', defaultAccessMode: 'read', hint: '默认只读，运行实际检查/测试并报告命令、退出码与失败证据；需改测试时显式 write+范围' },
       { id: 'docs', label: '文档', defaultAccessMode: 'write', hint: '默认写文档，需要显式绝对 repoPath + 合法 writeScopes；不会自动 commit/push' },
     ]
-    function collabRoleOption(id) { return COLLAB_ROLE_OPTIONS.find(row => row.id === id) || COLLAB_ROLE_OPTIONS[0] }
+    function collabRoleOption(id, options = COLLAB_ROLE_OPTIONS) { return options.find(row => row.id === id) || options[0] || COLLAB_ROLE_OPTIONS[0] }
     const SCOPE_CONFIG_FILES = new Set([
       '.editorconfig', '.gitattributes', '.gitignore', '.npmrc', '.yarnrc', '.yarnrc.yml',
       'bun.lock', 'bun.lockb', 'lerna.json', 'nx.json', 'package-lock.json', 'package.json',
@@ -152,7 +152,7 @@ window.__ModuleLoader__.load({
       const valid = pending && typeof pending === 'object'
         && typeof pending.requestId === 'string' && pending.requestId.trim()
         && typeof pending.sourceSessionId === 'string' && pending.sourceSessionId.trim()
-        && COLLAB_ROLE_OPTIONS.some(row => row.id === pending.collabRoleId)
+        && (COLLAB_ROLE_OPTIONS.some(row => row.id === pending.collabRoleId) || /^custom\.[a-z0-9][a-z0-9_.-]{0,56}$/.test(pending.collabRoleId))
         && typeof pending.task === 'string' && pending.task.trim()
         && typeof pending.acceptance === 'string' && pending.acceptance.trim()
         && (pending.accessMode === undefined || ['read', 'write'].includes(pending.accessMode))
@@ -296,6 +296,10 @@ window.__ModuleLoader__.load({
           if (value?.taskId !== payload.taskId || typeof value.relationshipKey !== 'string' || !value.relationshipKey || typeof value.pinned !== 'boolean' || value.pinned !== (payload.action === 'pin') || !Array.isArray(value.pinnedCollaborations) || value.pinnedCollaborations.some(key => typeof key !== 'string') || value.pinnedCollaborations.includes(value.relationshipKey) !== value.pinned) throw new Error('固定协作回执不完整，请刷新核对。')
         } else if (endpoint.startsWith('settings/')) {
           if (!value?.settings?.defaultWorkspace || !Array.isArray(value.providers)) throw new Error('设置回执不完整，请重新读取。')
+        } else if (endpoint.startsWith('collab/roles/')) {
+          if (!Array.isArray(value?.roles) || !value.roles.every(role => role && typeof role.id === 'string' && role.id && typeof role.label === 'string')) throw new Error('角色管理回执不完整，请重新读取。')
+          if (endpoint === 'collab/roles/save' && (typeof value.role?.id !== 'string' || !value.role.id)) throw new Error('角色保存回执不完整，请重新读取。')
+          if (endpoint === 'collab/roles/delete' && typeof value.id !== 'string') throw new Error('角色删除回执不完整，请重新读取。')
         } else if (endpoint !== 'snapshot') {
           if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
         }
@@ -308,6 +312,9 @@ window.__ModuleLoader__.load({
         updateSettings: patch => request('settings/update', { patch }),
         createReview: input => request('review/create', input),
         spawn: input => request('collab/spawn', input),
+        listCollabRoles: () => request('collab/roles/list', {}),
+        saveCollabRole: input => request('collab/roles/save', input),
+        deleteCollabRole: input => request('collab/roles/delete', input),
         taskAction: input => request('task/action', input),
         relationshipAction: input => request('relationship/action', input),
         styles: () => request('styles', null),
