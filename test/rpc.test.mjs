@@ -137,7 +137,7 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'task/action', 'relationship/action']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'task/action', 'relationship/action']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {

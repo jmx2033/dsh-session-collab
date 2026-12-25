@@ -580,6 +580,25 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   return result
 }
 
+async function createSpawn(ctx, service, reviews, payload, signal) {
+  fields(payload, ['sourceSessionId', 'collabRoleId', 'task', 'acceptance', 'repoPath', 'writeScopes', 'accessMode', 'requestId'])
+  const id = sessionId(payload.sourceSessionId)
+  check(typeof reviews?.spawn === 'function', '协作会话创建接口不可用。')
+  if (payload.writeScopes !== undefined && !Array.isArray(payload.writeScopes)) throw new TypeError('writeScopes must be an array')
+  const args = {
+    sourceSessionId: id,
+    collabRoleId: text(payload.collabRoleId, 'collabRoleId', 128),
+    task: text(payload.task, 'task', 24000),
+    acceptance: text(payload.acceptance, 'acceptance', 24000),
+    ...(payload.repoPath === undefined ? {} : { repoPath: text(payload.repoPath, 'repoPath', 4096) }),
+    ...(payload.writeScopes === undefined ? {} : { writeScopes: payload.writeScopes }),
+    ...(payload.accessMode === undefined ? {} : { accessMode: text(payload.accessMode, 'accessMode', 16) }),
+    ...(payload.requestId === undefined ? {} : { requestId: text(payload.requestId, 'requestId', 160) }),
+  }
+  signal?.throwIfAborted()
+  return reviews.spawn(args, { agent: { id: id } })
+}
+
 async function createReview(ctx, service, reviews, payload, signal) {
   fields(payload, ['sourceSessionId', 'targetSessionId', 'repoPath', 'task', 'acceptance', 'requestId'])
   const id = sessionId(payload.sourceSessionId)
@@ -726,7 +745,7 @@ async function taskAction(service, payload, signal) {
   return service.tools.recover({ taskId, action, confirmedSafe }, exec)
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'task/action', 'relationship/action', 'styles']
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'task/action', 'relationship/action', 'styles']
 const INVALID_RPC_ID = 'invalid-request'
 
 function response(rpcId, result) {
@@ -800,6 +819,7 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
         return result
       }
       case 'review/create': return createReview(scoped, service, reviews, payload, signal)
+    case 'collab/spawn': return createSpawn(scoped, service, reviews, payload, signal)
       case 'task/action': return taskAction(service, payload, signal)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'styles':

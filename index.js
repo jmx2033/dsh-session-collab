@@ -319,6 +319,24 @@ export function apply(ctx, config = {}) {
     execute(args, exec) { return service.tools.progress(args, exec) },
   })
   register(ctx, service, {
+    name: 'collab_spawn',
+    description: '按协作角色创建新的独立协作会话。collabRoleId: review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    parameters: {
+      type: 'object',
+      properties: {
+        collabRoleId: { type: 'string', enum: ['review', 'develop', 'research'], description: '协作角色 ID。' },
+        task: { type: 'string', description: '任务内容。' },
+        acceptance: { type: 'string', description: '验收标准。' },
+        repoPath: { type: 'string', description: '仓库绝对路径；任何 write 必须显式提供。' },
+        accessMode: { type: 'string', enum: ['read', 'write'], description: '可选；覆盖角色默认权限。' },
+        writeScopes: { type: 'array', items: { type: 'string' }, description: '可选；write 时必填相对路径数组。' },
+        requestId: { type: 'string', description: '可选幂等键。' },
+      },
+      required: ['collabRoleId', 'task', 'acceptance'], additionalProperties: false,
+    },
+    async execute(args, exec) { await service.ready; return reviews.spawn(args, exec) },
+  })
+  register(ctx, service, {
     name: 'collab_review',
     description: '非平凡代码变更、复杂逻辑或风险较大的修复完成自测后可主动使用，无需用户点名或提醒；低影响小改动不必审查。新建独立审查会话（使用同砚设置的审查预设，默认 dsh-stack，宿主缺失时退化 standard），默认与被审来源会话使用同一实际工作区。先参考 collab_status 查看现有审查关系：用户明确指定已有目标时优先用 collab_delegate；否则可按任务和上下文选择复用原审查者或新建本审查。仅有历史审查不强制复用；在任务文字中说明新建理由、范围、自测证据和验收标准。任务交给审查者后即视为来源已授权；被分配的审查者应按 scope 和验收直接执行，不询问 TODO 板规划或开始许可。审查者以 collab_progress 记录实际发现和检查，再用 collab_finish 提交结论；结果自动回传并尝试唤醒来源会话。被分配的审查者不得再递归创建审查者。模型沿用同砚设置；maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务拒绝 write/edit，其余工具（read/read_image、grep/glob、shell/脚本/PTC、技能、MCP/Godot 等）全部放行；写任务按 writeScopes 校验 write/edit；shell/PTC 须自行保证不越权修改业务文件并控制输出规模；无法执行的验证如实列入未决项。',
     parameters: {

@@ -101,6 +101,7 @@ export function normalizeWriteAccess({ repoPath, accessMode, writeScopes } = {})
 }
 
 function reviewTask(task) {
+  if (task.origin === 'spawn') return false
   if (task.taskKind === 'review') return true
   if (task.taskKind !== undefined) return false
   const review = task.review

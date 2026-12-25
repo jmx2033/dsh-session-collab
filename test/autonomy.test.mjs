@@ -24,7 +24,7 @@ try {
 
 const contract = (name, fn) => test(name, { skip: !host && 'installed DSH prompt contract unavailable; set DSH_HOST_ROOT' }, fn)
 const policyName = 'session-collab:review-policy'
-const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_cancel', 'collab_recover', 'collab_progress', 'collab_review']
+const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_cancel', 'collab_recover', 'collab_progress', 'collab_spawn', 'collab_review']
 
 async function fixture(t) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'session-collab-autonomy-'))

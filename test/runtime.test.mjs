@@ -107,11 +107,11 @@ const delegateArgs = (repoPath, task, requestId) => ({
   ...(requestId ? { requestId } : {}),
 })
 
-test('registers the seven collaboration tools without webServer injection', async t => {
+test('registers the eight collaboration tools without webServer injection', async t => {
   const { tools, routes } = await setup(t)
   assert.deepEqual(inject, ['tools', 'connection'])
   assert.deepEqual([...routes.keys()].sort(), [
-    '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
+    '/api/session-collab/collab/spawn', '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
     '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action',
   ])
   assert.deepEqual([...tools.keys()], [
@@ -121,6 +121,7 @@ test('registers the seven collaboration tools without webServer injection', asyn
     'collab_cancel',
     'collab_recover',
     'collab_progress',
+    'collab_spawn',
     'collab_review',
   ])
 })

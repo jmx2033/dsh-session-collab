@@ -1,3 +1,6 @@
+import { normalizeAccessControl } from './collaboration.js'
+import { normalizeWriteAccess } from './write-safety.js'
+
 const MAX_TITLE_CODE_POINTS = 56
 const PROMPT_LIKE_TITLE = /^[（(【\[]|(你的上下文|上下文非常宝贵|请注意|你是一个|你是|system|instruction)/i
 
@@ -91,6 +94,17 @@ export function buildCollabSessionTitle(collabRoleId, taskText, sourceTitle, sou
     || repoSuffix(repoPath)
     || (typeof sourceId === 'string' ? sourceId.trim() : '')
   return truncateForTitle(role.titlePrefix, body)
+}
+
+export function resolveCollabSpawnAccess({ collabRoleId, accessMode, writeScopes, repoPath } = {}) {
+  const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
+  const mode = accessMode === undefined ? role.defaultAccessMode : accessMode
+  if (mode === 'read') {
+    const access = normalizeAccessControl('read', writeScopes)
+    return { collabRoleId: role.id, ...access }
+  }
+  const access = normalizeWriteAccess({ repoPath, accessMode: mode, writeScopes })
+  return { collabRoleId: role.id, ...access, repoPath }
 }
 
 export function hasTrustedLegacyReviewMarkers(task) {

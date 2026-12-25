@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
+import { buildCollabSessionTitle, getBuiltinCollabRole, normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
 import { resolveReviewWorkspace } from './workspace.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -495,6 +496,19 @@ function requestFingerprint(args, sourceSessionId) {
   })).digest('hex')
 }
 
+function spawnRequestFingerprint(args, sourceSessionId, access) {
+  return createHash('sha256').update(JSON.stringify({
+    kind: 'collab-spawn-v1',
+    sourceSessionId,
+    collabRoleId: args.collabRoleId,
+    task: args.task,
+    acceptance: args.acceptance,
+    repoPath: typeof args.repoPath === 'string' ? args.repoPath.trim() : '',
+    accessMode: access.accessMode,
+    writeScopes: access.writeScopes,
+  })).digest('hex')
+}
+
 function requestRecord(state, requesterId, requestId) {
   return state.requests.find(row => row.requesterId === requesterId && row.requestId === requestId)
 }
@@ -728,11 +742,175 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     })
   }
 
+  async function spawn(args, exec) {
+    const requesterId = inputText(exec?.agent?.id, 'exec.agent.id', 256)
+    const sourceSessionId = inputText(args?.sourceSessionId || requesterId, 'sourceSessionId', 256)
+    if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
+    const role = getBuiltinCollabRole(normalizeCollabRoleId(args?.collabRoleId))
+    const task = inputText(args?.task, 'task')
+    const acceptance = inputText(args?.acceptance, 'acceptance')
+    const suppliedRequestId = typeof args?.requestId === 'string' ? args.requestId.trim() : ''
+    if (suppliedRequestId.length > 160) throw new RangeError('requestId exceeds 160 characters')
+    const requestId = suppliedRequestId || randomUUID()
+    const access = resolveCollabSpawnAccess({
+      collabRoleId: role.id,
+      accessMode: args?.accessMode,
+      writeScopes: args?.writeScopes,
+      repoPath: args?.repoPath,
+    })
+    const fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, task, acceptance }, sourceSessionId, access)
+    const lockKey = `${requesterId}\u0000${requestId}`
+
+    return requestLock(lockKey, async () => {
+      let state = await loadReviewState(config)
+      let record = requestRecord(state, requesterId, requestId)
+      if (record && record.fingerprint !== fingerprint) {
+        throw new Error('requestId was already used for a different collaboration request')
+      }
+      if (record?.receipt) return { ...record.receipt, duplicateRequest: true }
+
+      if (!record) {
+        const settings = await loadSettings(config)
+        const workspace = await resolveReviewWorkspace(ctx, { ...args, repoPath: args?.repoPath, sourceSessionId }, settings, exec)
+        const effectivePreset = await resolveReviewPreset(ctx, role.defaultAgentPreset)
+        const sessionTitle = buildCollabSessionTitle(role.id, task, await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, workspace.repoPath)
+        record = {
+          requesterId,
+          requestId,
+          fingerprint,
+          origin: 'spawn',
+          collabRoleId: role.id,
+          roleLabel: role.label,
+          titlePrefix: role.titlePrefix,
+          sessionId: `session-${randomUUID()}`,
+          workspaceId: workspace.workspaceId,
+          workspace: workspace.workspace,
+          workspaceReason: workspace.workspaceReason,
+          repoPath: workspace.repoPath,
+          accessMode: access.accessMode,
+          writeScopes: access.writeScopes,
+          sessionTitle,
+          preset: effectivePreset,
+          status: 'creating',
+          createdAt: new Date().toISOString(),
+        }
+        await updateReviewState(config, next => {
+          const raced = requestRecord(next, requesterId, requestId)
+          if (raced) throw new Error('collaboration request reservation changed unexpectedly')
+          next.requests.push(record)
+          return true
+        })
+      }
+
+      const controller = hostService(ctx, 'sessionController')
+      if (typeof controller?.create !== 'function' || typeof controller?.resolveAgent !== 'function') {
+        throw new Error('DSH sessionController create/resolveAgent APIs are unavailable')
+      }
+      const effectivePreset = await resolveReviewPreset(ctx, record.preset || role.defaultAgentPreset)
+      if (record.preset !== effectivePreset) {
+        record.preset = effectivePreset
+        await updateReviewState(config, next => {
+          const stored = requestRecord(next, requesterId, requestId)
+          if (!stored) return false
+          stored.preset = effectivePreset
+          return true
+        })
+      }
+      const resolved = await resolveSessionAgent(controller, record.sessionId)
+      if (resolved.error && resolved.error.code !== 'session/not-found') throw resolutionError(resolved.error)
+      if (!resolved.agent) {
+        let candidateRegistered = false
+        if (archiver !== undefined) {
+          if (typeof archiver?.registerCreatedCandidate !== 'function'
+            || typeof archiver?.confirmCreatedCandidate !== 'function'
+            || typeof archiver?.discardCreatedCandidate !== 'function') {
+            throw new Error('review archive candidate API is incomplete')
+          }
+          try {
+            candidateRegistered = await archiver.registerCreatedCandidate(record.sessionId) === true
+          } catch (error) {
+            ctx.logger?.warn?.(`session-collab: collaboration observer setup failed for ${record.sessionId}: ${error?.message || error}`)
+            throw new Error(`collaboration source observer did not become ready for ${record.sessionId}`, { cause: error })
+          }
+          if (!candidateRegistered) throw new Error(`collaboration source observer did not become ready for ${record.sessionId}`)
+        }
+        try {
+          const created = await controller.create({
+            sessionId: record.sessionId,
+            ...(record.workspaceId === null ? { cwd: record.workspace } : { workspaceId: record.workspaceId }),
+            agentPreset: effectivePreset,
+          })
+          if (created?.sessionId !== record.sessionId || created.agentPreset !== effectivePreset) {
+            throw new Error(`sessionController.create did not confirm the requested ${effectivePreset} collaboration session`)
+          }
+          const again = await resolveSessionAgent(controller, record.sessionId)
+          if (again.error) throw resolutionError(again.error)
+          if (!again.agent) throw new Error(`collaboration session ${record.sessionId} could not be resolved`)
+          if (candidateRegistered && typeof archiver?.confirmCreatedCandidate === 'function') {
+            await archiver.confirmCreatedCandidate(record.sessionId)
+          }
+        } catch (error) {
+          if (candidateRegistered && typeof archiver?.discardCreatedCandidate === 'function') {
+            try {
+              await archiver.discardCreatedCandidate(record.sessionId)
+            } catch (discardError) {
+              ctx.logger?.warn?.(`session-collab: collaboration observer cleanup failed for ${record.sessionId}: ${discardError?.message || discardError}`)
+            }
+          }
+          throw error
+        }
+      }
+      await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
+      await service.initialize?.()
+
+      const delegation = service?.tools?.delegate
+      if (typeof delegation !== 'function') throw new Error('service.tools.delegate is unavailable')
+      const receipt = await delegation.call(service.tools, {
+        targetSessionId: record.sessionId,
+        repoPath: record.repoPath,
+        task,
+        acceptance,
+        accessMode: record.accessMode,
+        writeScopes: record.writeScopes,
+        requestId,
+      }, exec, undefined, {
+        metadata: {
+          origin: 'spawn',
+          collabRoleId: role.id,
+          roleLabel: role.label,
+          titlePrefix: role.titlePrefix,
+        },
+      })
+      if (!receipt || typeof receipt.taskId !== 'string' || typeof receipt.status !== 'string') {
+        throw new Error('collaboration delegate returned an incomplete task receipt')
+      }
+      const result = {
+        ...receipt,
+        repoPath: record.repoPath,
+        collabRoleId: role.id,
+        roleLabel: role.label,
+        titlePrefix: role.titlePrefix,
+        accessMode: record.accessMode,
+        writeScopes: record.writeScopes,
+        duplicateRequest: Boolean(receipt.duplicateRequest),
+      }
+      await updateReviewState(config, next => {
+        const stored = requestRecord(next, requesterId, requestId)
+        if (!stored) throw new Error('collaboration request record disappeared before receipt persistence')
+        stored.status = 'delegated'
+        stored.receipt = result
+        stored.updatedAt = new Date().toISOString()
+        return result
+      })
+      return result
+    })
+  }
+
   async function backfillReviewTitles() {
     const controller = hostService(ctx, 'sessionController')
     if (typeof controller?.rename !== 'function') return { renamed: 0, failed: 0 }
     const state = await loadReviewState(config)
-    const delegated = state.requests.filter(record => record && typeof record.sessionId === 'string' && record.status === 'delegated')
+    const delegated = state.requests.filter(record => record && typeof record.sessionId === 'string' && record.status === 'delegated' && record.origin !== 'spawn')
     // 已记录过 sessionTitle 的请求无需每次启动复核：回填只为补历史上缺失的标题。
     // 每条记录都要查一次会话投影，量大且老会话会触发宿主冷读，所以只处理真正缺标题的记录。
     const pending = delegated.filter(record => !(typeof record.sessionTitle === 'string' && record.sessionTitle.trim() && record.sessionTitle !== record.sessionId))
@@ -825,6 +1003,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     getSettings,
     updateSettings,
     create,
+    spawn,
     refreshReviewRoutes,
     backfillReviewTitles,
     listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),

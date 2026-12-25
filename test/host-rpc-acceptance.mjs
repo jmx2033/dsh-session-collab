@@ -42,7 +42,7 @@ try {
   await fiber.await()
   const service = fiber.ctx.get('sessionCollab')
   await service.ready
-  assert.equal(toolDefinitions.size, 7)
+  assert.equal(toolDefinitions.size, 8)
   const shared = connection.createSharedFetchHandler('/api')
   const owner = connection.browserPeer
   const visitor = { principal: { kind: 'visitor' } }
@@ -85,7 +85,7 @@ try {
   const catalogBadInput = await post('/api/session-collab/session/catalog', envelope('session-collab/session/catalog', { unexpected: true }))
   assert.equal((await catalogBadInput.json()).result.error.code, 'invalid-input')
 
-  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'task/action', 'relationship/action']
+  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'task/action', 'relationship/action']
   for (const endpoint of endpoints) {
     const visitorResponse = await post(`/api/session-collab/${endpoint}`, envelope(`session-collab/${endpoint}`, null), visitor)
     assert.equal(visitorResponse.status, 403, `visitor must not reach ${endpoint}`)

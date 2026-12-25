@@ -149,8 +149,8 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
   const delegateCalls = []
   const service = {
     tools: {
-      async delegate(args, _exec, review) {
-        delegateCalls.push({ args, review })
+      async delegate(args, _exec, review, options) {
+        delegateCalls.push({ args, review, options })
         return { taskId: 'task-1', status: 'queued', duplicateRequest: false }
       },
     },
@@ -166,6 +166,55 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
     dispose: () => rm(root, { recursive: true, force: true }),
   }
 }
+
+test('collab_spawn develop creates a scoped write task with role metadata and idempotent receipt', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const args = {
+    collabRoleId: 'develop', task: '实现新入口', acceptance: '测试通过', repoPath: f.repository, writeScopes: ['src'], requestId: 'spawn-develop-1',
+  }
+  const first = await reviews.spawn(args, f.exec)
+  assert.equal(first.collabRoleId, 'develop')
+  assert.equal(first.roleLabel, '开发')
+  assert.equal(first.accessMode, 'write')
+  assert.deepEqual(first.writeScopes, ['src'])
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].args.accessMode, 'write')
+  assert.deepEqual(f.delegateCalls[0].args.writeScopes, ['src'])
+  assert.equal(f.delegateCalls[0].review, undefined)
+  assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
+  assert.equal(f.delegateCalls[0].options.metadata.collabRoleId, 'develop')
+  assert.equal(f.titles.get(first.targetSessionId || f.delegateCalls[0].args.targetSessionId), '同砚·开发：实现新入口')
+
+  const duplicate = await reviews.spawn(args, f.exec)
+  assert.equal(duplicate.duplicateRequest, true)
+  assert.equal(f.delegateCalls.length, 1)
+  await assert.rejects(reviews.spawn({ ...args, collabRoleId: 'review', accessMode: 'read', writeScopes: [] }, f.exec), /different collaboration request/)
+})
+
+test('collab_spawn review uses new defaults and never applies legacy review permission modes', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const args = {
+    collabRoleId: 'review', task: '审查新入口', acceptance: '只审不改', repoPath: f.repository, requestId: 'spawn-review-1',
+  }
+  const receipt = await reviews.spawn(args, f.exec)
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].args.accessMode, 'read')
+  assert.deepEqual(f.delegateCalls[0].args.writeScopes, [])
+  assert.equal(f.delegateCalls[0].review, undefined)
+  assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
+  assert.equal(f.titles.get(receipt.targetSessionId || f.delegateCalls[0].args.targetSessionId), '同砚·审查：审查新入口')
+  assert.deepEqual(f.permissionCalls, [])
+  assert.deepEqual(f.teamModeCalls, [])
+
+  const second = await reviews.spawn({ ...args, requestId: 'spawn-review-write', accessMode: 'write', writeScopes: ['src'] }, f.exec)
+  assert.equal(second.accessMode, 'write')
+  assert.deepEqual(f.delegateCalls.at(-1).args.writeScopes, ['src'])
+  assert.deepEqual(f.permissionCalls, [])
+})
 
 test('review session title falls back to repo name for prompt-like source titles', async t => {
   const f = await fixture()

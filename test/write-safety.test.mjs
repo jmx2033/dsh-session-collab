@@ -228,6 +228,22 @@ test('fallback metadata on a generic task does not downgrade write access to rea
   assert.equal(legacyGeneric.kind, 'dispatch')
 })
 
+test('spawn review honors explicit write scopes while legacy review stays read-only', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, {
+    origin: 'spawn', collabRoleId: 'review', taskKind: 'delegate', accessMode: 'write', writeScopes: ['src'],
+  })])
+  const spawnWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(spawnWrite.kind, 'dispatch')
+
+  worker.setTasks([activeTask(repoPath, {
+    origin: 'legacy-review', taskKind: 'review', accessMode: 'write', writeScopes: ['src'],
+  })])
+  const legacyWrite = await worker.prepare('write', { file_path: 'src/output.js', content: 'x' })
+  assert.equal(legacyWrite.kind, 'post-result')
+  assert.equal(legacyWrite.result.isError, true)
+})
+
 test('delivery-unknown keeps write authorization while completed restores Host permissions', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { status: 'delivery-unknown' })])

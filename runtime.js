@@ -844,9 +844,14 @@ export function createCollaborationService(ctx, config = {}) {
     const task = text(args?.task, 'task')
     const acceptance = text(args?.acceptance, 'acceptance')
     const requestId = text(args?.requestId ?? '', 'requestId', { required: false, max: 160 })
+    const taskMetadata = {}
+    for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix']) {
+      if (typeof options?.metadata?.[key] === 'string' && options.metadata[key]) taskMetadata[key] = options.metadata[key]
+    }
     const created = await (async () => {
       await initialize()
       return store.create({
+        ...taskMetadata,
         requesterId: requester,
         targetSessionId,
         repoPath,

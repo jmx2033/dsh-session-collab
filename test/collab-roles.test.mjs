@@ -8,6 +8,7 @@ import {
   getBuiltinCollabRole,
   listBuiltinCollabRoles,
   normalizeCollabRoleId,
+  resolveCollabSpawnAccess,
 } from '../collab-roles.js'
 
 test('v1.3 built-in roles expose stable ids, prefixes, defaults and policies', () => {
@@ -38,6 +39,21 @@ test('title truncation keeps the complete prefix and respects 56 Unicode code po
   assert.ok(title.endsWith('…'))
   const exactLimit = buildCollabSessionTitle('research', 'a'.repeat(50), '', 'session-1', '')
   assert.equal([...exactLimit].length, 56)
+})
+
+test('role only supplies default access; explicit task fields decide and write needs absolute repoPath plus scopes', () => {
+  assert.deepEqual(resolveCollabSpawnAccess({ collabRoleId: 'review' }), { collabRoleId: 'review', accessMode: 'read', writeScopes: [] })
+  assert.deepEqual(resolveCollabSpawnAccess({ collabRoleId: 'research' }), { collabRoleId: 'research', accessMode: 'read', writeScopes: [] })
+  assert.throws(() => resolveCollabSpawnAccess({ collabRoleId: 'develop' }), /absolute|scope/i)
+  assert.throws(() => resolveCollabSpawnAccess({ collabRoleId: 'develop', repoPath: 'relative', writeScopes: ['src'] }), /absolute/i)
+  assert.throws(() => resolveCollabSpawnAccess({ collabRoleId: 'develop', repoPath: 'D:\\repo', writeScopes: ['../x'] }), /parent/i)
+  assert.deepEqual(resolveCollabSpawnAccess({ collabRoleId: 'develop', repoPath: 'D:\\repo', writeScopes: ['src\\a.js'] }), {
+    collabRoleId: 'develop', accessMode: 'write', writeScopes: ['src/a.js'], repoPath: 'D:\\repo',
+  })
+  assert.deepEqual(resolveCollabSpawnAccess({ collabRoleId: 'review', accessMode: 'write', repoPath: 'D:\\repo', writeScopes: ['docs'] }), {
+    collabRoleId: 'review', accessMode: 'write', writeScopes: ['docs'], repoPath: 'D:\\repo',
+  })
+  assert.throws(() => resolveCollabSpawnAccess({ collabRoleId: 'review', writeScopes: ['docs'] }), /read access/i)
 })
 
 test('legacy task role display never recomputes permission or invents a collab role', () => {

@@ -28,6 +28,7 @@
     "host-archive.js",
     "write-safety.js",
     "collaboration.js",
+    "collab-roles.js",
     "rpc.js",
     "client.js",
     "client.css",

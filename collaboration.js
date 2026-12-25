@@ -44,6 +44,7 @@ export function fingerprintTaskPayload(task) {
     task: task.task,
     acceptance: task.acceptance,
   }
+  if (typeof task.collabRoleId === 'string' && task.collabRoleId) payload.collabRoleId = task.collabRoleId
   if (access.accessMode === 'write') {
     payload.accessMode = access.accessMode
     payload.writeScopes = access.writeScopes
