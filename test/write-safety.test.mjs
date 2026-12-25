@@ -559,3 +559,22 @@ test('a late agent/created callback cannot reinstall its guard after dispose', a
   const write = await worker.prepare('write', { file_path: 'src/late-callback.js', content: 'x' })
   assert.equal(write.kind, 'dispatch', 'the old guard must not be installed after cleanup')
 })
+
+test('write safety resolves the event root without touching ctx.root', async () => {
+  const listeners = new Map()
+  const root = {
+    on(name, handler) { listeners.set(name, handler); return () => listeners.delete(name) },
+  }
+  const tools = { guard() { return () => {} } }
+  const ctx = new Proxy({ on: root.on, tools }, {
+    get(target, prop, receiver) {
+      if (prop === 'root') throw new Error('cannot get property "root" without inject')
+      if (prop === Symbol.for('cordis.root')) return root
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { listTasks: async () => [] })
+  assert.equal(listeners.has('tools/pre-execute'), true)
+  await dispose()
+  assert.equal(listeners.size, 0)
+})

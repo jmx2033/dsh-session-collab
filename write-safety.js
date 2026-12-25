@@ -238,11 +238,21 @@ function hostService(ctx, key) {
   }
 }
 
+function hostRootContext(ctx) {
+  const bySymbol = ctx?.[Symbol.for('cordis.root')]
+  if (bySymbol && typeof bySymbol.on === 'function') return bySymbol
+  try {
+    const byProperty = ctx?.root
+    if (byProperty && typeof byProperty.on === 'function') return byProperty
+  } catch {}
+  return ctx
+}
+
 export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   if (typeof listTasks !== 'function') throw new TypeError('listTasks must be a function')
   if (typeof ctx?.on !== 'function' || !ctx.tools) throw new TypeError('Host context must provide event and tools services')
 
-  const eventCtx = typeof ctx.root?.on === 'function' ? ctx.root : ctx
+  const eventCtx = hostRootContext(ctx)
   const registryKey = eventCtx
   const previous = ALL_AGENT_INSTALLATIONS.get(registryKey)
   // 监听器挂在宿主 root 上，使旧实例在 HMR 卸载等待期间仍能计算策略；
