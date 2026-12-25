@@ -216,6 +216,20 @@ test('collab_spawn review uses new defaults and never applies legacy review perm
   assert.deepEqual(f.permissionCalls, [])
 })
 
+test('legacy review and spawn(review) share the same read request identity without upgrading', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const reviewArgs = {
+    sourceSessionId: f.exec.agent.id, task: '跨入口幂等', acceptance: '同一请求', repoPath: f.repository, requestId: 'cross-review-spawn',
+  }
+  await reviews.create(reviewArgs, f.exec)
+  const duplicate = await reviews.spawn({ ...reviewArgs, collabRoleId: 'review' }, f.exec)
+  assert.equal(duplicate.duplicateRequest, true)
+  assert.equal(f.delegateCalls.length, 1)
+  await assert.rejects(reviews.spawn({ ...reviewArgs, collabRoleId: 'review', accessMode: 'write', writeScopes: ['src'] }, f.exec), /different collaboration request/)
+})
+
 test('review session title falls back to repo name for prompt-like source titles', async t => {
   const f = await fixture()
   t.after(f.dispose)

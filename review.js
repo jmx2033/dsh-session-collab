@@ -497,6 +497,9 @@ function requestFingerprint(args, sourceSessionId) {
 }
 
 function spawnRequestFingerprint(args, sourceSessionId, access) {
+  if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0) {
+    return requestFingerprint({ task: args.task, acceptance: args.acceptance, repoPath: args.repoPath }, sourceSessionId)
+  }
   return createHash('sha256').update(JSON.stringify({
     kind: 'collab-spawn-v1',
     sourceSessionId,
@@ -768,6 +771,9 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         throw new Error('requestId was already used for a different collaboration request')
       }
       if (record?.receipt) return { ...record.receipt, duplicateRequest: true }
+      if (record && record.origin !== 'spawn') {
+        throw new Error('requestId is reserved by a legacy review request; retry through review')
+      }
 
       if (!record) {
         const settings = await loadSettings(config)

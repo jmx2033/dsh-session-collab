@@ -114,10 +114,11 @@ contract('official complete prompt and runtime-context suppression retain the re
 contract('official scoped tool restrictions remove rules when collaboration tools are unavailable', async t => {
   const { root, source } = await fixture(t)
   const { scoped, context } = await source()
-  scoped.tools.restrict({ deny: ['collab_review'] })
+  scoped.tools.restrict({ deny: ['collab_review', 'collab_spawn'] })
   const assembly = await root.systemPrompt.assemble(context)
   assert.equal(policy(assembly), '')
   assert.equal(assembly.tools.some(tool => tool.name === 'collab_review'), false)
+  assert.equal(assembly.tools.some(tool => tool.name === 'collab_spawn'), false)
   assert.equal(assembly.tools.some(tool => tool.name === 'collab_delegate'), true)
   const { toolSet: _toolSet, ...refreshContext } = context
   assert.equal(policy(root.systemPrompt.refreshContext(assembly, refreshContext)), '')

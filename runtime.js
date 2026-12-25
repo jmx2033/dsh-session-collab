@@ -4,6 +4,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ACTIVE_TASK_STATES, TaskStore, defaultStateFile } from './store.js'
 import { normalizeWriteAccess } from './write-safety.js'
+import { getBuiltinCollabRole } from './collab-roles.js'
 import { withTargetSessionLease } from './archive.js'
 import { normalizeTaskArtifacts, normalizeTaskChecks } from './session-api.js'
 import { PLUGIN_VERSION } from './version.js'
@@ -441,12 +442,20 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   function buildTaskPrompt(task) {
+    let roleLines = []
+    if (task.collabRoleId) {
+      try {
+        const role = getBuiltinCollabRole(task.collabRoleId)
+        roleLines = [`协作角色：${role.label}（${role.id}）`, `角色政策：${role.policy}`]
+      } catch {}
+    }
     return [
       `[DSH 跨对话协作任务 ${task.id}]`,
       `仓库：${task.repoPath}`,
       `发起会话：${task.requesterId}`,
       `访问模式：${task.accessMode === 'write' ? '范围内可写' : '只读'}`,
       `写入范围：${task.accessMode === 'write' ? task.writeScopes.join('、') : '无'}`,
+      ...roleLines,
       '',
       '这是来源会话已规划、用户已授权的委派任务，不是新的人类项目规划。直接按任务范围执行，自行判断步骤，可用内部轻量待办；不要询问是否使用 TODO 板、是否开始或重复确认本任务权限，不写入或派发用户跨会话 TODO 板，也不要递归委派审查者。遵守本任务的访问范围及其他限制，不扩大授权范围。',
       '缺少影响结论的信息时，先完成可独立执行的部分；必要时用 collab_progress 的 blocked 阶段记录，并在 collab_finish 的 openIssues 中回传来源会话。',
@@ -906,6 +915,10 @@ export function createCollaborationService(ctx, config = {}) {
         repoPath: task.repoPath,
         accessMode: task.accessMode ?? 'read',
         writeScopes: task.writeScopes ?? [],
+        ...(task.origin && { origin: task.origin }),
+        ...(task.collabRoleId && { collabRoleId: task.collabRoleId }),
+        ...(task.roleLabel && { roleLabel: task.roleLabel }),
+        ...(task.titlePrefix && { titlePrefix: task.titlePrefix }),
         task: task.task,
         ...(task.phase && { phase: task.phase }),
         events: task.events || [],
