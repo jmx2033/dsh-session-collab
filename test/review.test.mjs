@@ -230,6 +230,73 @@ test('legacy review and spawn(review) share the same read request identity witho
   await assert.rejects(reviews.spawn({ ...reviewArgs, collabRoleId: 'review', accessMode: 'write', writeScopes: ['src'] }, f.exec), /different collaboration request/)
 })
 
+test('legacy create resumes an unfinished spawn(review) reservation using the spawn plan', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const original = f.service.tools.delegate
+  let failOnce = true
+  f.service.tools.delegate = async function (...args) {
+    if (failOnce) { failOnce = false; throw new Error('injected deliver failure') }
+    return original.apply(this, args)
+  }
+  const reviews = f.createService()
+  const base = { sourceSessionId: f.exec.agent.id, task: '中断的 spawn 预约', acceptance: '恢复不换计划', repoPath: f.repository, requestId: 'spawn-unfinished' }
+  await assert.rejects(reviews.spawn({ ...base, collabRoleId: 'review' }, f.exec), /injected deliver failure/)
+  assert.equal(f.delegateCalls.length, 0)
+  const resumed = await reviews.create(base, f.exec)
+  assert.equal(resumed.collabRoleId, 'review')
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.delegateCalls[0].review, undefined)
+  assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
+  assert.deepEqual(f.permissionCalls, [])
+  assert.deepEqual(f.teamModeCalls, [])
+  assert.equal(f.createCount, 1)
+})
+
+test('spawn resumes an unfinished legacy review reservation using the legacy plan', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const original = f.service.tools.delegate
+  let failOnce = true
+  f.service.tools.delegate = async function (...args) {
+    if (failOnce) { failOnce = false; throw new Error('injected legacy deliver failure') }
+    return original.apply(this, args)
+  }
+  const reviews = f.createService()
+  const base = { sourceSessionId: f.exec.agent.id, task: '中断的 legacy 预约', acceptance: '恢复原计划', repoPath: f.repository, requestId: 'legacy-unfinished' }
+  await assert.rejects(reviews.create(base, f.exec), /injected legacy deliver failure/)
+  assert.equal(f.delegateCalls.length, 0)
+  const resumed = await reviews.spawn({ ...base, collabRoleId: 'review' }, f.exec)
+  assert.equal(resumed.taskId, 'task-1')
+  assert.equal(f.delegateCalls.length, 1)
+  assert.ok(f.delegateCalls[0].review)
+  assert.equal(f.delegateCalls[0].options?.metadata?.origin, undefined)
+})
+
+test('spawn duplicate restores archived read targets but never auto-restores write tasks', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const restored = []
+  const archiver = {
+    async registerCreatedCandidate() { return true },
+    async confirmCreatedCandidate() { return true },
+    discardCreatedCandidate() {},
+    async restore(sessionId) { restored.push(sessionId) },
+  }
+  const reviews = f.createService(archiver)
+  const readArgs = { collabRoleId: 'review', sourceSessionId: f.exec.agent.id, task: '只读重复恢复', acceptance: '恢复目标', repoPath: f.repository, requestId: 'spawn-read-restore' }
+  await reviews.spawn(readArgs, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  await reviews.spawn(readArgs, f.exec)
+  assert.deepEqual(restored, [targetId])
+
+  restored.length = 0
+  const writeArgs = { collabRoleId: 'develop', sourceSessionId: f.exec.agent.id, task: '写任务重复不恢复', acceptance: '不自动恢复', repoPath: f.repository, writeScopes: ['src'], requestId: 'spawn-write-restore' }
+  await reviews.spawn(writeArgs, f.exec)
+  await reviews.spawn(writeArgs, f.exec)
+  assert.deepEqual(restored, [])
+})
+
 test('review session title falls back to repo name for prompt-like source titles', async t => {
   const f = await fixture()
   t.after(f.dispose)

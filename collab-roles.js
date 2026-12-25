@@ -96,6 +96,24 @@ export function buildCollabSessionTitle(collabRoleId, taskText, sourceTitle, sou
   return truncateForTitle(role.titlePrefix, body)
 }
 
+export function collabRolePolicy(collabRoleId, accessMode) {
+  const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
+  const write = accessMode === 'write'
+  if (role.id === 'review') {
+    return write
+      ? '任务已显式授予 write 与合法范围：只在授权范围修改、运行验证并报告；不递归创建审查者，不自动 commit/push，不伪造证据。'
+      : '当前任务只读：只读审查证据、结论和 openIssues；不改文件，不递归创建审查者，不自动 commit/push，不伪造证据。'
+  }
+  if (role.id === 'develop') {
+    return write
+      ? '当前任务可写：只在授权范围修改代码，运行验证并报告 changedFiles、checks 和 openIssues；不自动 commit/push。'
+      : '当前任务显式只读：只检查并报告，不改文件；运行验证并报告 changedFiles、checks 和 openIssues；不自动 commit/push。'
+  }
+  return write
+    ? '任务已显式授予 write 与合法范围：只在授权范围修改并自测，报告实际证据；不编造结果，不自动 commit/push。'
+    : '当前任务只读：只读取证、比较并给建议；不改文件，不编造结果，不自动 commit/push。'
+}
+
 export function resolveCollabSpawnAccess({ collabRoleId, accessMode, writeScopes, repoPath } = {}) {
   const role = getBuiltinCollabRole(normalizeCollabRoleId(collabRoleId))
   const mode = accessMode === undefined ? role.defaultAccessMode : accessMode

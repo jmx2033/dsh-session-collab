@@ -599,8 +599,20 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     ...(payload.accessMode === undefined ? {} : { accessMode: text(payload.accessMode, 'accessMode', 16) }),
     ...(payload.requestId === undefined ? {} : { requestId: text(payload.requestId, 'requestId', 160) }),
   }
+  let rows
+  let row
+  let agent = hostService(ctx, 'agents')?.get(id)
+  if (!agent) {
+    rows = await summaries(ctx, signal)
+    row = rows.find(item => item.sessionId === id)
+    check(row && row.origin !== 'subagent' && row.formatStatus !== 'migration-required', '来源会话不可用。', 'source-unavailable')
+    agent = { id, session: { id, header: { id, cwd: row.cwd } } }
+  }
+  const header = agent.session?.header
+  check(agent.id === id && header && (header.id ?? id) === id && (agent.session.id ?? id) === id
+    && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
   signal?.throwIfAborted()
-  return reviews.spawn(args, { agent: { id: id } })
+  return reviews.spawn(args, { agent, signal })
 }
 
 async function createReview(ctx, service, reviews, payload, signal) {

@@ -7,6 +7,7 @@ import {
   describeTaskRole,
   getBuiltinCollabRole,
   listBuiltinCollabRoles,
+  collabRolePolicy,
   normalizeCollabRoleId,
   resolveCollabSpawnAccess,
 } from '../collab-roles.js'
@@ -39,6 +40,20 @@ test('title truncation keeps the complete prefix and respects 56 Unicode code po
   assert.ok(title.endsWith('…'))
   const exactLimit = buildCollabSessionTitle('research', 'a'.repeat(50), '', 'session-1', '')
   assert.equal([...exactLimit].length, 56)
+})
+
+test('role policies match final access for all roles without contradictory read-only text', () => {
+  for (const role of COLLAB_ROLE_IDS) {
+    const readPolicy = collabRolePolicy(role, 'read')
+    const writePolicy = collabRolePolicy(role, 'write')
+    assert.match(readPolicy, /只读/)
+    assert.doesNotMatch(readPolicy, /可写|授予 write/)
+    assert.match(writePolicy, /写|write/)
+    assert.doesNotMatch(writePolicy, /只读|不改文件/)
+    assert.match(readPolicy, /不自动 commit\/push/)
+    assert.match(writePolicy, /不自动 commit\/push/)
+  }
+  assert.match(collabRolePolicy('review', 'write'), /不递归创建审查者/)
 })
 
 test('role only supplies default access; explicit task fields decide and write needs absolute repoPath plus scopes', () => {

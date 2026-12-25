@@ -459,6 +459,26 @@ test('request id remains idempotent after restart and write delivery-unknown blo
   assert.equal(messages.get('session-independent-after-restart').length, 1)
 })
 
+test('restart does not auto-requeue a spawn read-only delivery-unknown task', async t => {
+  const { service, messages, repo, ctx, stateFile } = await setup(t, 1)
+  await service.ready
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'spawn read-only unknown', acceptance: 'do not blindly redeliver',
+    origin: 'spawn', collabRoleId: 'review', accessMode: 'read', writeScopes: [],
+  })
+  await service.store.update(created.task.id, { status: 'delivery-unknown', deliveryError: 'interrupted' })
+  const before = messages.get('session-worker')?.length || 0
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  t.after(() => restarted.dispose())
+  await restarted.ready
+  const task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.autoRecoveredAt, undefined)
+  assert.equal(messages.get('session-worker')?.length || 0, before)
+})
+
 test('restart auto-requeues a read-only delivery-unknown task and redelivers it once', async t => {
   const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
   await service.ready
@@ -1559,7 +1579,7 @@ test('spawn role metadata is persisted, visible in status, and its policy is inj
   assert.equal(status.tasks.find(row => row.id === result.taskId).collabRoleId, 'develop')
   const prompt = messages.get('session-worker')[0].content[0].text
   assert.match(prompt, /协作角色：开发（develop）/)
-  assert.match(prompt, /角色政策：只在授权范围修改代码/)
+  assert.match(prompt, /角色政策：当前任务可写：只在授权范围修改代码/)
   assert.match(prompt, /访问模式：范围内可写/)
 })
 

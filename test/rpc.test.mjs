@@ -68,6 +68,7 @@ async function setup(t, ready) {
     async getSettings() { calls.push('get'); state.settings = await loadSettings(reviewConfig); return state },
     async updateSettings(patch) { calls.push('update'); state.settings = await saveSettings(reviewConfig, patch); return state },
     async create(args, exec) { calls.push({ args, exec }); return { taskId: 'review-1', status: 'queued' } },
+    async spawn(args, exec) { calls.push({ spawnArgs: args, spawnExec: exec }); return { taskId: 'spawn-1', status: 'queued', collabRoleId: args.collabRoleId } },
     async listCreatedReviewSessionIds() { return [...createdReviewSessionIds] },
     async restoreReviewTarget(sessionId, afterRestore) {
       restoreCalls.push(sessionId)
@@ -132,6 +133,35 @@ async function setup(t, ready) {
   })).task
   return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories, sessionController }
 }
+
+test('collab/spawn validates source agent identity and calls spawn with a verified cold/live agent', async t => {
+  const { call, calls, agents, root } = await setup(t)
+  const payload = {
+    sourceSessionId: 'session-origin', collabRoleId: 'develop', task: '实现', acceptance: '测试',
+    repoPath: root, accessMode: 'write', writeScopes: ['src'], requestId: 'spawn-rpc-1',
+  }
+  for (const sourceSessionId of ['session-missing', 'session-child', 'session-migrating']) {
+    const denied = await call('collab/spawn', { ...payload, sourceSessionId, requestId: `bad-${sourceSessionId}` })
+    assert.equal(denied.ok, false)
+    assert.equal(denied.error.code, 'source-unavailable')
+  }
+  agents.set('session-origin', { id: 'not-session-origin', session: { id: 'session-origin', header: { id: 'session-origin', cwd: root } } })
+  const mismatched = await call('collab/spawn', { ...payload, requestId: 'bad-header' })
+  assert.equal(mismatched.ok, false)
+  assert.equal(mismatched.error.code, 'source-unavailable')
+  assert.equal(calls.some(row => row.spawnArgs), false)
+
+  agents.set('session-origin', { id: 'session-origin', session: { id: 'session-origin', header: { id: 'session-origin', cwd: root } } })
+  const accepted = await call('collab/spawn', payload)
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.value.taskId, 'spawn-1')
+  const spawned = calls.find(row => row.spawnArgs)
+  assert.equal(spawned.spawnArgs.collabRoleId, 'develop')
+  assert.equal(spawned.spawnArgs.accessMode, 'write')
+  assert.deepEqual(spawned.spawnArgs.writeScopes, ['src'])
+  assert.equal(spawned.spawnExec.agent.id, 'session-origin')
+  assert.deepEqual(spawned.spawnExec.agent.session.header, { id: 'session-origin', cwd: root })
+})
 
 test('registers exact routes and dispatch waits for readiness', async t => {
   let release

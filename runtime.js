@@ -4,7 +4,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ACTIVE_TASK_STATES, TaskStore, defaultStateFile } from './store.js'
 import { normalizeWriteAccess } from './write-safety.js'
-import { getBuiltinCollabRole } from './collab-roles.js'
+import { collabRolePolicy, getBuiltinCollabRole } from './collab-roles.js'
 import { withTargetSessionLease } from './archive.js'
 import { normalizeTaskArtifacts, normalizeTaskChecks } from './session-api.js'
 import { PLUGIN_VERSION } from './version.js'
@@ -310,6 +310,7 @@ export function createCollaborationService(ctx, config = {}) {
       if (!task || typeof task.id !== 'string') continue
       const completeReviewRoute = hasCompleteReviewRoute(task.review)
       const readOnlyUnknown = task.status === 'delivery-unknown' && task.autoRecoverable !== false
+        && task.origin !== 'spawn'
         && (task.accessMode === 'read' || (task.accessMode === undefined && completeReviewRoute))
       const preDeliveryFailure = task.status === 'failed' && (task.failureStage === 'resume' || task.failureStage === 'write-safety') && task.autoRecoverable !== false
       if (!readOnlyUnknown && !preDeliveryFailure) continue
@@ -446,7 +447,7 @@ export function createCollaborationService(ctx, config = {}) {
     if (task.collabRoleId) {
       try {
         const role = getBuiltinCollabRole(task.collabRoleId)
-        roleLines = [`协作角色：${role.label}（${role.id}）`, `角色政策：${role.policy}`]
+        roleLines = [`协作角色：${role.label}（${role.id}）`, `角色政策：${collabRolePolicy(role.id, task.accessMode === 'write' ? 'write' : 'read')}`]
       } catch {}
     }
     return [
