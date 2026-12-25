@@ -653,6 +653,14 @@ test('explicit review model with only lower reasoning efforts uses its highest s
   assert.equal(receipt.review.fallbackReason, '')
 })
 
+test('settings filter malformed model rows from the host catalog', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  f.llm.listModels = async () => [null, 'bad', { id: 'good', name: 'Good' }, { id: '' }, { id: 7 }]
+  const data = await f.createService().getSettings()
+  assert.deepEqual(data.providers[0].models, [{ id: 'good', name: 'Good' }])
+})
+
 test('settings load degrades when the host provider catalog read fails', async t => {
   const f = await fixture()
   t.after(f.dispose)

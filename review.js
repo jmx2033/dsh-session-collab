@@ -201,10 +201,14 @@ async function providerCatalog(ctx) {
       const models = await withTimeout(llm.listModels(provider.id), PROVIDER_CATALOG_CALL_TIMEOUT_MS, `llm.listModels(${provider.id})`)
       return {
         ...provider,
-        models: (Array.isArray(models) ? models : []).map(model => ({ id: model?.id, name: model?.name })),
+        models: (Array.isArray(models) ? models : [])
+          .filter(model => model && typeof model.id === 'string' && model.id)
+          .map(model => ({ id: model.id, name: typeof model.name === 'string' && model.name ? model.name : model.id })),
       }
     } catch (error) {
-      return { ...provider, models: [], modelError: error instanceof Error ? error.message : String(error) }
+      const reason = error instanceof Error ? error.message : String(error)
+      ctx.logger?.warn?.(`session-collab: llm.listModels(${provider.id}) failed: ${reason}`)
+      return { ...provider, models: [], modelError: reason }
     }
   }))
 }
@@ -319,7 +323,8 @@ async function availablePresets(ctx) {
         name: typeof row.name === 'string' && row.name ? row.name : row.id,
         description: typeof row.description === 'string' ? row.description : '',
       }))
-  } catch {
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: agentPresets.list failed: ${error instanceof Error ? error.message : String(error)}`)
     return []
   }
 }
