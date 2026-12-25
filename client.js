@@ -476,7 +476,7 @@ window.__ModuleLoader__.load({
       })[task.notificationStatus] || '尚未记录'
       return h('aside', { className: 'ty-inspector', 'aria-label': '参与会话与操作' },
         h('section', null, h('h3', null, '参与会话'), participants.map(row => h('div', { key: row.sessionId, className: 'ty-person' },
-          h('span', { className: 'ty-avatar', 'aria-hidden': true }, row.role === 'requester' ? '委' : '审'),
+          h('span', { className: 'ty-avatar', 'aria-hidden': true }, row.role === 'requester' ? '委' : row.role === 'collaborator' ? '协' : '审'),
           h('div', { className: 'ty-person-info' }, h('span', { className: 'ty-person-name' }, sessionName(sessions, row.sessionId)), h('span', { className: 'ty-person-role' }, ({ requester: '发起会话', reviewer: '审查会话', collaborator: '协作会话', editor: '修改会话' }[row.role] || '参与会话'), row.sessionId === sessionId ? ' · 当前' : '', row.status ? ` · ${statusOf(row.status)[0]}` : '')),
           navigate && h(Button, { 'aria-label': `打开${sessionName(sessions, row.sessionId)}`, onClick: () => navigate(row.sessionId) }, '打开')))),
         h('section', null, h('h3', null, '工作区与状态'), h('dl', { className: 'ty-facts' },

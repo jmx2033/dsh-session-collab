@@ -279,6 +279,38 @@ test('create collaboration rejects write without repoPath/scopes and retains pen
   sessionStore.clear()
 })
 
+test('pending collaboration request restores role/access/scopes and retries with the same key', async () => {
+  sessionStore.clear()
+  const original = {
+    origin: 'spawn', sourceSessionId: 'session-author', collabRoleId: 'develop',
+    task: '恢复写协作', acceptance: '保留范围和键', repoPath: 'D:\\repo', accessMode: 'write',
+    writeScopes: ['src', 'docs'], requestId: 'collab-pending-key',
+  }
+  sessionStore.set('session-collab-pending-collaboration', JSON.stringify(original))
+  storageControl.failure = true
+  const calls = []
+  let completed = 0
+  const api = { spawn: async payload => { calls.push(plain(payload)); return { taskId: 'spawn-restored', status: 'queued', targetSessionId: 'session-new' } } }
+  const props = { api, sessionId: 'session-author', onClose() {}, onCreated() { completed++ } }
+  const blocked = component(ui.CreateCollaboration, props)
+  assert.match(text(blocked), /无法读取当前标签页的待核查协作请求/)
+  assert.equal(calls.length, 0)
+  storageControl.failure = false
+  const reread = find(blocked, node => typeof node.props?.onClick === 'function' && text(node).includes('重读待核查请求'))
+  assert.ok(reread)
+  reread.props.onClick()
+  const restored = component(ui.CreateCollaboration, props, stateValues)
+  assert.match(text(restored), /恢复写协作/)
+  assert.match(text(restored), /保留范围和键/)
+  assert.match(text(restored), /角色：开发（develop）；访问模式：可写；写入范围：src、docs/)
+  assert.match(text(restored), /使用原请求键重试核查/)
+  await find(restored, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(calls, [original])
+  assert.equal(completed, 1)
+  assert.equal(sessionStore.has('session-collab-pending-collaboration'), false)
+  sessionStore.clear()
+})
+
 test('review fails closed when pending session storage cannot be read or is corrupt', async () => {
   sessionStore.clear()
   const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }
