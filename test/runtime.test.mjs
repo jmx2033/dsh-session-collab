@@ -1544,6 +1544,43 @@ test('write task prompt states the write scope and omits the read-only declarati
   assert.doesNotMatch(prompt, /只读委派|不得修改文件/)
 })
 
+test('spawn role metadata is persisted, visible in status, and its policy is injected in task prompt', async (t) => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const result = await service.tools.delegate({ ...delegateArgs(repo, 'spawn develop role'), accessMode: 'write', writeScopes: ['src'] }, requesterExec, undefined, {
+    metadata: { origin: 'spawn', collabRoleId: 'develop', roleLabel: '开发', titlePrefix: '同砚·开发：' },
+  })
+  assert.equal(result.status, 'dispatched')
+  const task = await service.getTask(result.taskId)
+  assert.equal(task.origin, 'spawn')
+  assert.equal(task.collabRoleId, 'develop')
+  assert.equal(task.roleLabel, '开发')
+  assert.equal(task.titlePrefix, '同砚·开发：')
+  const status = await service.tools.status({}, requesterExec)
+  assert.equal(status.tasks.find(row => row.id === result.taskId).collabRoleId, 'develop')
+  const prompt = messages.get('session-worker')[0].content[0].text
+  assert.match(prompt, /协作角色：开发（develop）/)
+  assert.match(prompt, /角色政策：只在授权范围修改代码/)
+  assert.match(prompt, /访问模式：范围内可写/)
+})
+
+test('startup recovery refuses archived spawn write targets', async t => {
+  const { service, ctx, stateFile, repo, archivedSessionIds } = await setup(t)
+  const created = await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'archived spawn write needs no automatic restore', acceptance: 'do not restore write target',
+    origin: 'spawn', collabRoleId: 'develop', accessMode: 'write', writeScopes: ['src'],
+  })
+  await service.store.update(created.task.id, { status: 'delivery-unknown', deliveryError: 'interrupted' })
+  archivedSessionIds.push('session-worker')
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  t.after(() => restarted.dispose())
+  await restarted.ready
+  const task = await restarted.getTask(created.task.id)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.notEqual(task.autoRecoverable, true)
+})
+
 test('late result from the assigned reviewer is kept as an annotation on a cancelled task', async (t) => {
   const { service, repo, requesterExec, targetExec } = await setup(t)
   const { taskId } = await service.tools.delegate(delegateArgs(repo, 'review'), requesterExec)
