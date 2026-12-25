@@ -265,6 +265,7 @@ const SNAPSHOT_TASK_TEXT_LIMITS = {
   collabRoleId: 128,
   roleLabel: 64,
   titlePrefix: 64,
+  agentPresetId: 128,
   status: 64,
   phase: 64,
   createdAt: 64,
@@ -419,7 +420,7 @@ function projectEvent(event, state) {
 
 function fitSnapshotTask(item, state, maxChars) {
   const textFields = [
-    [item, 'task'], [item, 'acceptance'], [item, 'repoPath'], [item, 'roleLabel'], [item, 'titlePrefix'], [item, 'deliveryError'], [item, 'notificationError'],
+    [item, 'task'], [item, 'acceptance'], [item, 'repoPath'], [item, 'roleLabel'], [item, 'titlePrefix'], [item, 'agentPresetId'], [item, 'deliveryError'], [item, 'notificationError'],
     [item.result, 'summary'],
     [item.review, 'workspace'], [item.review, 'workspaceReason'], [item.review, 'provider'], [item.review, 'model'],
     [item.review, 'reasoningEffort'], [item.review, 'fallbackProvider'], [item.review, 'fallbackModel'],

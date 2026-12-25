@@ -855,7 +855,7 @@ export function createCollaborationService(ctx, config = {}) {
     const acceptance = text(args?.acceptance, 'acceptance')
     const requestId = text(args?.requestId ?? '', 'requestId', { required: false, max: 160 })
     const taskMetadata = {}
-    for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix']) {
+    for (const key of ['origin', 'collabRoleId', 'roleLabel', 'titlePrefix', 'agentPresetId']) {
       if (typeof options?.metadata?.[key] === 'string' && options.metadata[key]) taskMetadata[key] = options.metadata[key]
     }
     const created = await (async () => {
@@ -920,6 +920,7 @@ export function createCollaborationService(ctx, config = {}) {
         ...(task.collabRoleId && { collabRoleId: task.collabRoleId }),
         ...(task.roleLabel && { roleLabel: task.roleLabel }),
         ...(task.titlePrefix && { titlePrefix: task.titlePrefix }),
+        ...(task.agentPresetId && { agentPresetId: task.agentPresetId }),
         task: task.task,
         ...(task.phase && { phase: task.phase }),
         events: task.events || [],

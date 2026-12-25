@@ -572,10 +572,12 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     const effectivePreset = await resolveReviewPreset(ctx, record.preset || role.defaultAgentPreset)
     if (record.preset !== effectivePreset) {
       record.preset = effectivePreset
+      record.agentPresetId = effectivePreset
       await updateReviewState(config, next => {
         const stored = requestRecord(next, requesterId, requestId)
         if (!stored) return false
         stored.preset = effectivePreset
+        stored.agentPresetId = effectivePreset
         return true
       })
     }
@@ -642,6 +644,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         collabRoleId: role.id,
         roleLabel: role.label,
         titlePrefix: role.titlePrefix,
+        agentPresetId: effectivePreset,
       },
     })
     if (!receipt || typeof receipt.taskId !== 'string' || typeof receipt.status !== 'string') {
@@ -914,6 +917,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           writeScopes: access.writeScopes,
           sessionTitle,
           preset: effectivePreset,
+          agentPresetId: effectivePreset,
           status: 'creating',
           createdAt: new Date().toISOString(),
         }

@@ -1567,7 +1567,7 @@ test('write task prompt states the write scope and omits the read-only declarati
 test('spawn role metadata is persisted, visible in status, and its policy is injected in task prompt', async (t) => {
   const { service, repo, requesterExec, messages } = await setup(t)
   const result = await service.tools.delegate({ ...delegateArgs(repo, 'spawn develop role'), accessMode: 'write', writeScopes: ['src'] }, requesterExec, undefined, {
-    metadata: { origin: 'spawn', collabRoleId: 'develop', roleLabel: '开发', titlePrefix: '同砚·开发：' },
+    metadata: { origin: 'spawn', collabRoleId: 'develop', roleLabel: '开发', titlePrefix: '同砚·开发：', agentPresetId: 'dsh-stack' },
   })
   assert.equal(result.status, 'dispatched')
   const task = await service.getTask(result.taskId)
@@ -1575,8 +1575,10 @@ test('spawn role metadata is persisted, visible in status, and its policy is inj
   assert.equal(task.collabRoleId, 'develop')
   assert.equal(task.roleLabel, '开发')
   assert.equal(task.titlePrefix, '同砚·开发：')
+  assert.equal(task.agentPresetId, 'dsh-stack')
   const status = await service.tools.status({}, requesterExec)
   assert.equal(status.tasks.find(row => row.id === result.taskId).collabRoleId, 'develop')
+  assert.equal(status.tasks.find(row => row.id === result.taskId).agentPresetId, 'dsh-stack')
   const prompt = messages.get('session-worker')[0].content[0].text
   assert.match(prompt, /协作角色：开发（develop）/)
   assert.match(prompt, /角色政策：当前任务可写：只在授权范围修改代码/)

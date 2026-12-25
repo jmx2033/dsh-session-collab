@@ -185,6 +185,7 @@ test('collab_spawn develop creates a scoped write task with role metadata and id
   assert.equal(f.delegateCalls[0].review, undefined)
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
   assert.equal(f.delegateCalls[0].options.metadata.collabRoleId, 'develop')
+  assert.equal(f.delegateCalls[0].options.metadata.agentPresetId, 'dsh-stack')
   assert.equal(f.titles.get(first.targetSessionId || f.delegateCalls[0].args.targetSessionId), '同砚·开发：实现新入口')
 
   const duplicate = await reviews.spawn(args, f.exec)
@@ -295,6 +296,19 @@ test('spawn duplicate restores archived read targets but never auto-restores wri
   await reviews.spawn(writeArgs, f.exec)
   await reviews.spawn(writeArgs, f.exec)
   assert.deepEqual(restored, [])
+})
+
+test('concurrent spawn calls with the same requestId create one session and one delegation', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const args = { collabRoleId: 'research', sourceSessionId: f.exec.agent.id, task: '并发同键', acceptance: '只创建一个', repoPath: f.repository, requestId: 'spawn-concurrent-1' }
+  const [first, second] = await Promise.all([reviews.spawn(args, f.exec), reviews.spawn(args, f.exec)])
+  assert.equal(first.taskId, 'task-1')
+  assert.equal(second.taskId, 'task-1')
+  assert.equal(f.delegateCalls.length, 1)
+  assert.equal(f.createCount, 1)
+  assert.equal([first.duplicateRequest, second.duplicateRequest].filter(Boolean).length, 1)
 })
 
 test('review session title falls back to repo name for prompt-like source titles', async t => {
