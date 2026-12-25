@@ -73,11 +73,14 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
   await scopedFiber.await()
   const scope = createScope(scopedFiber.ctx, agent)
   agent.ctx = scope.ctx
+  const registeredTools = new Map()
   for (const name of ['read', 'read_image', 'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate', 'collab_status', 'collab_progress', 'collab_finish', 'working_directory', 'todo_write']) {
-    root.tools.register(hostTool(name, async args => {
+    const tool = hostTool(name, async args => {
       calls.push({ name, args })
       return onCall ? onCall({ name, args }) : { ok: true }
-    }))
+    })
+    registeredTools.set(name, tool)
+    root.tools.register(tool)
   }
   const dispose = typeof writeSafety?.installWriteSafetyGuard === 'function'
     ? await writeSafety.installWriteSafetyGuard(root, { listTasks: async () => {
@@ -85,7 +88,10 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
       return tasks
     } })
     : undefined
-  const pipeline = new ToolExecutionPipeline(root)
+  const pipeline = new ToolExecutionPipeline(root, {
+    get: name => registeredTools.get(name),
+    reject: () => undefined,
+  })
   t.after(async () => {
     await dispose?.()
     await scope.dispose()

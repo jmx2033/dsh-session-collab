@@ -29,15 +29,31 @@ const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_
 async function fixture(t) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'session-collab-autonomy-'))
   const root = new host.Context()
+  root.provide('sessionProjections', { async register() { return () => {} } })
   await root.plugin(host.SystemPrompt, {})
   await root.plugin(host.ToolsService, {})
-  root.tools.setExecutor({ describe: schemas => ({ schemas }) })
+  let disposeRoot
+  if (typeof root.tools.setRoot === 'function') {
+    let included
+    disposeRoot = root.tools.setRoot({
+      register() { throw new Error('test root registry only includes ToolsService registrations') },
+      include(source) {
+        included = source
+        return () => { if (included === source) included = undefined }
+      },
+      get(name, scope) { return included?.get(name, scope) },
+      getAll(scope) { return included?.getAll(scope) ?? [] },
+    })
+  } else {
+    root.tools.setExecutor({ describe: schemas => ({ schemas }) })
+  }
   root.provide('connection', { fetch: { register() { return () => {} } } })
   const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp } })
   await fiber.await()
   await new Promise(resolve => setImmediate(resolve))
   await fiber.await()
   t.after(async () => {
+    disposeRoot?.()
     await root.fiber.dispose()
     while (root.fiber.inertia) await root.fiber.inertia
     await rm(temp, { recursive: true, force: true })
@@ -49,9 +65,12 @@ async function fixture(t) {
     let scoped
     const fiber = scope.ctx.inject(['systemPrompt', 'tools'], context => { scoped = context })
     await fiber.await()
-    const toolSet = await scoped.tools.resolve({ agent, signal: new AbortController().signal })
-    t.after(() => toolSet.dispose())
-    return { agent, scope, scoped, context: { agent, scope: agent, toolSet } }
+    let toolSet
+    if (typeof scoped.tools.resolve === 'function') {
+      toolSet = await scoped.tools.resolve({ agent, signal: new AbortController().signal })
+      t.after(() => toolSet.dispose())
+    }
+    return { agent, scope, scoped, context: { agent, scope: agent, ...(toolSet ? { toolSet } : {}) } }
   }
   return { root, fiber, source }
 }
