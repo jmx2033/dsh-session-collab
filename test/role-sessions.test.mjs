@@ -188,6 +188,15 @@ test('display metadata titles only new role sessions without entering snapshot o
   assert.equal(Object.hasOwn(plain, 'display'), false)
   await assert.rejects(f.roleSessions.ensure({ roleId: 'bad', config, display: { roleLabel: 'bad\nlabel' } }), /display\.roleLabel/)
   assert.ok(describeSessionApi().roleSessions.displayMetadata.fields.includes('roleLabel'))
+
+  const adopted = 'session-existing-adopted'
+  f.seedSession(adopted, { preset: 'dsh-stack', cwd: f.repo })
+  const adoptedReceipt = await f.roleSessions.ensure({
+    roleId: 'adopted', config, sessionId: adopted, display: { roleLabel: '采用' },
+  })
+  assert.equal(adoptedReceipt.sessionId, adopted)
+  assert.equal(adoptedReceipt.sessionStarted, false)
+  assert.equal(renames.length, 1)
 })
 
 test('ensure is idempotent, concurrent-safe and follows versioned reuse vs structural rollover policy', async (t) => {
