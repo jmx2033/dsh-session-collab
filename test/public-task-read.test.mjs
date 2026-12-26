@@ -33,6 +33,10 @@ test('public task read returns safe role/access metadata and final structured ar
   assert.equal(Object.hasOwn(snapshot, 'review'), false)
   assert.equal(publicTaskSnapshot(null), null)
   assert.equal(publicTaskSnapshot({}), null)
+  assert.throws(() => publicTaskSnapshot({ ...task, task: { injected: true } }), /stored task task is invalid/)
+  assert.throws(() => publicTaskSnapshot({ ...task, acceptance: ['x'] }), /stored task acceptance is invalid/)
+  assert.throws(() => publicTaskSnapshot({ ...task, status: '' }), /stored task status is invalid/)
+  assert.throws(() => publicTaskSnapshot({ ...task, task: 'x'.repeat(30001) }), /stored task task is invalid/)
 })
 
 test('describeSessionApi advertises versioned tasks.get separately from global taskEvents replay', () => {

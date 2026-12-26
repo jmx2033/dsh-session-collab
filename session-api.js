@@ -217,6 +217,12 @@ export function normalizeTaskChecks(value) {
 
 export function publicTaskSnapshot(task) {
   if (!task || typeof task !== 'object' || Array.isArray(task) || typeof task.id !== 'string' || !task.id) return null
+  const requiredFields = { status: 64, requesterId: 256, targetSessionId: 256, task: 30000, acceptance: 4000, repoPath: 4096 }
+  for (const [field, max] of Object.entries(requiredFields)) {
+    if (typeof task[field] !== 'string' || !task[field].trim() || task[field].length > max) {
+      throw new TypeError(`stored task ${field} is invalid`)
+    }
+  }
   const access = normalizeAccessControl(task.accessMode, task.writeScopes)
   let result
   if (task.result && typeof task.result === 'object' && !Array.isArray(task.result)) {
