@@ -133,21 +133,25 @@ test('legacy collab_delegate rejects subagent and unverifiable targets before cr
     session: {
       id,
       ...(id === 'session-child' ? { origin: 'subagent' } : {}),
-      ...(id === 'session-side' ? { origin: 'side' } : {}),
-      ...(id === 'session-rewind' ? { origin: 'rewind' } : {}),
       ...(id === 'session-deep' ? { delegationDepth: 2 } : {}),
-      ...(id === 'session-parent' ? { parentSession: 'session-source' } : {}),
+      ...(id === 'session-fork' ? { parentSession: 'session-source' } : {}),
     },
     events: [],
   })
-  for (const target of ['session-child', 'session-side', 'session-rewind', 'session-deep', 'session-parent']) {
+  for (const target of ['session-child', 'session-deep']) {
     await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, `rejected ${target}`), targetSessionId: target }, f.requesterExec), /primary session/)
   }
+  f.live.set('session-fork', { id: 'session-fork', ctx: { tools: { guard() { return () => {} } } }, followup() {} })
+  const forkReceipt = await f.service.tools.delegate({ ...delegateArgs(f.repo, 'ordinary fork target'), targetSessionId: 'session-fork' }, f.requesterExec)
+  assert.ok(forkReceipt.taskId)
+  assert.notEqual(forkReceipt.status, 'failed')
   f.query.readSession = async () => { throw new Error('not persisted') }
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'cold unknown'), targetSessionId: 'session-cold' }, f.requesterExec), /cannot be verified/)
   f.query.readSession = async () => ({ session: {}, events: [] })
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'headerless'), targetSessionId: 'session-headerless' }, f.requesterExec), /missing session header/)
-  assert.equal((await f.service.store.list()).length, 0)
+  const forkTasks = await f.service.store.list()
+  assert.equal(forkTasks.length, 1)
+  assert.equal(forkTasks[0].targetSessionId, 'session-fork')
 })
 
 test('same-target tasks are dispatched one at a time and completion wakes the requester', async (t) => {
