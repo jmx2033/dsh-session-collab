@@ -504,6 +504,7 @@ window.__ModuleLoader__.load({
         async function refresh() {
           try {
             const data = await loadSnapshot(api, sessionId, !hasData ? partial => {
+              hasData = true
               if (alive) setState({ data: partial, error: '', loading: false })
             } : undefined)
             hasData = true

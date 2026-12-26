@@ -83,7 +83,24 @@ function targetedSummaryRow(ctx, sessionId, projection) {
   }
 }
 
-function withSummaryTimeout(promise, timeoutMs = 1500) {
+const SUMMARY_PROJECTION_TIMEOUT_MS = 800
+const SUMMARY_PREFETCH_WAIT_MS = 700
+const SUMMARY_CONCURRENCY = 16
+const SUMMARY_CACHE_TTL_MS = 15_000
+const snapshotSummaryCaches = new WeakMap()
+
+function snapshotSummaryCache(controller) {
+  if (!controller || typeof controller.projections !== 'function') return new Map()
+  const now = Date.now()
+  let entry = snapshotSummaryCaches.get(controller)
+  if (!entry || entry.expiresAt <= now) {
+    entry = { expiresAt: now + SUMMARY_CACHE_TTL_MS, rows: new Map() }
+    snapshotSummaryCaches.set(controller, entry)
+  }
+  return entry.rows
+}
+
+function withSummaryTimeout(promise, timeoutMs = SUMMARY_PROJECTION_TIMEOUT_MS) {
   let timer
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`session projection timed out after ${timeoutMs}ms`)), timeoutMs)
@@ -98,7 +115,7 @@ async function targetedSummaries(ctx, signal, sessionIds, loadLegacyItems) {
   if (!controller || ids.length === 0) return new Map()
   if (typeof controller.projections === 'function') {
     const rows = new Map()
-    const concurrency = Math.min(8, ids.length)
+    const concurrency = Math.min(SUMMARY_CONCURRENCY, ids.length)
     let next = 0
     const workers = Array.from({ length: concurrency }, async () => {
       while (true) {
@@ -517,7 +534,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     rows.push(item)
     return true
   }
-  const summaryCache = new Map()
+  const summaryCache = snapshotSummaryCache(hostService(ctx, 'sessionController'))
   let legacyListPromise
   const loadLegacyItems = () => {
     if (!legacyListPromise) {
@@ -554,7 +571,17 @@ async function snapshot(ctx, service, reviews, payload, signal) {
       }
     }
   }
-  if (prefetchIds.length) await loadSummaries(prefetchIds)
+  if (prefetchIds.length) {
+    let timer
+    await Promise.race([
+      loadSummaries(prefetchIds).catch(() => {}),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, SUMMARY_PREFETCH_WAIT_MS)
+        timer.unref?.()
+      }),
+    ]).finally(() => clearTimeout(timer))
+    for (const id of prefetchIds) if (!summaryCache.has(id)) summaryCache.set(id, null)
+  }
   for (; cursor < candidates.length && result.tasks.length < 100; cursor++) {
     const task = candidates[cursor]
     const state = { clipped: false }
