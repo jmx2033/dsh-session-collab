@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -216,18 +216,26 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [form, setForm] = useState(emptyRoleForm)
       const [editingId, setEditingId] = useState('')
+      const [roleDefaults, setRoleDefaults] = useState({})
       const ref = useRef(null)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
+      async function loadRoleState() {
+        const [value, settingsValue] = await Promise.all([
+          api.listCollabRoles(),
+          typeof api.getSettings === 'function' ? api.getSettings().catch(() => ({ settings: {} })) : Promise.resolve({ settings: {} }),
+        ])
+        return { roles: value.roles || [], defaults: settingsValue?.settings?.roleDefaultAccessModes || {} }
+      }
       function loadRoles() {
         setLoading(true); setError('')
-        api.listCollabRoles().then(value => { setRoles(value.roles || []); setLoading(false) })
+        loadRoleState().then(state => { setRoles(state.roles); setRoleDefaults(state.defaults); setLoading(false) })
           .catch(err => { setError(err?.message || '无法读取角色列表。'); setLoading(false) })
       }
       useEffect(() => {
         let alive = true
-        api.listCollabRoles().then(value => { if (alive) { setRoles(value.roles || []); setLoading(false) } })
+        loadRoleState().then(state => { if (alive) { setRoles(state.roles); setRoleDefaults(state.defaults); setLoading(false) } })
           .catch(err => { if (alive) { setError(err?.message || '无法读取角色列表。'); setLoading(false) } })
         return () => { alive = false }
       }, [api])
@@ -256,15 +264,28 @@ window.__ModuleLoader__.load({
         } catch (err) { setError(err?.message || '角色未删除，请核对字段。') }
         setBusy(false)
       }
+      async function saveRoleDefault(roleId, mode) {
+        if (busy) return
+        setBusy(true); setError('')
+        try {
+          const next = { ...roleDefaults, [roleId]: mode }
+          const value = await api.updateSettings({ roleDefaultAccessModes: next })
+          const saved = value?.settings?.roleDefaultAccessModes || next
+          setRoleDefaults(saved)
+          setRoles(old => old.map(role => role.id === roleId ? { ...role, defaultAccessMode: saved[roleId] || mode } : role))
+        } catch (err) { setError(err?.message || '角色默认访问未保存，请核对字段。') }
+        setBusy(false)
+      }
       const customRoles = roles.filter(role => role.custom || /^custom\./.test(role.id))
       return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-roles-title' },
         h('h3', { id: 'ty-collab-roles-title' }, editingId ? '编辑自定义角色' : '协作角色管理'),
-        h('p', null, '内置角色只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
+        h('p', null, '内置角色的默认访问模式可调，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
         h('div', { className: 'ty-form' },
           error && h('p', { className: 'ty-form-error', role: 'alert' }, error, !loading && h(Button, { disabled: busy, onClick: loadRoles }, '重试读取角色')),
           loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts' },
             roles.map(role => h(React.Fragment, { key: role.id },
               h('dt', null, `${role.label || role.id}（${role.id}）`), h('dd', null, `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${role.modelRoute ? ` · 路由 ${role.modelRoute.provider}/${role.modelRoute.model}` : ''}`,
+                role.builtin && h(React.Fragment, null, ' ', h('label', null, '默认访问 ', h('select', { 'aria-label': `${role.id} 默认访问`, 'data-role-default': role.id, value: roleDefaults[role.id] || role.defaultAccessMode || 'read', disabled: busy, onChange: event => saveRoleDefault(role.id, event.target.value) }, h('option', { value: 'read' }, 'read（默认只读）'), h('option', { value: 'write' }, 'write（默认写，仍需显式范围）')))),
                 !role.builtin && h(React.Fragment, null, ' ', h(Button, { disabled: busy, onClick: () => editRole(role) }, '编辑'), ' ', h(Button, { disabled: busy, className: 'ty-button-danger', onClick: () => { removeRole(role) } }, '软删除'))))))),
         h('form', { className: 'ty-form', onSubmit: save },
           h('h4', null, editingId ? `编辑 ${editingId}` : '新增/更新自定义角色'),
@@ -358,8 +379,17 @@ window.__ModuleLoader__.load({
       }
       if (!Array.isArray(settings.pinnedCollaborations) || settings.pinnedCollaborations.some(key => typeof key !== 'string' || !key.trim())) throw new Error('固定协作列表无效，请重新读取设置。')
       if (typeof settings.reviewPreset !== 'string' || !settings.reviewPreset.trim()) throw new Error('请选择审查预设。')
+      if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) throw new Error('请选择同砚发起对话默认权限。')
+      const rawDefaults = settings.roleDefaultAccessModes ?? {}
+      if (!rawDefaults || typeof rawDefaults !== 'object' || Array.isArray(rawDefaults)) throw new Error('角色默认访问配置无效。')
+      const roleDefaultAccessModes = {}
+      for (const [roleId, mode] of Object.entries(rawDefaults)) {
+        if (!COLLAB_ROLE_OPTIONS.some(row => row.id === roleId)) throw new Error(`未知角色的默认访问配置：${roleId}`)
+        if (mode !== 'read' && mode !== 'write') throw new Error(`角色 ${roleId} 的默认访问须为 read 或 write。`)
+        roleDefaultAccessModes[roleId] = mode
+      }
       const routePool = routePoolPatch(settings.routePool)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), defaultView: settings.defaultView, ...booleans, ...numbers }
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -1294,6 +1324,9 @@ window.__ModuleLoader__.load({
             h('p', { className: 'ty-note' }, '开启后新建或再次获取的审查会话使用 danger-full-access（完全文件访问、无需审批）；关闭则使用 workspace-write。'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewSubagents', checked: draft.reviewSubagents, disabled: busy, onChange: event => update('reviewSubagents', event.target.checked) }), '审查会话启用子代理'),
             h('p', { className: 'ty-note' }, '开启后自动打开 DSH 的“启用智能体团队协作”，审查者可使用子代理协助；关闭时审查会话不启用团队协作。')),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '同砚发起会话默认权限'),
+            h('label', null, '新建协作/角色会话权限', h('select', { name: 'spawnPermissionPreset', value: draft.spawnPermissionPreset, disabled: busy, onChange: event => update('spawnPermissionPreset', event.target.value) }, h('option', { value: 'danger-full-access' }, '完全权限（danger-full-access，无需审批）'), h('option', { value: 'workspace-write' }, '工作区写入（workspace-write）'))),
+            h('p', { className: 'ty-note' }, '默认完全权限，避免每个新会话逐次手动审批；任务最终读写范围仍由同砚写入守卫与 accessMode/writeScopes 执行。可在“角色管理”里分别调整每个内置角色的默认读/写。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),

@@ -210,13 +210,28 @@ test('collab_spawn review uses new defaults and never applies legacy review perm
   assert.equal(f.delegateCalls[0].review, undefined)
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
   assert.equal(f.titles.get(receipt.targetSessionId || f.delegateCalls[0].args.targetSessionId), '同砚·审查：审查新入口')
-  assert.deepEqual(f.permissionCalls, [])
+  assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access'])
   assert.deepEqual(f.teamModeCalls, [])
 
   const second = await reviews.spawn({ ...args, requestId: 'spawn-review-write', accessMode: 'write', writeScopes: ['src'] }, f.exec)
   assert.equal(second.accessMode, 'write')
   assert.deepEqual(f.delegateCalls.at(-1).args.writeScopes, ['src'])
-  assert.deepEqual(f.permissionCalls, [])
+  assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access', 'danger-full-access'])
+})
+
+test('spawn permission and built-in default access follow configurable settings', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  await reviews.updateSettings({ spawnPermissionPreset: 'workspace-write', roleDefaultAccessModes: { review: 'write' } })
+  const receipt = await reviews.spawn({
+    collabRoleId: 'review', task: '可调默认权限', acceptance: '按设置', repoPath: f.repository, writeScopes: ['src'], requestId: 'settings-defaults',
+  }, f.exec)
+  assert.equal(receipt.accessMode, 'write')
+  assert.deepEqual(f.delegateCalls[0].args.writeScopes, ['src'])
+  assert.equal(f.ctx.get('permissionPresets').current(f.sessionMap.get(receipt.targetSessionId).session), 'workspace-write')
+  await assert.rejects(reviews.updateSettings({ roleDefaultAccessModes: { unknown: 'write' } }), /unknown role/)
+  await assert.rejects(reviews.updateSettings({ spawnPermissionPreset: 'invalid' }), /spawnPermissionPreset/)
 })
 
 test('legacy review and spawn(review) share the same read request identity without upgrading', async t => {
@@ -251,7 +266,7 @@ test('legacy create resumes an unfinished spawn(review) reservation using the sp
   assert.equal(f.delegateCalls.length, 1)
   assert.equal(f.delegateCalls[0].review, undefined)
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
-  assert.deepEqual(f.permissionCalls, [])
+  assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access'])
   assert.deepEqual(f.teamModeCalls, [])
   assert.equal(f.createCount, 1)
 })

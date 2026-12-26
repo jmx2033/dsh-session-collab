@@ -499,7 +499,7 @@ test('role manager parses model routes and saves a custom role through the role 
     routePool: [{ provider: 'xingchiapi-me', model: 'gpt-6.1-sol', reasoningEffort: 'high' }],
   })
   assert.deepEqual(calls[0].rules, ['不自动 commit', '不编造'])
-  assert.match(text(dialog), /内置角色只读/)
+  assert.match(text(dialog), /默认访问模式可调/)
 })
 
 test('role management helper rejects partially specified routes and validates custom role IDs', () => {

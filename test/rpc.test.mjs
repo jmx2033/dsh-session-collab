@@ -183,6 +183,19 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
   assert.deepEqual(spawned.spawnExec.agent.session.header, { id: 'session-origin', cwd: root })
 })
 
+test('role default access settings drive role list and spawn prevalidation', async t => {
+  const { call } = await setup(t)
+  const saved = await call('settings/update', { patch: { roleDefaultAccessModes: { review: 'write' }, spawnPermissionPreset: 'workspace-write' } })
+  assert.equal(saved.ok, true)
+  const listed = await call('collab/roles/list', {})
+  assert.equal(listed.value.roles.find(role => role.id === 'review').defaultAccessMode, 'write')
+  const missingScope = await call('collab/spawn', {
+    sourceSessionId: source, collabRoleId: 'review', task: '需要写范围', acceptance: '按默认写校验',
+  })
+  assert.equal(missingScope.ok, false)
+  assert.equal(missingScope.error.code, 'invalid-input')
+})
+
 test('collab role management RPC lists builtins, saves custom roles, deletes, and rejects unknown fields', async t => {
   const { call } = await setup(t)
   const initial = await call('collab/roles/list', {})

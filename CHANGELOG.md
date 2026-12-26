@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.5.1] - 2026-12-26
+
+- 新增“同砚发起会话默认权限”设置 `spawnPermissionPreset`：默认 `danger-full-access`（完全权限、无需逐会话审批），可在设置页切换为 `workspace-write`；新建或恢复 spawn 协作角色会话时应用，任务 `accessMode/writeScopes` 守卫仍决定实际读写范围。
+- 新增内置角色默认读写覆盖 `roleDefaultAccessModes`：`review / develop / research / verify / docs` 可在“角色管理”中分别切换默认 read/write，自定义角色继续在角色表单配置；角色列表、spawn 预校验与实际 spawn 使用同一有效默认值，任务显式权限优先，write 仍需显式合法 `repoPath + writeScopes`。
+- 首屏加载优化：snapshot 使用只读快设置（不再探测完整模型目录）、`listReadOnly` 避免深拷贝全量任务、参与者摘要 16 并发且单投影 800ms 超时、预取最多等 700ms 并带 15s 跨请求缓存；客户端第一页到达即渲染，后续页失败不重复发布中间页，错误文案区分部分加载。快照对畸形/`null` participants 行容错。
+- 实测：`npm test` 415/415、`node test/ui-acceptance.mjs` 138/138（含设置页默认权限与角色管理默认读写保存）、双宿主 Host HTTP 合同通过；真实任务数据基准见发布说明。React 19.3.1 桥此前为 135/135，本版未重跑该桥。
+
 ## [1.5.0] - 2026-12-26
 
 - 完成同砚侧 v1.5 经纬对接公开合同：新增 `sessionApi.tasks.get({ taskId })`（`TASK_READ_API_VERSION = 1`），提供版本化、只读安全投影的最终任务读取，含 `summary/changedFiles/openIssues/artifacts/checks` 明细，不返回 `rolePolicy`、内部事件或审查字段；任务不存在返回 `null`。

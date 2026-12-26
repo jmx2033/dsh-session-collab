@@ -707,6 +707,8 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
       } catch {}
     }
+    const spawnSettings = await loadSettings(config)
+    await applyReviewPermissionMode(ctx, targetAgent, record.sessionId, spawnSettings.spawnPermissionPreset !== 'workspace-write')
     await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
     await service.initialize?.()
 
@@ -1007,8 +1009,12 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       let requestedModelRoute
       let resolvedModelRoute
       let fingerprint
+      const spawnSettings = await loadSettings(config)
       try {
         role = await resolveConfiguredCollabRole(config, args?.collabRoleId)
+        if (!role.custom && spawnSettings.roleDefaultAccessModes?.[role.id]) {
+          role = { ...role, defaultAccessMode: spawnSettings.roleDefaultAccessModes[role.id] }
+        }
         access = resolveCollabRoleAccess(role, { accessMode: args?.accessMode, writeScopes: args?.writeScopes, repoPath: args?.repoPath })
         explicitModelRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
         requestedModelRoute = explicitModelRoute || role.modelRoute
@@ -1023,7 +1029,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance }, sourceSessionId, access)
 
       if (!record) {
-        const settings = await loadSettings(config)
+        const settings = spawnSettings
         let workspace
         try {
           workspace = await resolveReviewWorkspace(ctx, { ...args, repoPath: args?.repoPath, sourceSessionId }, settings, exec)

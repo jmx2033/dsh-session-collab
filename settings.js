@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { defaultStateFile } from './store.js'
+import { COLLAB_ROLE_IDS } from './collab-roles.js'
 
 export const REVIEW_PRESET = 'dsh-stack'
 export const FALLBACK_REVIEW_PRESET = 'standard'
@@ -18,6 +19,8 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewPreset: REVIEW_PRESET,
   reviewFullAccess: true,
   reviewSubagents: true,
+  spawnPermissionPreset: 'danger-full-access',
+  roleDefaultAccessModes: {},
   defaultView: 'relationships',
   showStats: true,
   moveCompletedToHistory: true,
@@ -59,6 +62,19 @@ export function normalizeSettings(value = {}) {
   if (settings.defaultView !== 'relationships' && settings.defaultView !== 'tasks') {
     throw new TypeError('defaultView must be relationships or tasks')
   }
+  if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) {
+    throw new TypeError('spawnPermissionPreset must be danger-full-access or workspace-write')
+  }
+  if (!settings.roleDefaultAccessModes || typeof settings.roleDefaultAccessModes !== 'object' || Array.isArray(settings.roleDefaultAccessModes)) {
+    throw new TypeError('roleDefaultAccessModes must be an object')
+  }
+  const roleDefaultAccessModes = {}
+  for (const [roleId, mode] of Object.entries(settings.roleDefaultAccessModes)) {
+    if (!COLLAB_ROLE_IDS.includes(roleId)) throw new TypeError(`roleDefaultAccessModes has unknown role: ${roleId}`)
+    if (mode !== 'read' && mode !== 'write') throw new TypeError(`roleDefaultAccessModes.${roleId} must be read or write`)
+    roleDefaultAccessModes[roleId] = mode
+  }
+  settings.roleDefaultAccessModes = roleDefaultAccessModes
   for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }

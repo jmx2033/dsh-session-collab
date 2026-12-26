@@ -1,8 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
-import { normalizeCollabRoleId, resolveCollabSpawnAccess } from './collab-roles.js'
+import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
 import { normalizeModelRoute } from './collab-role-config.js'
-import { listBuiltinCollabRoles } from './collab-roles.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -30,7 +29,7 @@ function settingsPatch(patch) {
     check(false, '固定关系必须通过关系动作修改。')
   }
   fields(patch, [
-    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'defaultWorkspace', 'smartWorkspace',
+    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
     'autoArchiveEnabled', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
@@ -46,6 +45,16 @@ function settingsPatch(patch) {
       check(Number.isSafeInteger(value) && value >= 0, `${key} 应为非负安全整数。`)
     } else if (key === 'pollIntervalMs') check(Number.isInteger(value) && value >= 2000 && value <= 60000, '刷新间隔应为 2–60 秒。')
     else if (key === 'defaultWorkspace') text(value, key, 4096)
+    else if (key === 'spawnPermissionPreset') check(value === 'danger-full-access' || value === 'workspace-write', '同砚发起会话默认权限须为 danger-full-access 或 workspace-write。')
+    else if (key === 'roleDefaultAccessModes') {
+      check(value && typeof value === 'object' && !Array.isArray(value), 'roleDefaultAccessModes 须为对象。')
+      for (const [roleId, mode] of Object.entries(value)) {
+        let known = false
+        try { normalizeCollabRoleId(roleId); known = true } catch {}
+        check(known, `未知内置角色：${roleId}`)
+        check(mode === 'read' || mode === 'write', `角色 ${roleId} 的默认访问须为 read 或 write。`)
+      }
+    }
     else if (key === 'routePool') check(Array.isArray(value) && value.length <= 64 && value.every(entry => typeof entry === 'string' && entry.length <= 160), 'routePool 须为 provider/model 字符串数组。')
     else text(value, key, 256, true)
   }
@@ -675,9 +684,12 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     if (payload.modelRoute !== undefined) args.modelRoute = normalizeModelRoute(payload.modelRoute)
     if (['review', 'develop', 'research', 'verify', 'docs'].includes(args.collabRoleId)) {
       normalizeCollabRoleId(args.collabRoleId)
-      resolveCollabSpawnAccess({
-        collabRoleId: args.collabRoleId, accessMode: args.accessMode, writeScopes: args.writeScopes, repoPath: args.repoPath,
-      })
+      const overrides = await roleDefaultAccessOverrides(reviews)
+      const role = {
+        ...getBuiltinCollabRole(args.collabRoleId),
+        ...(overrides[args.collabRoleId] ? { defaultAccessMode: overrides[args.collabRoleId] } : {}),
+      }
+      resolveCollabRoleAccess(role, { accessMode: args.accessMode, writeScopes: args.writeScopes, repoPath: args.repoPath })
     } else if (!/^custom\.[a-z0-9][a-z0-9_.-]{0,56}$/.test(args.collabRoleId)) {
       throw new TypeError('unknown collab role')
     }
@@ -804,13 +816,29 @@ async function createReview(ctx, service, reviews, payload, signal) {
   return reviews.create(args, { agent, signal })
 }
 
+async function roleDefaultAccessOverrides(reviews) {
+  try {
+    const packet = typeof reviews?.getSnapshotSettings === 'function' ? await reviews.getSnapshotSettings() : await reviews?.getSettings?.()
+    return packet?.settings?.roleDefaultAccessModes || {}
+  } catch {
+    return {}
+  }
+}
+
+async function roleRows(reviews) {
+  const overrides = await roleDefaultAccessOverrides(reviews)
+  const builtins = listBuiltinCollabRoles().map(role => ({
+    ...role, ...(overrides[role.id] ? { defaultAccessMode: overrides[role.id] } : {}), builtin: true,
+  }))
+  const custom = (await reviews.listCustomCollabRoles()).map(role => ({ ...role, custom: true }))
+  return [...builtins, ...custom]
+}
+
 async function rolesList(ctx, service, reviews, payload, signal) {
   fields(payload ?? {}, [])
   check(typeof reviews?.listCustomCollabRoles === 'function', '协作角色管理接口不可用。')
   signal?.throwIfAborted()
-  const builtins = listBuiltinCollabRoles().map(role => ({ ...role, builtin: true }))
-  const custom = (await reviews.listCustomCollabRoles()).map(role => ({ ...role, custom: true }))
-  return { roles: [...builtins, ...custom] }
+  return { roles: await roleRows(reviews) }
 }
 
 async function rolesSave(ctx, service, reviews, payload, signal) {
@@ -824,7 +852,7 @@ async function rolesSave(ctx, service, reviews, payload, signal) {
   } catch (error) {
     throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { rpcCode: 'invalid-input' })
   }
-  return { role, roles: [...listBuiltinCollabRoles().map(row => ({ ...row, builtin: true })), ...(await reviews.listCustomCollabRoles()).map(row => ({ ...row, custom: true }))] }
+  return { role, roles: await roleRows(reviews) }
 }
 
 async function rolesDelete(ctx, service, reviews, payload, signal) {
@@ -838,7 +866,7 @@ async function rolesDelete(ctx, service, reviews, payload, signal) {
   } catch (error) {
     throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { rpcCode: 'invalid-input' })
   }
-  return { id, role, roles: [...listBuiltinCollabRoles().map(row => ({ ...row, builtin: true })), ...(await reviews.listCustomCollabRoles()).map(row => ({ ...row, custom: true }))] }
+  return { id, role, roles: await roleRows(reviews) }
 }
 
 async function relationshipAction(service, reviews, payload, serializeWrite) {
