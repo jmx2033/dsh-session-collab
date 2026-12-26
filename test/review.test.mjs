@@ -5,7 +5,8 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { acquireReviewAgent, createReviewService } from '../review.js'
 import { saveCustomRole } from '../collab-role-config.js'
-import { loadSettings, resolveReviewStateFile } from '../settings.js'
+import { loadReviewState, loadSettings, resolveReviewStateFile, updateReviewState } from '../settings.js'
+import { createHash } from 'node:crypto'
 import { findGitRoot, resolveReviewWorkspace } from '../workspace.js'
 
 async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], globalEfforts = ['max', 'xhigh'] } = {}) {
@@ -404,6 +405,29 @@ test('spawn explicit modelRoute changes review-read fingerprint and stays separa
   assert.deepEqual(first.modelRoute, explicit)
   await assert.rejects(reviews.spawn({ ...base, task: '旧 review 读取同键' }, f.exec), /different collaboration request/)
   await assert.rejects(reviews.spawn({ ...base, modelRoute: { ...explicit, model: 'gpt-6.3-astra' } }, f.exec), /different collaboration request/)
+})
+
+test('legacy explicit-modelRoute review receipt fingerprint replays compatibly but changed route conflicts', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const explicit = { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }
+  const task = '旧指纹升级'
+  const acceptance = '兼容回放'
+  const base = { collabRoleId: 'review', sourceSessionId: f.exec.agent.id, task, acceptance, repoPath: f.repository, requestId: 'legacy-route-fp' }
+  const first = await reviews.spawn({ ...base, modelRoute: explicit }, f.exec)
+  const legacyFingerprint = createHash('sha256').update(JSON.stringify({ sourceSessionId: f.exec.agent.id, task, acceptance, repoPath: f.repository })).digest('hex')
+  await updateReviewState(f.config, next => {
+    const record = next.requests.find(row => row.requesterId === f.exec.agent.id && row.requestId === 'legacy-route-fp')
+    record.fingerprint = legacyFingerprint
+    delete record.modelRouteExplicit
+    return true
+  })
+  const replay = await reviews.spawn({ ...base, modelRoute: explicit }, f.exec)
+  assert.equal(replay.duplicateRequest, true)
+  assert.equal(replay.taskId, first.taskId)
+  await assert.rejects(reviews.spawn({ ...base, modelRoute: { ...explicit, model: 'gpt-6.3-astra' } }, f.exec), /different collaboration request/)
+  await assert.rejects(reviews.spawn(base, f.exec), /different collaboration request/)
 })
 
 test('review session title falls back to repo name for prompt-like source titles', async t => {

@@ -545,6 +545,17 @@ function requestFingerprint(args, sourceSessionId) {
   })).digest('hex')
 }
 
+function explicitModelRouteMatchesSnapshot(route, snapshot) {
+  if (!route || !snapshot || typeof snapshot.provider !== 'string' || typeof snapshot.model !== 'string') return false
+  const candidates = []
+  if (route.provider && route.model) candidates.push({ provider: route.provider, model: route.model, ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) })
+  for (const candidate of [...(route.routePool || []), ...(route.fallback || [])]) {
+    if (candidate?.provider && candidate?.model) candidates.push(candidate)
+  }
+  return candidates.some(candidate => candidate.provider === snapshot.provider && candidate.model === snapshot.model
+    && (!candidate.reasoningEffort || candidate.reasoningEffort === snapshot.reasoningEffort))
+}
+
 function spawnRequestFingerprint(args, sourceSessionId, access) {
   if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0 && !args.modelRoute) {
     return requestFingerprint({ task: args.task, acceptance: args.acceptance, repoPath: args.repoPath }, sourceSessionId)
@@ -685,10 +696,12 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         if (current && typeof current.provider === 'string' && current.provider && typeof current.model === 'string' && current.model
           && EFFORT_PRIORITY.includes(current.reasoningEffort)) {
           record.modelRoute = { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort }
+          record.modelRouteExplicit = false
           await updateReviewState(config, next => {
             const stored = requestRecord(next, requesterId, requestId)
             if (!stored) return false
             stored.modelRoute = record.modelRoute
+            stored.modelRouteExplicit = false
             return true
           })
         }
@@ -951,6 +964,10 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         if (args?.collabRoleId !== recordRoleId) {
           throw new Error('requestId was already used for a different collaboration request')
         }
+        const legacyRouteExplicit = record.modelRouteExplicit === undefined && recordRoleId === 'review' && Boolean(record.modelRoute)
+        if ((record.modelRouteExplicit === true || legacyRouteExplicit) && args?.modelRoute === undefined) {
+          throw new Error('requestId was already used for a different collaboration request')
+        }
         let recordAccess
         let recordExplicitRoute
         try {
@@ -965,7 +982,11 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
         const recordFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: recordExplicitRoute, task, acceptance }, sourceSessionId, recordAccess)
         if (record.fingerprint !== recordFingerprint) {
-          throw new Error('requestId was already used for a different collaboration request')
+          const legacyFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: undefined, task, acceptance }, sourceSessionId, recordAccess)
+          const legacyCompatible = recordRoleId === 'review' && recordAccess.accessMode === 'read' && recordAccess.writeScopes.length === 0
+            && recordExplicitRoute && record.modelRoute && record.fingerprint === legacyFingerprint
+            && explicitModelRouteMatchesSnapshot(recordExplicitRoute, record.modelRoute)
+          if (!legacyCompatible) throw new Error('requestId was already used for a different collaboration request')
         }
         if (record.receipt) {
           if (record.accessMode !== 'write' && archiver !== undefined) {
@@ -1021,6 +1042,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           roleLabel: role.label,
           titlePrefix: role.titlePrefix,
           rolePolicy: collabRolePolicyForDefinition(role, access.accessMode),
+          modelRouteExplicit: Boolean(explicitModelRoute),
           ...(resolvedModelRoute ? { modelRoute: resolvedModelRoute } : {}),
           sessionId: `session-${randomUUID()}`,
           workspaceId: workspace.workspaceId,
