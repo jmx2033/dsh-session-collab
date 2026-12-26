@@ -124,6 +124,18 @@ window.__ModuleLoader__.load({
       { id: 'docs', label: '文档', defaultAccessMode: 'write', hint: '默认写文档，需要显式绝对 repoPath + 合法 writeScopes；不会自动 commit/push' },
     ]
     function collabRoleOption(id, options = COLLAB_ROLE_OPTIONS) { return options.find(row => row.id === id) || options[0] || COLLAB_ROLE_OPTIONS[0] }
+    function mergeRoleOptions(roles) {
+      const builtinIds = new Set(COLLAB_ROLE_OPTIONS.map(row => row.id))
+      const custom = (roles || []).filter(role => role && role.enabled !== false && (role.custom || !builtinIds.has(role.id)))
+        .map(role => ({
+          id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
+          defaultAccessMode: role.defaultAccessMode || 'read',
+          ...(role.repoPath ? { repoPath: role.repoPath } : {}),
+          ...(Array.isArray(role.suggestedWriteScopes) ? { suggestedWriteScopes: role.suggestedWriteScopes } : {}),
+          hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
+        }))
+      return [...COLLAB_ROLE_OPTIONS, ...custom]
+    }
     const SCOPE_CONFIG_FILES = new Set([
       '.editorconfig', '.gitattributes', '.gitignore', '.npmrc', '.yarnrc', '.yarnrc.yml',
       'bun.lock', 'bun.lockb', 'lerna.json', 'nx.json', 'package-lock.json', 'package.json',
@@ -743,16 +755,7 @@ window.__ModuleLoader__.load({
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
       function applyRoleList(value) {
-        const builtinIds = new Set(COLLAB_ROLE_OPTIONS.map(row => row.id))
-        const custom = (value?.roles || []).filter(role => role && (role.custom || !builtinIds.has(role.id)))
-          .map(role => ({
-            id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
-            defaultAccessMode: role.defaultAccessMode || 'read',
-            ...(role.repoPath ? { repoPath: role.repoPath } : {}),
-            ...(Array.isArray(role.suggestedWriteScopes) ? { suggestedWriteScopes: role.suggestedWriteScopes } : {}),
-            hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
-          }))
-        setRoleOptions([...COLLAB_ROLE_OPTIONS, ...custom])
+        setRoleOptions(mergeRoleOptions(value?.roles))
         setRoleListError('')
       }
       function loadRoleOptions() {
@@ -800,8 +803,8 @@ window.__ModuleLoader__.load({
           ...old,
           collabRoleId: role.id,
           accessMode: role.defaultAccessMode,
-          ...(role.repoPath ? { repoPath: role.repoPath } : {}),
-          ...(Array.isArray(role.suggestedWriteScopes) ? { writeScopes: role.suggestedWriteScopes.join('\n') } : {}),
+          repoPath: role.repoPath || '',
+          writeScopes: Array.isArray(role.suggestedWriteScopes) ? role.suggestedWriteScopes.join('\n') : '',
         }))
       }
       function validForm() {
@@ -1329,7 +1332,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
     }
   },
 })

@@ -36,6 +36,7 @@ async function setup(t) {
     tools: { register(definition) { tools.set(definition.name, definition) } },
     get(name) {
       if (name === 'agents') return agents
+      if (name === 'sessionQuery') return { async readSession(id) { return { header: { id }, events: [] } } }
       if (name === 'workspaceRegistry') return { archivedSessionIds: [] }
       return undefined
     },

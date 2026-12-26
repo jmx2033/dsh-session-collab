@@ -849,6 +849,23 @@ export function createCollaborationService(ctx, config = {}) {
       throw new TypeError('targetSessionId must identify a primary session beginning with "session-"')
     }
     if (targetSessionId === requester) throw new TypeError('targetSessionId must be a different session')
+    if (!review && options?.metadata?.origin !== 'spawn') {
+      const query = getQuery()
+      if (typeof query?.readSession !== 'function') throw new TypeError('target session cannot be verified: sessionQuery is unavailable')
+      let snapshot
+      try {
+        snapshot = await query.readSession(targetSessionId)
+      } catch (error) {
+        throw new TypeError(`target session ${targetSessionId} cannot be verified: ${error?.message || error}`)
+      }
+      const header = snapshot?.header
+      if (!header || typeof header !== 'object' || header.id !== targetSessionId) {
+        throw new TypeError(`target session ${targetSessionId} cannot be verified: missing session header`)
+      }
+      if (header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)) {
+        throw new TypeError('targetSessionId must identify a primary session, not a subagent')
+      }
+    }
     if (review && !review.existingSession && (!hasReviewPreset(review) || !reviewAcquirer)) {
       throw new Error('a verified review preset agent is required')
     }

@@ -422,6 +422,35 @@ test('role list load failure is visible with a retry action in the collaboration
   assert.ok(retry)
 })
 
+test('custom role options exclude disabled roles and selection resets previous write prefill', async () => {
+  const merged = ui.mergeRoleOptions([
+    { id: 'review', label: '审查', builtin: true },
+    { id: 'custom.enabled', label: '启用', custom: true, enabled: true, defaultAccessMode: 'write', repoPath: 'D:\\repo-a', suggestedWriteScopes: ['src/a'] },
+    { id: 'custom.cleared', label: '无预填', custom: true, enabled: true, defaultAccessMode: 'write' },
+    { id: 'custom.disabled', label: '禁用', custom: true, enabled: false },
+  ])
+  assert.equal(merged.some(row => row.id === 'custom.disabled'), false)
+  assert.equal(merged.some(row => row.id === 'custom.enabled'), true)
+  sessionStore.clear()
+  const props = { api: {}, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  const roleOptions = merged
+  const initialForm = { collabRoleId: 'custom.enabled', task: '', acceptance: '', repoPath: 'D:\\repo-a', accessMode: 'write', writeScopes: 'src/a' }
+  let dialog = component(ui.CreateCollaboration, props, [null, initialForm, false, '', false, roleOptions])
+  await find(dialog, node => node.props?.id === 'ty-collab-role').props.onChange({ target: { value: 'review' } })
+  dialog = component(ui.CreateCollaboration, props, stateValues)
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-access').props.value, 'read')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-repo').props.value, '')
+  await find(dialog, node => node.props?.id === 'ty-collab-role').props.onChange({ target: { value: 'custom.cleared' } })
+  dialog = component(ui.CreateCollaboration, props, stateValues)
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-access').props.value, 'write')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-repo').props.value, '')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-scopes').props.value, '')
+  await find(dialog, node => node.props?.id === 'ty-collab-role').props.onChange({ target: { value: 'custom.enabled' } })
+  dialog = component(ui.CreateCollaboration, props, stateValues)
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-repo').props.value, 'D:\\repo-a')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-scopes').props.value, 'src/a')
+})
+
 test('role manager parses model routes and saves a custom role through the role API', async () => {
   const calls = []
   const api = {
