@@ -2,7 +2,7 @@
 
 - 状态：已实施
 - 日期：2026-12-26
-- 范围：`D:\dsh-plugins\dsh-session-collab` 提供的 v1.5 同砚侧公开合同；不改 `D:\dsh-plugins\dsh-jingwei` 仓库，不改调度器/DAG/role.id
+- 范围：`dsh-session-collab` 仓库提供的 v1.5 同砚侧公开合同；不改 `dsh-jingwei` 仓库，不改调度器/DAG/role.id
 - 依据：[`../collab-role-roadmap-v0.8.md`](../collab-role-roadmap-v0.8.md) §17
 
 ## 背景
