@@ -1,5 +1,24 @@
 # 更新日志
 
+## [1.5.0] - 2026-12-26
+
+- 完成同砚侧 v1.5 经纬对接公开合同：新增 `sessionApi.tasks.get({ taskId })`（`TASK_READ_API_VERSION = 1`），提供版本化、只读安全投影的最终任务读取，含 `summary/changedFiles/openIssues/artifacts/checks` 明细，不返回 `rolePolicy`、内部事件或审查字段；任务不存在返回 `null`。
+- `roleSessions` 新增独立、可选、能力协商的 `displayMetadata`：`ensure/create` 可接收顶层 `display`（`roleLabel`/`titlePrefix`），仅用于新建或结构滚动后的角色会话标题，不进入 `ROLE_SNAPSHOT_FIELDS`、`config` 或配置指纹，不重命名已有会话；旧记录形状不变。另声明 `delegateRoleTag` 可选能力，经纬仅在能力存在时发送 `roleTag`。
+- 明确边界：v1.5 只做同砚侧公开合同与兼容性；经纬适配器/运行时与跨包联调由经纬负责方同步，不修改经纬仓库。`roleSessions` 仍以全局 `roleId` 为键，模型仍只用 `preset/provider/model`，`reasoningEffort/routePool/fallback` 留在 spawn 角色路由。
+- 新增 ADR 0002；`test/public-task-read.test.mjs`、`test/role-sessions.test.mjs`、真实宿主 `test/host-rpc-acceptance.mjs` 覆盖公开读取、display 能力、原子结果与旧合同回归。当前全量 `npm test` **405/405**、双宿主验收通过。
+
+## [1.4.0] - 2026-12-26
+
+- v1.4a：新增内置 `verify`、`docs` 角色（共五个内置角色），并新增 `collab_delegate` 可选只读展示/审计标签 `roleTag`；不改变权限、标题、预设、模型与旧无 tag 指纹。
+- v1.4b：新增 `custom.<slug>` 自定义角色配置（严格 schema、软删除保留历史且 ID 不复用）、角色管理 RPC 与“角色管理”UI、自定义角色选择/预填、`collab_spawn` 角色模型路由（显式 > 角色默认 > 宿主默认；同角色候选回退、精确校验、失败可见、冻结快照；不改 legacy review 路由与 `collab_delegate` 模型输入）。
+- 角色管理/创建/模型路由与旧任务升级兼容经两路同砚独立复审关闭；修复空可选 `systemPrompt`、动态自定义角色选择、旧 review/read 显式路由指纹兼容、软删除后同 requestId 幂等恢复、宿主默认模型快照与角色列表失败重试等缺陷。
+
+## [1.3.0] - 2026-12-26
+
+- 新增 `collab_spawn` 工具与 `collab/spawn` RPC：`review`/`develop`/`research` 三角色新会话入口，角色只提供默认值与政策，任务显式 `accessMode`/`writeScopes`/`repoPath` 决定最终权限；`write` 必须显式仓库绝对路径与合法相对范围。
+- 与 legacy `collab_review` / `review/create` 共享创建、幂等、恢复与归档生命周期，但保留 legacy 只读与审查路由分支；`collab_delegate` 既有外部接口不变。
+- 新增发起协作 UI、待核查 pending 恢复、确定性 `invalid-input` 解锁、忙碌模态焦点约束与 scope 预检查；两路独立复审通过并补齐双宿主验收。
+
 ## [1.2.1] - 2026-12-25
 
 - 修复 DSH 0.3.0（Cordis 4.2）下同砚启动期写守卫安装失败：`write-safety.js` 不再直接访问 `ctx.root`（0.3.0 会抛 `cannot get property "root" without inject`），改为优先使用 `ctx[Symbol.for('cordis.root')]`，旧 Cordis 回退 `ctx.root`；新增对应回归测试。

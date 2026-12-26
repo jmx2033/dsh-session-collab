@@ -1,10 +1,14 @@
-# 同砚 · DSH 跨对话协作（v1.2.1）
+# 同砚 · DSH 跨对话协作（v1.5.0）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-当前正式版本：**v1.2.1**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
+当前正式版本：**v1.5.0**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
 
-当前状态：已交付并通过最终生产定向 HMR——完整单测 360/360、隔离 UI 验收 126/126、Host HTTP 合同通过、打包清单只包含运行文件；真实宿主官方 HMR、真实审查 progress/finish/来源消费均实证完成，审查发现与后续复核项已修复。失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底保持既有厂商/模型顺序，并可在设置页“自动重跑兜底路由池”逐行自定义（留空使用内置顺序，新增 `omniai-me`、`jarvisai` 兜底）；旧任务的 fallback 路由在派发前按当前目录刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
+当前状态：v1.3 / v1.4 / v1.5 同砚侧已实现并完成阶段性独立复审；完整单测 405/405、隔离 UI 验收 135/135、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5 新增 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` 能力协商 `display` 标题元数据与 `delegateRoleTag` 能力声明；经纬仓库由其负责方同步，本仓库不改经纬代码。
+
+角色能力：`collab_spawn` 支持 `review` / `develop` / `research` / `verify` / `docs` 内置角色与启用的 `custom.<slug>` 自定义角色；自定义角色由“角色管理”维护（严格 schema、软删除保留历史且不复用 ID、建议范围仅 UI 预填、`modelRoute` 仅作用于新 spawn 会话）。`collab_delegate` 可选 `roleTag` 只作展示/审计；角色默认不替代任务显式权限，`write` 始终要求显式绝对 `repoPath` 与合法相对 `writeScopes`；legacy `collab_review`/`review/create` 旧行为保留。架构决策见 [ADR 0001](./docs/adr/0001-collab-roles-v1.3.md) 与 [ADR 0002](./docs/adr/0002-collab-bridge-v1.5.md)。
+
+失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底保持既有厂商/模型顺序，并可在设置页“自动重跑兜底路由池”逐行自定义（留空使用内置顺序，新增 `omniai-me`、`jarvisai` 兜底）；旧任务的 fallback 路由在派发前按当前目录刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 入口与视图
 
@@ -64,6 +68,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 360/360（0 失败/跳过），`node test/ui-acceptance.mjs` 126/126（真实 React 18.3.1 + Edge 隔离样本、26 张截图、0 未捕获异常），`node test/host-rpc-acceptance.mjs <安装根>` 通过，`test/host-archive-adapter.test.mjs` 6/6；`npm pack --dry-run --json` 24 个条目（version 1.2.1，含运行时文件、package.json、version.js、CHANGELOG.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 405/405（0 失败/跳过），`node test/ui-acceptance.mjs` 135/135（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.0，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前正式版 `v1.2.1` 已通过官方 PluginManager 定向 HMR 验证：插件 active，styles/settings/catalog HTTP 200，client 已重建；版本变更见 [CHANGELOG.md](./CHANGELOG.md)。发布包包含 24 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部交接文档不在包内。
+当前发布候选 `v1.5.0` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README/ADR 已同步，对应提交历史保留不重写。尚未执行 `git push` 或替换当前运行的 DSH profile（需单独明确授权）；发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部交接文档不在包内。

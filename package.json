@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-collab",
-  "version": "1.2.1",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "同砚：本机跨对话协作、独立审查、过程追踪与模型工作区设置",
