@@ -428,7 +428,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
         }
         state.roles.push(record)
         await writeState(stateFile, state)
-        if (activation.started) await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
+        if (activation.started && !inputSessionId) await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
         return receipt(record, {
           created: true, reused: false, configChanged: false, sessionRolledOver: false,
           sessionStarted: activation.started, unarchived: activation.unarchived,
@@ -518,7 +518,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
       }
       state.roles.push(record)
       await writeState(stateFile, state)
-      if (activation.started) await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
+      if (activation.started && !inputSessionId) await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
       return receipt(record, {
         created: true, reused: false, configChanged: false, sessionRolledOver: false,
         sessionStarted: activation.started, unarchived: activation.unarchived,

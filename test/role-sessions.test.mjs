@@ -197,6 +197,18 @@ test('display metadata titles only new role sessions without entering snapshot o
   assert.equal(adoptedReceipt.sessionId, adopted)
   assert.equal(adoptedReceipt.sessionStarted, false)
   assert.equal(renames.length, 1)
+
+  const archived = 'session-archived-adopt'
+  f.seedSession(archived, { preset: 'dsh-stack', cwd: f.repo })
+  f.archived.push(archived)
+  f.live.delete(archived)
+  const archivedReceipt = await f.roleSessions.ensure({
+    roleId: 'archived-adopt', config, sessionId: archived, display: { roleLabel: '归档采用' },
+  })
+  assert.equal(archivedReceipt.sessionId, archived)
+  assert.equal(archivedReceipt.sessionStarted, true)
+  assert.equal(archivedReceipt.unarchived, true)
+  assert.equal(renames.length, 1)
 })
 
 test('ensure is idempotent, concurrent-safe and follows versioned reuse vs structural rollover policy', async (t) => {
