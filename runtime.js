@@ -862,7 +862,10 @@ export function createCollaborationService(ctx, config = {}) {
       if (!header || typeof header !== 'object' || header.id !== targetSessionId) {
         throw new TypeError(`target session ${targetSessionId} cannot be verified: missing session header`)
       }
-      if (header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)) {
+      const parentMarker = typeof header.parentSessionId === 'string' && header.parentSessionId
+        ? header.parentSessionId
+        : (typeof snapshot?.parentSessionId === 'string' && snapshot.parentSessionId ? snapshot.parentSessionId : undefined)
+      if (header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0) || parentMarker) {
         throw new TypeError('targetSessionId must identify a primary session, not a subagent')
       }
     }
