@@ -1,10 +1,10 @@
-# 同砚 · DSH 跨对话协作（v1.5.2）
+# 同砚 · DSH 跨对话协作（v1.5.3）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-仓库当前版本：**v1.5.2**（发布版；见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
+仓库当前版本：**v1.5.3**（发布版；见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
 
-当前状态：v1.3 / v1.4 / v1.5.2 同砚侧已实现并通过独立复审；完整单测 415/415、隔离 UI 验收 138/138、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5.2 移除公开仓库的默认路由池/个人 provider 与模型名单，路由只使用用户设置；v1.5.1 新增同砚发起会话默认完全权限设置、内置角色默认 read/write 可调，以及首屏快照加载优化；v1.5 的 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` `display` 能力与 `delegateRoleTag` 能力声明保留；经纬仓库由其负责方同步，本仓库不改经纬代码。
+当前状态：v1.3 / v1.4 / v1.5.3 同砚侧已实现并通过独立复审；完整单测 417/417、隔离 UI 验收 138/138、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5.3 修复 DSH 0.3 自动重试/压缩吞没上游错误导致路由不切换的问题，加入 request-error 前置拦截、5 分钟恢复总时限与 failed 终态；v1.5.2 移除公开仓库的默认路由池/个人 provider 与模型名单，路由只使用用户设置；v1.5.1 新增同砚发起会话默认完全权限设置、内置角色默认 read/write 可调，以及首屏快照加载优化；v1.5 的 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` `display` 能力与 `delegateRoleTag` 能力声明保留；经纬仓库由其负责方同步，本仓库不改经纬代码。
 
 高版本适配：DSH 0.2.2-rc.5（当前安装）与 0.3.0-rc.5（refs）双宿主均完成插件 ESM 加载/fetch RPC/任务读取/通知消费验收；0.3.0 的 Cordis 4.2.1 root 访问、关键服务方法（sessionController/workspaceRegistry/agentPresets/llm/sessionQuery/workingDirectory）与客户端 `slots.inject`/`register`、`settings.section`/`conversation.view` 槽位经源码核对保留。同一 `client.js` 在 React 18.3.1 隔离浏览器桥下通过 138/138；在 DSH Desktop 0.3.0-rc.5 实际携带的 React 19.3.1 动态模块分块下同样通过 138/138，实际桌面进程已加载同砚 1.5.1（`collab_status` 正常，启动后无同砚相关崩溃）；高版本完整桌面整机 UI 仍以隔离样本 RPC 验收，非真实任务库端到端。
 
@@ -68,6 +68,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 415/415（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块下亦为 138/138），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.2，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 417/417（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块下亦为 138/138），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.3，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前本地发布版本 `v1.5.2` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.5.2` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。
+当前本地发布版本 `v1.5.3` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.5.3` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。

@@ -23,6 +23,7 @@ const OFFICIAL_INJECTION_SOURCES = new Set([
 ])
 const MAX_FALLBACK_HISTORY = 200
 const MAX_STEP_EVIDENCE = 200
+const MAX_RECOVERY_WINDOW_MS = 5 * 60 * 1000
 
 function route(value) {
   return value && typeof value.provider === 'string' && value.provider
@@ -114,6 +115,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
   let activeAttempt
   let attemptPromise
   let fallbackRouteIndex = 0
+  let recoveryStartedAt
   const disposers = []
   const initialRoute = route(agent?.model?.current?.())
   const primaryRoute = task?.review?.existingSession
@@ -178,9 +180,9 @@ export function attachFallback({ ctx, service, task, agent, message }) {
   activeAttempt = originalAttempt
   trackAttempt(originalAttempt)
 
-  const on = (name, callback) => {
+  const on = (name, callback, options) => {
     if (typeof agent?.ctx?.on !== 'function') return
-    const stop = agent.ctx.on(name, callback)
+    const stop = agent.ctx.on(name, callback, options)
     if (typeof stop === 'function') disposers.push(stop)
   }
   const safeWarn = (error) => {
@@ -230,10 +232,13 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     },
     ...(recordEvent ? { events: [...(current.events || []), recordEvent].slice(-200) } : {}),
   })
-  const persist = async (reviewPatch, updates, title, text, type = 'review', allowChangedState = false, switchRecord, streakRecord) => {
+  const persist = async (reviewPatch, updates, title, text, type = 'review', allowChangedState = false, switchRecord, streakRecord, taskPatchExtra) => {
     const recordEvent = title ? event(type, title, text, agent.id) : undefined
     const patch = taskPatch(reviewPatch, updates, recordEvent, switchRecord, streakRecord)
-    const result = await service.store.transition(task.id, ['dispatched'], patch)
+    const result = await service.store.transition(task.id, ['dispatched'], current => ({
+      ...patch(current),
+      ...(taskPatchExtra || {}),
+    }))
     if (result?.changed) return true
     if (allowChangedState) await service.store.update(task.id, patch)
     return false
@@ -298,8 +303,8 @@ export function attachFallback({ ctx, service, task, agent, message }) {
       safeWarn(error)
     }
   }
-  const persistTerminalFailure = async (attempt, api, streakRecord) => {
-    const reason = `已尝试 ${routeName(attempt.route)} 共 ${attempt.routeAttempt} 次；${alternateRoutes.length - fallbackRouteIndex} 个备用路由候选已用尽，停止自动续跑。`
+  const persistTerminalFailure = async (attempt, api, streakRecord, reasonOverride) => {
+    const reason = reasonOverride || `已尝试 ${routeName(attempt.route)} 共 ${attempt.routeAttempt} 次；${alternateRoutes.length - fallbackRouteIndex} 个备用路由候选已用尽，停止自动续跑。`
     if (attempt.finalized || closed) return
     attempt.finalized = true
     const reviewPatch = {
@@ -316,7 +321,11 @@ export function attachFallback({ ctx, service, task, agent, message }) {
         failureCode: api.code,
         reason,
         finishedAt: new Date().toISOString(),
-      } }], '备用路由池已用尽，停止续跑', reason, 'blocked', true, undefined, streakRecord)
+      } }], '备用路由池已用尽，停止续跑', reason, 'blocked', true, undefined, streakRecord, {
+        status: 'failed',
+        failureStage: 'model-route',
+        deliveryError: reason,
+      })
     } catch (error) {
       safeWarn(error)
     }
@@ -423,8 +432,14 @@ export function attachFallback({ ctx, service, task, agent, message }) {
       lastFailureStep: attempt.failure.step,
       updatedAt: new Date().toISOString(),
     }
-    const next = nextAttemptFor(attempt, failureStreak)
-    if (!next) return persistTerminalFailure(attempt, api, streakRecord)
+    if (recoveryStartedAt === undefined) recoveryStartedAt = Date.now()
+    const budgetExceeded = Date.now() - recoveryStartedAt >= MAX_RECOVERY_WINDOW_MS
+    const next = budgetExceeded ? undefined : nextAttemptFor(attempt, failureStreak)
+    if (!next) {
+      return persistTerminalFailure(attempt, api, streakRecord, budgetExceeded
+        ? `自动恢复已超过 ${MAX_RECOVERY_WINDOW_MS / 60000} 分钟总时限，停止重试并失败任务。`
+        : undefined)
+    }
     const statusText = Number.isInteger(api.status)
       ? `HTTP ${api.status}`
       : api.code === 'AUTH' ? `认证错误（${api.code}）` : `上游错误（${api.code}）`
@@ -590,6 +605,22 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     }
     if (userMessage(claimed)) stopActive('任务 turn 同时认领了另一条用户消息，停止自动续跑。')
   })
+  on('agent/request-error', async (payload, next) => {
+    const continueWaterfall = () => typeof next === 'function' ? next() : undefined
+    if (payload?.agent && payload.agent !== agent) return continueWaterfall()
+    const attempt = activeAttempt
+    if (!attempt || !attempt.sent || attempt.ended || attempt.finalized || closed) return continueWaterfall()
+    if (attempt.turn !== undefined && payload?.turn !== undefined && payload.turn !== attempt.turn) return continueWaterfall()
+    const failure = payload?.failure
+    if (failure?.code === 'CONTEXT_WINDOW_EXCEEDED' || failure?.code === 'IMAGE_OFFLOAD_REQUIRED' || failure?.offloadImages !== undefined) {
+      return continueWaterfall()
+    }
+    if (!apiFailure(failure, attempt.route?.provider)) return continueWaterfall()
+    // Stop DSH retry/compaction consumers before they can swallow an upstream
+    // route failure; returning no action surfaces agent/error + turn/end to the
+    // evidence-backed state machine above, which owns retry, route switch, and stop.
+    return undefined
+  }, { prepend: true })
   on('agent/error', payload => {
     if (payload?.agent && payload.agent !== agent) return
     const attempt = attempts.find(item => item.turn !== undefined && item.turn === payload?.turn)

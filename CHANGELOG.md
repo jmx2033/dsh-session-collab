@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.5.3] - 2026-12-27
+
+- 修复自动路由恢复在 DSH 0.3 `agent/request-error` 层被原生重试/上下文压缩吞没的问题：`fallback.js` 以 `prepend` 注册失败拦截，已分类的上游/AUTH/HTTP 路由失败不再被无限压缩重试，而是交回同砚状态机完成同路由重试、备用路由切换或终止；`CONTEXT_WINDOW_EXCEEDED` / image offload 仍交回宿主处理。
+- 新增自动恢复总时限（5 分钟，自首次路由失败起）；超时或路由池耗尽时把任务落为 `failed`（`failureStage: model-route`、`deliveryError` 明确原因），不再永久停在 `dispatched`。路由候选仍按每路由最多两次尝试和用户配置顺序执行。
+- 回归：`test/fallback.test.mjs` 新增 request-error 前置拦截与总时限/失败终态测试；全量 `npm test` **417/417**。待补：失败终态的自动通知、可配置的外部只读参考根。
+
 ## [1.5.2] - 2026-12-27
 
 - 公开仓库移除默认路由池配置：删除 `review.js` 中写死的供应商/模型首选和兜底候选名单；`routePool` 默认空列表，不再自动回退到任何内置个人名单。设置页/README 同步删除个人 provider 示例与默认顺序说明。

@@ -15,12 +15,17 @@ const original = { id: 'delivery-message', role: 'user', source: { kind: 'user' 
 
 function harness({ status = 'dispatched', routes = [alternateAstra, sol], reviewPatch = {}, omitRoutes = false, withReview = true } = {}) {
   const listeners = new Map()
+  const listenerOptions = new Map()
   const ctx = {
-    on(name, callback) {
+    on(name, callback, options) {
       const group = listeners.get(name) || new Set()
       group.add(callback)
       listeners.set(name, group)
-      return () => group.delete(callback)
+      listenerOptions.set(callback, options)
+      return () => {
+        group.delete(callback)
+        listenerOptions.delete(callback)
+      }
     },
     emit(name, ...args) {
       for (const callback of listeners.get(name) || []) callback(...args)
@@ -74,6 +79,19 @@ function harness({ status = 'dispatched', routes = [alternateAstra, sol], review
     emitClaim(message = original, turn = 1) { ctx.emit('agent/inbox/claimed', { agent, message, turn }) },
     emitSession(type, data) { ctx.emit('session/event', session, { type, data }) },
     async flush() { for (let i = 0; i < 12; i += 1) await new Promise(setImmediate) },
+    async emitWaterfall(name, payload, terminal = async () => ({ kind: 'next' })) {
+      for (const callback of listeners.get(name) || []) {
+        let nextCalled = false
+        const result = await callback(payload, () => {
+          nextCalled = true
+          return terminal()
+        })
+        if (result !== undefined) return { result, nextCalled }
+        if (!nextCalled) return { result: undefined, nextCalled }
+      }
+      return { result: await terminal(), nextCalled: true }
+    },
+    optionsFor(name) { return [...(listeners.get(name) || [])].map(callback => listenerOptions.get(callback)) },
     fail({ turn = 1, step = 1, statusCode = 503 } = {}) {
       const failure = { status: statusCode, code: 'HTTP', message: 'provider unavailable' }
       ctx.emit('agent/error', { agent, turn, step, error: { failure } })
@@ -908,4 +926,45 @@ test('AUTH and API key errors without an HTTP status still retry and switch rout
   assert.deepEqual(h.agent.model.current(), alternateAstra)
   assert.equal(h.task.review.fallbackProvider, alternateAstra.provider)
   h.handle.dispose()
+})
+
+test('upstream request-error is intercepted before host retry or compaction consumes it', async t => {
+  const h = harness()
+  t.after(() => h.handle.dispose())
+  h.emitClaim()
+  h.handle.dispatched()
+  assert.ok(h.optionsFor('agent/request-error').some(options => options?.prepend === true))
+  const failure = { code: 'PI_AI_ERROR', message: 'UPSTREAM_ERROR: 上游推理节点临时异常，请稍后重试。' }
+  const intercepted = await h.emitWaterfall('agent/request-error', { agent: h.agent, turn: 1, step: 34, failure })
+  assert.equal(intercepted.result, undefined)
+  assert.equal(intercepted.nextCalled, false)
+  const overflow = await h.emitWaterfall('agent/request-error', {
+    agent: h.agent, turn: 1, step: 34, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'context window exceeded' },
+  })
+  assert.equal(overflow.nextCalled, true)
+  assert.deepEqual(overflow.result, { kind: 'next' })
+})
+
+test('auto recovery has a total time budget and marks the task failed instead of looping', async t => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+  const h = harness()
+  t.after(() => h.handle.dispose())
+  h.emitClaim()
+  h.handle.dispatched()
+  h.fail({ turn: 1 })
+  await h.flush()
+  assert.equal(h.calls.length, 1)
+  now += 5 * 60 * 1000 + 1
+  h.emitClaim(h.calls[0], 2)
+  h.fail({ turn: 2 })
+  await h.flush()
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.task.status, 'failed')
+  assert.equal(h.task.failureStage, 'model-route')
+  assert.match(h.task.deliveryError, /5 分钟总时限/)
+  assert.equal(h.task.review.fallbackStatus, 'failed')
+  assert.match(h.task.review.fallbackBlockReason, /5 分钟总时限/)
 })
