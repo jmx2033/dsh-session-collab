@@ -746,6 +746,8 @@ window.__ModuleLoader__.load({
             .map(role => ({
               id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
               defaultAccessMode: role.defaultAccessMode || 'read',
+              ...(role.repoPath ? { repoPath: role.repoPath } : {}),
+              ...(Array.isArray(role.suggestedWriteScopes) ? { suggestedWriteScopes: role.suggestedWriteScopes } : {}),
               hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
             }))
           setRoleOptions([...COLLAB_ROLE_OPTIONS, ...custom])
@@ -777,7 +779,13 @@ window.__ModuleLoader__.load({
       function chooseRole(value) {
         const role = collabRoleOption(value, roleOptions)
         setError('')
-        setForm(old => ({ ...old, collabRoleId: role.id, accessMode: role.defaultAccessMode }))
+        setForm(old => ({
+          ...old,
+          collabRoleId: role.id,
+          accessMode: role.defaultAccessMode,
+          ...(role.repoPath ? { repoPath: role.repoPath } : {}),
+          ...(Array.isArray(role.suggestedWriteScopes) ? { writeScopes: role.suggestedWriteScopes.join('\n') } : {}),
+        }))
       }
       function validForm() {
         if (!form.task.trim() || !form.acceptance.trim()) return '请填写协作任务和验收标准。'

@@ -398,7 +398,7 @@ test('writeScopes enforces 50-item and 1024-character backend limits before RPC'
 
 test('selecting a loaded custom role updates the collaboration form without falling back to review', async () => {
   sessionStore.clear()
-  const roleOptions = [...ui.COLLAB_ROLE_OPTIONS, { id: 'custom.architect', label: '架构', titlePrefix: '同砚·架构：', defaultAccessMode: 'write', hint: '自定义角色' }]
+  const roleOptions = [...ui.COLLAB_ROLE_OPTIONS, { id: 'custom.architect', label: '架构', titlePrefix: '同砚·架构：', defaultAccessMode: 'write', repoPath: 'D:\\repo', suggestedWriteScopes: ['docs', 'src'], hint: '自定义角色' }]
   const props = { api: {}, sessionId: 'session-author', onClose() {}, onCreated() {} }
   const initialForm = { collabRoleId: 'review', task: '', acceptance: '', repoPath: '', accessMode: 'read', writeScopes: '' }
   let dialog = component(ui.CreateCollaboration, props, [null, initialForm, false, '', false, roleOptions])
@@ -406,6 +406,8 @@ test('selecting a loaded custom role updates the collaboration form without fall
   dialog = component(ui.CreateCollaboration, props, stateValues)
   assert.equal(find(dialog, node => node.props?.id === 'ty-collab-role').props.value, 'custom.architect')
   assert.equal(find(dialog, node => node.props?.id === 'ty-collab-access').props.value, 'write')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-repo').props.value, 'D:\\repo')
+  assert.equal(find(dialog, node => node.props?.id === 'ty-collab-scopes').props.value, 'docs\nsrc')
   assert.match(text(dialog), /自定义角色/)
 })
 
