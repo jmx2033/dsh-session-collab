@@ -1,16 +1,16 @@
-# 同砚 · DSH 跨对话协作（v1.5.1）
+# 同砚 · DSH 跨对话协作（v1.5.2）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-仓库当前版本：**v1.5.1**（已 push 到远端并打 tag；当前运行 DSH profile 尚未重载/重启，见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
+仓库当前版本：**v1.5.2**（发布版；见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。发版流程：更新 `package.json` 版本和 `CHANGELOG.md` 对应条目、确认 README 版本，再运行 `npm run version:check`；`npm pack`/`prepack` 会自动执行同一检查。运行时版本由 `version.js` 从 package.json 读取，设置页标题与工具状态显示。
 
-当前状态：v1.3 / v1.4 / v1.5.1 同砚侧已实现并通过独立复审；完整单测 415/415、隔离 UI 验收 138/138、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5.1 新增同砚发起会话默认完全权限设置、内置角色默认 read/write 可调，以及首屏快照加载优化；v1.5 的 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` `display` 能力与 `delegateRoleTag` 能力声明保留；经纬仓库由其负责方同步，本仓库不改经纬代码。
+当前状态：v1.3 / v1.4 / v1.5.2 同砚侧已实现并通过独立复审；完整单测 415/415、隔离 UI 验收 138/138、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5.2 移除公开仓库的默认路由池/个人 provider 与模型名单，路由只使用用户设置；v1.5.1 新增同砚发起会话默认完全权限设置、内置角色默认 read/write 可调，以及首屏快照加载优化；v1.5 的 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` `display` 能力与 `delegateRoleTag` 能力声明保留；经纬仓库由其负责方同步，本仓库不改经纬代码。
 
 高版本适配：DSH 0.2.2-rc.5（当前安装）与 0.3.0-rc.5（refs）双宿主均完成插件 ESM 加载/fetch RPC/任务读取/通知消费验收；0.3.0 的 Cordis 4.2.1 root 访问、关键服务方法（sessionController/workspaceRegistry/agentPresets/llm/sessionQuery/workingDirectory）与客户端 `slots.inject`/`register`、`settings.section`/`conversation.view` 槽位经源码核对保留。同一 `client.js` 在 React 18.3.1 隔离浏览器桥下通过 138/138；在 DSH Desktop 0.3.0-rc.5 实际携带的 React 19.3.1 动态模块分块下同样通过 138/138，实际桌面进程已加载同砚 1.5.1（`collab_status` 正常，启动后无同砚相关崩溃）；高版本完整桌面整机 UI 仍以隔离样本 RPC 验收，非真实任务库端到端。
 
 角色能力：`collab_spawn` 支持 `review` / `develop` / `research` / `verify` / `docs` 内置角色与启用的 `custom.<slug>` 自定义角色。默认权限：`spawnPermissionPreset` 默认 `danger-full-access`（可在设置页切换 `workspace-write`），仅作用于同砚发起的协作角色会话；内置角色默认 read/write 可在“角色管理”分别调整（`roleDefaultAccessModes`），自定义角色由“角色管理”维护（严格 schema、软删除保留历史且不复用 ID、建议范围仅 UI 预填、`modelRoute` 仅作用于新 spawn 会话）。`collab_delegate` 可选 `roleTag` 只作展示/审计；角色默认不替代任务显式权限，`write` 始终要求显式绝对 `repoPath` 与合法相对 `writeScopes`；legacy `collab_review`/`review/create` 旧行为保留。架构决策见源码仓库 `docs/adr/0001-collab-roles-v1.3.md` 与 `docs/adr/0002-collab-bridge-v1.5.md`（生命周期文档只随源码仓库保留，不随运行包发布）。
 
-失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底保持既有厂商/模型顺序，并可在设置页“自动重跑兜底路由池”逐行自定义（留空使用内置顺序，新增 `omniai-me`、`jarvisai` 兜底）；旧任务的 fallback 路由在派发前按当前目录刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
+失败/中断只读委派会自动重排续跑（写任务与无来源归档目标保持保守）；旧记录缺 `accessMode` 按只读处理，fallback-only 旧审查元数据按通用只读派发恢复。自动重跑兜底只使用用户在设置页“路由池”逐行填写的 `provider/model`；代码不内置任何厂商/模型默认名单，路由池留空时不会自动兜底。旧任务的 fallback 路由在派发前按当前目录和当前设置刷新。归档等待统一按 `temporaryArchiveMinutes`（默认5分钟已由当前设置采用，旧 `reusedArchiveHours` 只读忽略），审查会话自动命名为“审查：<源会话标题>”并已回填旧记录，新开审查会自动立即归档同来源旧审查对话。发布说明与能力边界见本文件及 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 入口与视图
 
@@ -26,13 +26,11 @@
 
 「被审代码目录」默认取来源对话当前执行目录，填写相对/绝对代码路径可覆盖它；「对话所属工作区」以官方 `workspaceRegistry.sessionIds` 登记为准。代码 `repoPath`、执行工作目录 `cwd` 与会话工作区归属分开保存。自动新建的审查会话固定挂载 `dsh-stack`，沿用来源实际工作区归属，保留来源未归属语义；源码目录需要时由审查者通过 `working_directory` 切换。预设或模型无法核实则失败，不退回默认模式。手选已有审查目标时沿用目标自身的归属、模型、深度与预设。
 
-DSH 设置页中的「同砚」可持久调节：审查供应商、模型、自动重跑兜底路由池（每行一个 `provider/model`，留空使用内置顺序）、默认目录、智能工作区、刷新间隔、默认视图（关系/逐任务）、统计栏显示、完成/取消移入历史规则、自动归档开关、临时审查等待分钟数（默认 30）、旧复用等待小时数（只读兼容，已并入临时等待）、后台归档并发 `archiveConcurrency`（默认 1）、历史默认保留天数（0 表示全部保留）。全部设置由服务端校验并持久化，非法、未知字段或错误类型会被拒绝；固定协作只能通过带来源会话校验的 `relationship/action` 修改，不能通过通用设置接口写入。
+DSH 设置页中的「同砚」可持久调节：审查供应商、模型、路由池（每行一个 `provider/model`；留空不启用默认池）、默认目录、智能工作区、刷新间隔、默认视图（关系/逐任务）、统计栏显示、完成/取消移入历史规则、自动归档开关、临时审查等待分钟数（默认 30）、旧复用等待小时数（只读兼容，已并入临时等待）、后台归档并发 `archiveConcurrency`（默认 1）、历史默认保留天数（0 表示全部保留）。全部设置由服务端校验并持久化，非法、未知字段或错误类型会被拒绝；固定协作只能通过带来源会话校验的 `relationship/action` 修改，不能通过通用设置接口写入。
 
 旧 `maxConcurrent` 只保留历史值和只读展示，不再限制任务派发或归档批次；调度策略固定为 `target-session`。`archiveConcurrency` 只控制后台归档并发，0 表示按候选数量不限 worker，不影响任务队列。归档等待时间为 0 时立即进入候选，但仍要满足全部安全守卫。
 
-新建审查首选默认 `xingchiapi-me/gpt-6.3-astra`（显式选定供应商/模型优先），思考深度按 `max` → `xhigh` → `high` → `medium` → `low` → `off` 取模型目录支持的最高可用者。自动重跑失败兜底默认顺序（可在设置页自定义覆盖）：
-
-`xingchiapi-me/gpt-6.3-astra` → `omniai-me/gpt-6.3-astra` → `xingchiapi/gpt-6.3-astra` → `omniai/gpt-6.3-astra` → `xingchiapi/gpt-6.2-sol` → `openminds-me/gpt-6.1-sol` → `openminds/gpt-6.1-sol` → `jarvisai/gpt-6.1-sol` → `openminds-me/gpt-6.3-astra` → `jarvisai-me/gpt-6.3-astra` → `jarvisai/gpt-6.3-astra`（默认兜底池不含 `openminds/gpt-6.3-astra`）。设置页可逐行编辑该顺序；空列表恢复内置顺序，自动跳过当前目录没有或没有可用推理等级（`max`/`xhigh`/`high`/`medium`/`low`/`off`）的条目。
+新建审查首选由设置中的审查供应商/模型决定，思考深度按 `max` → `xhigh` → `high` → `medium` → `low` → `off` 取模型目录支持的最高可用者。未指定首选模型时，如果路由池非空则取池中第一条当前目录可用且支持上述推理等级的路由；两者都为空时创建会提示先配置，不会猜测默认厂商/模型。自动重跑兜底只使用设置页填写的路由池（每行一个 `provider/model`），代码不内置任何默认名单；路由池留空时不会自动兜底。
 
 真实模型目录确认缺失或不支持 `max`/`xhigh`/`high`/`medium`/`low`/`off` 任一等级的模型不会进入候选，候选耗尽时失败。每个供应商/模型组合连续两次可核实的上游 HTTP 失败才切换到下一个组合，不循环；成功响应清零连续失败，已有工具结果、待处理输入、路由外部变化、未知错误和投递不确定时停止，不重放已完成步骤。网络超时和未知错误保持保守处理；本地测试不冒充真实上游重试证据。
 
@@ -70,6 +68,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 415/415（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块下亦为 138/138），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.1，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 415/415（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块下亦为 138/138），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.2，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前本地发布版本 `v1.5.1` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。远端 `main` 与 `v1.5.1` tag 已推送（提交 `cc99c6d`），当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。
+当前本地发布版本 `v1.5.2` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.5.2` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。

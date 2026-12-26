@@ -344,13 +344,13 @@ window.__ModuleLoader__.load({
       return normalized
     }
     function routePoolPatch(value) {
-      if (!Array.isArray(value) && typeof value !== 'string') throw new Error('自动重跑路由池须每行一个 provider/model，例如 xingchiapi-me/gpt-6.3-astra。')
+      if (!Array.isArray(value) && typeof value !== 'string') throw new Error('路由池须每行一个 provider/model。')
       const rows = Array.isArray(value) ? value : String(value ?? '').split(/\r?\n/)
       const routes = []
       for (const row of rows) {
         const entry = typeof row === 'string' ? row.trim() : ''
         if (!entry) continue
-        if (entry.length > 160 || !/^[^\s/]+\/[^\s/]+$/.test(entry)) throw new Error('自动重跑路由池须每行一个 provider/model，例如 xingchiapi-me/gpt-6.3-astra。')
+        if (entry.length > 160 || !/^[^\s/]+\/[^\s/]+$/.test(entry)) throw new Error('路由池须每行一个 provider/model。')
         if (!routes.includes(entry)) routes.push(entry)
       }
       if (routes.length > 64) throw new Error('自动重跑路由池最多 64 条。')
@@ -1300,22 +1300,22 @@ window.__ModuleLoader__.load({
               presets.length === 0 && h('option', { value: draft.reviewPreset }, draft.reviewPreset),
               presets.length > 0 && !presets.some(row => row.id === draft.reviewPreset) && h('option', { value: draft.reviewPreset }, `${draft.reviewPreset}（宿主不可用，将退化 ${'standard'}）`),
               presets.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
-            h('p', { className: 'ty-note', role: 'note' }, '固定默认策略：首选默认 星驰api(me) 的 gpt-6.3-astra（Openmind(me) 仍在兜底池）；自动重跑兜底顺序：xingchiapi-me/gpt-6.3-astra → omniai-me/gpt-6.3-astra → xingchiapi/gpt-6.3-astra → omniai/gpt-6.3-astra → xingchiapi/gpt-6.2-sol → openminds-me/gpt-6.1-sol → openminds/gpt-6.1-sol → jarvisai/gpt-6.1-sol → openminds-me/gpt-6.3-astra → jarvisai-me/gpt-6.3-astra → jarvisai/gpt-6.3-astra（不含 openminds/gpt-6.3-astra）；思考深度使用目录支持的最高等级（max / xhigh / high / medium / low / off 中最高可用者）。实际采用参数以任务记录为准。'),
+            h('p', { className: 'ty-note', role: 'note' }, '没有内置模型或兜底名单：先在下方选择审查供应商与模型，或填写自定义路由池；未指定首选模型且路由池非空时取路由池第一条可用路由。思考深度使用目录支持的最高等级（max / xhigh / high / medium / low / off 中最高可用者），实际参数以任务记录为准。'),
             h('div', { className: 'ty-form-row' },
-              h('label', null, '审查供应商', h('select', { name: 'reviewProvider', value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '跟随当前会话'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
-              h('label', null, '审查模型', h('select', { name: 'reviewModel', value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '供应商默认模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
+              h('label', null, '审查供应商', h('select', { name: 'reviewProvider', value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '请选择审查供应商'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
+              h('label', null, '审查模型', h('select', { name: 'reviewModel', value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '请选择审查模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
             h('p', { className: 'ty-note' }, '预设列表来自宿主；默认 dsh-stack，宿主没有该预设时自动退化到 standard。模型目录来自宿主已配置的供应商。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '自动重跑兜底路由池'),
-            h('label', null, '自定义兜底路由（每行 provider/model，留空使用内置默认）',
+            h('label', null, '路由池（每行 provider/model；留空不启用默认池）',
               h('textarea', {
                 name: 'routePool',
                 rows: 6,
                 value: Array.isArray(draft.routePool) ? draft.routePool.join('\n') : '',
                 disabled: busy,
-                placeholder: '每行一个 provider/model；留空使用内置默认，例如：\nxingchiapi-me/gpt-6.3-astra\nomniai-me/gpt-6.3-astra\nxingchiapi/gpt-6.3-astra',
+                placeholder: '每行一个 provider/model；留空则不启用自动兜底路由。例如：provider/model',
                 onChange: event => update('routePool', event.target.value.split(/\r?\n/)),
               }),
-              h('small', null, '按从上到下顺序尝试；当前目录中没有或没有任何可用推理等级（max/xhigh/high/medium/low/off）的条目会被跳过。'))),
+              h('small', null, '按从上到下顺序尝试；也是未指定首选模型时的首选池；留空不会自动添加任何默认 provider/模型。当前目录没有或没有可用推理等级（max/xhigh/high/medium/low/off）的条目会被跳过。'))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '审查工作区'),
             h('label', null, '默认工作区', h('input', { required: true, value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.smartWorkspace, disabled: busy, onChange: event => update('smartWorkspace', event.target.checked) }), '智能选择工作区'), h('p', { className: 'ty-note' }, '开启时优先复用宿主识别到的合适工作区；无法匹配时使用默认工作区。')),

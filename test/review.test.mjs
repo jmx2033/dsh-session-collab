@@ -147,7 +147,13 @@ async function fixture({ astraProviders = ['openminds-me', 'xingchiapi-me'], glo
       model: { current: () => ({ provider: 'source-provider', model: 'source-model' }) },
     },
   }
-  const config = { stateFile, reviewSettings: { defaultWorkspace } }
+  const config = {
+    stateFile,
+    reviewSettings: {
+      defaultWorkspace,
+      ...(astraProviders[0] ? { reviewProvider: astraProviders[0], reviewModel: 'gpt-6.3-astra' } : {}),
+    },
+  }
   const delegateCalls = []
   const service = {
     tools: {
@@ -714,6 +720,7 @@ test('review creation mounts dsh-stack and the selected max-depth Astra model be
   sourceWorkspace.sessionIds.push(f.exec.agent.id)
   assert.equal(f.sessionMap.size, 0)
   const reviews = f.createService()
+  await reviews.updateSettings({ reviewProvider: 'xingchiapi-me', reviewModel: 'gpt-6.3-astra', routePool: ['openminds-me/gpt-6.1-sol'] })
   const args = {
     sourceSessionId: f.exec.agent.id,
     task: '检查缓存读写边界',
@@ -862,53 +869,52 @@ test('duplicate review awaits controlled restore and aborts the duplicate result
   assert.equal(first.taskId, 'task-1')
 })
 
-test('unavailable primary Astra route selects another catalogued Astra provider before Sol', async t => {
+test('unavailable explicit primary fails instead of selecting a built-in fallback route', async t => {
   const f = await fixture({ astraProviders: ['xingchiapi-me'] })
   t.after(f.dispose)
-  await f.createService().updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra' })
-  const receipt = await f.createService().create({
+  const reviews = f.createService()
+  await reviews.updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra' })
+  await assert.rejects(reviews.create({
     sourceSessionId: f.exec.agent.id,
     task: '检查部署默认值',
     acceptance: '提供模型与供应商证据',
     requestId: 'req-review-fallback',
-  }, f.exec)
-  assert.equal(receipt.review.provider, 'xingchiapi-me')
-  assert.equal(receipt.review.model, 'gpt-6.3-astra')
-  assert.match(receipt.review.fallbackReason, /创建前切换/)
-  assert.deepEqual(receipt.review.fallbackRoutes, [])
+  }, f.exec), /审查模型不可用.*openminds-me\/gpt-6\.3-astra/)
+  assert.equal(f.delegateCalls.length, 0)
 })
 
-test('review fallback pool follows the explicit numbered order and adds omniai-me', async t => {
-  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'xingchiapi', 'omniai', 'omniai-me', 'jarvisai', 'jarvisai-me'] })
+test('empty routePool adds no fallback routes, while configured pool can supply the primary and fallbacks', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'omniai-me', 'jarvisai'] })
   t.after(f.dispose)
-  f.modelRows.get('xingchiapi').push({ id: 'gpt-6.2-sol', name: 'Sol 6.2' })
   const reviews = f.createService()
   await reviews.updateSettings({ reviewProvider: 'xingchiapi-me', reviewModel: 'gpt-6.3-astra' })
-  const receipt = await reviews.create({ task: 'All approved routes', acceptance: 'No unrelated routes', requestId: 'eleven-routes' }, f.exec)
-  const all = [receipt.review, ...receipt.review.fallbackRoutes]
-  assert.deepEqual(all.map(row => `${row.provider}/${row.model}`), [
-    'xingchiapi-me/gpt-6.3-astra',
-    'omniai-me/gpt-6.3-astra', 'xingchiapi/gpt-6.3-astra', 'omniai/gpt-6.3-astra', 'xingchiapi/gpt-6.2-sol',
-    'openminds-me/gpt-6.1-sol', 'openminds/gpt-6.1-sol', 'jarvisai/gpt-6.1-sol',
-    'openminds-me/gpt-6.3-astra', 'jarvisai-me/gpt-6.3-astra', 'jarvisai/gpt-6.3-astra',
-  ])
-  assert.equal(all.some(row => row.provider === 'openminds' && row.model === 'gpt-6.3-astra'), false)
-  assert.equal(new Set(all.map(row => `${row.provider}/${row.model}/${row.reasoningEffort}`)).size, 11)
-  assert.ok(all.every(row => row.reasoningEffort === 'max'))
+  const explicit = await reviews.create({ task: 'No built-in fallback', acceptance: 'Only configured routes', requestId: 'empty-pool' }, f.exec)
+  assert.equal(explicit.review.provider, 'xingchiapi-me')
+  assert.deepEqual(explicit.review.fallbackRoutes, [])
+
+  await reviews.updateSettings({
+    reviewProvider: '', reviewModel: '',
+    routePool: ['omniai-me/gpt-6.3-astra', 'missing/model', 'jarvisai/gpt-6.3-astra'],
+  })
+  const fromPool = await reviews.create({ task: 'Pool primary', acceptance: 'Use configured order', requestId: 'pool-primary' }, f.exec)
+  assert.equal(fromPool.review.provider, 'omniai-me')
+  assert.equal(fromPool.review.model, 'gpt-6.3-astra')
+  assert.equal(fromPool.review.reasoningEffort, 'max')
+  assert.deepEqual(fromPool.review.fallbackRoutes.map(row => `${row.provider}/${row.model}`), ['jarvisai/gpt-6.3-astra'])
+
+  await reviews.updateSettings({ reviewProvider: '', reviewModel: '', routePool: [] })
+  await assert.rejects(reviews.create({ task: 'No routes configured', acceptance: 'Fail clearly', requestId: 'no-routes' }, f.exec), /尚未配置审查模型/)
 })
 
-test('refreshReviewRoutes keeps the legacy primary and rebuilds the explicit fallback order', async t => {
-  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'xingchiapi', 'omniai', 'omniai-me', 'jarvisai', 'jarvisai-me'] })
+test('refreshReviewRoutes leaves the primary intact and returns no fallback when routePool is empty', async t => {
+  const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'omniai-me', 'jarvisai'] })
   t.after(f.dispose)
-  f.modelRows.get('xingchiapi').push({ id: 'gpt-6.2-sol', name: 'Sol 6.2' })
   const refreshed = await f.createService().refreshReviewRoutes({
     provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max',
   })
-  assert.deepEqual(refreshed.fallbackRoutes.map(row => `${row.provider}/${row.model}`), [
-    'omniai-me/gpt-6.3-astra', 'xingchiapi/gpt-6.3-astra', 'omniai/gpt-6.3-astra', 'xingchiapi/gpt-6.2-sol',
-    'openminds-me/gpt-6.1-sol', 'openminds/gpt-6.1-sol', 'jarvisai/gpt-6.1-sol',
-    'openminds-me/gpt-6.3-astra', 'jarvisai-me/gpt-6.3-astra', 'jarvisai/gpt-6.3-astra',
-  ])
+  assert.equal(refreshed.fallbackProvider, '')
+  assert.equal(refreshed.fallbackModel, '')
+  assert.deepEqual(refreshed.fallbackRoutes, [])
 })
 
 test('custom routePool setting overrides fallback order for new and legacy reviews', async t => {
@@ -930,12 +936,14 @@ test('custom routePool setting overrides fallback order for new and legacy revie
   ])
 })
 
-test('candidate pool omits unavailable and unsupported-depth routes and fails when exhausted', async t => {
+test('configured candidate pool omits unavailable and unsupported-depth routes and fails when exhausted', async t => {
   const f = await fixture({ astraProviders: ['openminds-me', 'xingchiapi-me', 'openminds', 'omniai'] })
   t.after(f.dispose)
   const resolveInfo = f.llm.resolveModelInfo
   f.llm.resolveModelInfo = async (provider, model) => provider === 'omniai' ? { reasoning: { efforts: [{ id: 'unsupported-depth' }] } } : resolveInfo(provider, model)
-  const receipt = await f.createService().create({ task: 'Available routes only', acceptance: 'No low-depth fallback', requestId: 'partial-pool' }, f.exec)
+  const reviews = f.createService()
+  await reviews.updateSettings({ routePool: ['omniai/gpt-6.3-astra', 'xingchiapi-me/gpt-6.3-astra'] })
+  const receipt = await reviews.create({ task: 'Available routes only', acceptance: 'No low-depth fallback', requestId: 'partial-pool' }, f.exec)
   assert.ok(receipt.review.fallbackRoutes.every(row => row.provider !== 'omniai' && row.provider !== 'xingchiapi'))
   f.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'unsupported-depth' }] } })
   await assert.rejects(() => f.createService().create({ task: 'No routes', acceptance: 'Fail closed', requestId: 'exhausted-pool' }, f.exec), /max\/xhigh/)
@@ -1015,7 +1023,7 @@ test('review recovery adopts a valid live model selection instead of forcing the
   }, f.exec)
   const id = f.delegateCalls[0].args.targetSessionId
   const agent = f.sessionMap.get(id)
-  agent.model.select({ provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
+  agent.model.select({ provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
   assert.notDeepEqual(agent.model.current(), {
     provider: receipt.review.provider,
     model: receipt.review.model,
@@ -1023,11 +1031,11 @@ test('review recovery adopts a valid live model selection instead of forcing the
   })
   assert.equal(await acquireReviewAgent(f.ctx, id, receipt.review), agent)
   assert.deepEqual(agent.model.current(), {
-    provider: 'openminds-me',
+    provider: 'xingchiapi-me',
     model: 'gpt-6.3-astra',
     reasoningEffort: 'max',
   })
-  assert.equal(receipt.review.provider, 'openminds-me')
+  assert.equal(receipt.review.provider, 'xingchiapi-me')
   assert.equal(receipt.review.model, 'gpt-6.3-astra')
 })
 

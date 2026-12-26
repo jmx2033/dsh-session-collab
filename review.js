@@ -17,18 +17,6 @@ function currentPluginVersion() {
 
 export { loadSettings }
 
-const MAIN_MODEL = 'gpt-6.3-astra'
-const ROUTE_CANDIDATES = [
-  ['xingchiapi-me', MAIN_MODEL], ['openminds-me', MAIN_MODEL], ['openminds', MAIN_MODEL], ['xingchiapi', MAIN_MODEL], ['omniai', MAIN_MODEL],
-  ['openminds-me', 'gpt-6.1-sol'], ['openminds', 'gpt-6.1-sol'], ['xingchiapi', 'gpt-6.2-sol'],
-  ['jarvisai', 'gpt-6.1-sol'], ['jarvisai', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['omniai-me', MAIN_MODEL],
-]
-// User's explicit fallback priority (numbers refer to the published list): 6, add omniai-me, 8, 9, 3, 1, 2, 4, 5, 11, 10.
-const FALLBACK_ROUTE_CANDIDATES = [
-  ['xingchiapi-me', MAIN_MODEL], ['omniai-me', MAIN_MODEL], ['xingchiapi', MAIN_MODEL], ['omniai', MAIN_MODEL],
-  ['xingchiapi', 'gpt-6.2-sol'], ['openminds-me', 'gpt-6.1-sol'], ['openminds', 'gpt-6.1-sol'], ['jarvisai', 'gpt-6.1-sol'],
-  ['openminds-me', MAIN_MODEL], ['jarvisai-me', MAIN_MODEL], ['jarvisai', MAIN_MODEL],
-]
 const EFFORT_PRIORITY = ['max', 'xhigh', 'high', 'medium', 'low', 'off']
 const FLOATING_SESSION_APPEND = /cannot append outside a SessionStore/i
 const PROVIDER_CATALOG_CALL_TIMEOUT_MS = 5000
@@ -253,7 +241,7 @@ function routeKey(route) {
   return `${route.provider}\u0000${route.model}\u0000${route.reasoningEffort}`
 }
 
-async function routePool(ctx, catalog, candidates = ROUTE_CANDIDATES) {
+async function routePool(ctx, catalog, candidates = []) {
   const available = new Set(catalog.map(provider => provider.id))
   return (await Promise.all(candidates.filter(([provider]) => available.has(provider))
     .map(([provider, model]) => findRoutes(ctx, [provider], model)))).flatMap(result => result.routes)
@@ -270,7 +258,7 @@ function orderedFallbackRoutes(pool, primary) {
 }
 
 function fallbackCandidates(settings) {
-  if (!Array.isArray(settings?.routePool) || settings.routePool.length === 0) return FALLBACK_ROUTE_CANDIDATES
+  if (!Array.isArray(settings?.routePool)) return []
   return settings.routePool.map(entry => {
     const slash = entry.indexOf('/')
     return [entry.slice(0, slash), entry.slice(slash + 1)]
@@ -291,20 +279,26 @@ async function chooseRoutePlan(ctx, catalog, settings) {
   if (settings.reviewProvider && !settings.reviewModel) {
     throw new TypeError('已指定审查供应商，请同时选择一个模型；系统不会猜测供应商默认模型。')
   }
-  const pool = await routePool(ctx, catalog)
-  const requestedModel = settings.reviewModel || MAIN_MODEL
-  const primaryResult = settings.reviewProvider ? await findRoutes(ctx, [settings.reviewProvider], requestedModel) : { routes: pool }
-  let primary = primaryResult.routes[0]
-  let fallbackReason = ''
-  if (!primary) {
-    primary = pool[0]
-    if (!primary) throw new Error(`审查模型不可用；${requestedModel}及批准的候选池没有支持 max/xhigh/high/medium/low/off 的可用路由。`)
-    fallbackReason = `首选 ${requestedModel} 路由不可用，创建前切换为 ${primary.provider}/${primary.model} (${primary.reasoningEffort})。`
+  if (!settings.reviewProvider && settings.reviewModel) {
+    throw new TypeError('已指定审查模型，请同时选择审查供应商。')
   }
-  const fallbackPool = await routePool(ctx, catalog, fallbackCandidates(settings))
+  const configuredPool = await routePool(ctx, catalog, fallbackCandidates(settings))
+  let primary
+  let fallbackReason = ''
+  if (settings.reviewProvider) {
+    const primaryResult = await findRoutes(ctx, [settings.reviewProvider], settings.reviewModel)
+    primary = primaryResult.routes[0]
+    if (!primary) throw new Error(`审查模型不可用；所选 ${settings.reviewProvider}/${settings.reviewModel} 没有支持 max/xhigh/high/medium/low/off 的可用路由。`)
+  } else {
+    if (configuredPool.length === 0) {
+      throw new Error('尚未配置审查模型；请在设置中选择审查供应商与模型，或填写自动重跑兜底路由池。')
+    }
+    primary = configuredPool[0]
+    fallbackReason = `未指定首选模型，使用配置的路由池首选 ${primary.provider}/${primary.model} (${primary.reasoningEffort})。`
+  }
   return {
     ...primary,
-    ...fallbackFields(orderedFallbackRoutes(fallbackPool, primary)),
+    ...fallbackFields(orderedFallbackRoutes(configuredPool, primary)),
     fallbackReason,
   }
 }

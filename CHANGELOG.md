@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.5.2] - 2026-12-27
+
+- 公开仓库移除默认路由池配置：删除 `review.js` 中写死的供应商/模型首选和兜底候选名单；`routePool` 默认空列表，不再自动回退到任何内置个人名单。设置页/README 同步删除个人 provider 示例与默认顺序说明。
+- 路由只使用用户配置：设置 `reviewProvider + reviewModel` 作为首选；未指定首选时取用户路由池中第一条当前目录可用且支持 `max/xhigh/high/medium/low/off` 的条目；两者都未配置时明确报错提示先配置，不猜测默认模型。用户路由池的过滤、顺序、刷新和自动重跑行为保留；`modelRoute` 与自定义角色路由不变。
+- 验证：`npm test` 415/415（0.3.0-rc.5 参考宿主）、`test/ui-acceptance.mjs` 138/138（React 18.3.1 及 DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块）、双宿主 Host HTTP 合同通过。
+
 ## [1.5.1] - 2026-12-26
 
 - 新增“同砚发起会话默认权限”设置 `spawnPermissionPreset`：默认 `danger-full-access`（完全权限、无需逐会话审批），可在设置页切换为 `workspace-write`；新建或恢复 spawn 协作角色会话时应用，任务 `accessMode/writeScopes` 守卫仍决定实际读写范围。

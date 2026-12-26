@@ -747,7 +747,7 @@ test('fixed model strategy is a read-only note and offers no reasoning-depth con
   const view=component(ui.SettingsView, { api: {} }, [{ ...ui.DEFAULTS, version: '1.0.8' }, [], '', false, false, 0])
   const output=text(view)
   assert.match(output, /同砚 v1\.0\.8/)
-  for(const value of ['gpt-6.3-astra','gpt-6.1-sol','Openmind(me)','星驰api(me)','max / xhigh']) assert.ok(output.includes(value))
+  for(const value of ['没有内置模型或兜底名单','自定义路由池','max / xhigh']) assert.ok(output.includes(value))
   assert.ok(find(view, node=>node.props?.role==='note'))
   assert.ok(!find(view, node=>['input','select'].includes(node.type)&&/reasoning|effort|depth/i.test(node.props?.name||'')))
 })
