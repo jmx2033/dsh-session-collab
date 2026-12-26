@@ -964,8 +964,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         if (args?.collabRoleId !== recordRoleId) {
           throw new Error('requestId was already used for a different collaboration request')
         }
-        const legacyRouteExplicit = record.modelRouteExplicit === undefined && recordRoleId === 'review' && Boolean(record.modelRoute)
-        if ((record.modelRouteExplicit === true || legacyRouteExplicit) && args?.modelRoute === undefined) {
+        if (record.modelRouteExplicit === true && args?.modelRoute === undefined) {
           throw new Error('requestId was already used for a different collaboration request')
         }
         let recordAccess

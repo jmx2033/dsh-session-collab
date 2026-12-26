@@ -427,6 +427,34 @@ test('legacy explicit-modelRoute review receipt fingerprint replays compatibly b
   assert.equal(replay.duplicateRequest, true)
   assert.equal(replay.taskId, first.taskId)
   await assert.rejects(reviews.spawn({ ...base, modelRoute: { ...explicit, model: 'gpt-6.3-astra' } }, f.exec), /different collaboration request/)
+  const legacyNoRouteReplay = await reviews.spawn(base, f.exec)
+  assert.equal(legacyNoRouteReplay.duplicateRequest, true)
+  assert.equal(legacyNoRouteReplay.taskId, first.taskId)
+})
+
+test('old host-default modelRoute record without explicitness marker replays without route', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const base = { collabRoleId: 'review', sourceSessionId: f.exec.agent.id, task: '宿主默认旧形状', acceptance: '旧记录', repoPath: f.repository, requestId: 'legacy-host-default' }
+  const first = await reviews.spawn(base, f.exec)
+  await updateReviewState(f.config, next => {
+    const record = next.requests.find(row => row.requesterId === f.exec.agent.id && row.requestId === 'legacy-host-default')
+    record.modelRoute = { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' }
+    delete record.modelRouteExplicit
+    return true
+  })
+  const replay = await reviews.spawn(base, f.exec)
+  assert.equal(replay.duplicateRequest, true)
+  assert.equal(replay.taskId, first.taskId)
+})
+
+test('new explicit modelRoute record rejects a retry that omits the route', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const base = { collabRoleId: 'review', sourceSessionId: f.exec.agent.id, task: '新显式路由', acceptance: '缺 route', repoPath: f.repository, requestId: 'new-explicit-route' }
+  await reviews.spawn({ ...base, modelRoute: { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' } }, f.exec)
   await assert.rejects(reviews.spawn(base, f.exec), /different collaboration request/)
 })
 

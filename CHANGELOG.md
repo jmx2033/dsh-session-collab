@@ -5,7 +5,7 @@
 - 完成同砚侧 v1.5 经纬对接公开合同：新增 `sessionApi.tasks.get({ taskId })`（`TASK_READ_API_VERSION = 1`），提供版本化、只读安全投影的最终任务读取，含 `summary/changedFiles/openIssues/artifacts/checks` 明细，不返回 `rolePolicy`、内部事件或审查字段；任务不存在返回 `null`。
 - `roleSessions` 新增独立、可选、能力协商的 `displayMetadata`：`ensure/create` 可接收顶层 `display`（`roleLabel`/`titlePrefix`），仅用于新建或结构滚动后的角色会话标题，不进入 `ROLE_SNAPSHOT_FIELDS`、`config` 或配置指纹，不重命名已有会话；旧记录形状不变。另声明 `delegateRoleTag` 可选能力，经纬仅在能力存在时发送 `roleTag`。
 - 明确边界：v1.5 只做同砚侧公开合同与兼容性；经纬适配器/运行时与跨包联调由经纬负责方同步，不修改经纬仓库。`roleSessions` 仍以全局 `roleId` 为键，模型仍只用 `preset/provider/model`，`reasoningEffort/routePool/fallback` 留在 spawn 角色路由。
-- 新增 ADR 0002；`test/public-task-read.test.mjs`、`test/role-sessions.test.mjs`、真实宿主 `test/host-rpc-acceptance.mjs` 覆盖公开读取、display 能力、原子结果与旧合同回归。当前全量 `npm test` **405/405**、双宿主验收通过。
+- 新增 ADR 0002；`test/public-task-read.test.mjs`、`test/role-sessions.test.mjs`、真实宿主 `test/host-rpc-acceptance.mjs` 覆盖公开读取、display 能力、原子结果与旧合同回归。当前全量 `npm test` **407/407**、双宿主验收通过；docs 路线图/ADR 纳入发布包。
 
 ## [1.4.0] - 2026-12-26
 
