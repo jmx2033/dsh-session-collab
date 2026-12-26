@@ -775,7 +775,7 @@ window.__ModuleLoader__.load({
       }
       function update(key, value) { setForm(old => ({ ...old, [key]: value })); setError('') }
       function chooseRole(value) {
-        const role = collabRoleOption(value)
+        const role = collabRoleOption(value, roleOptions)
         setError('')
         setForm(old => ({ ...old, collabRoleId: role.id, accessMode: role.defaultAccessMode }))
       }

@@ -378,6 +378,34 @@ test('custom role spawn applies role snapshot/policy and modelRoute fallback wit
   assert.equal(f.delegateCalls.length, count)
 })
 
+test('soft-deleted custom role still returns/recovers its existing request by idempotency but rejects new spawns', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const { softDeleteCustomRole } = await import('../collab-role-config.js')
+  await saveCustomRole(f.config, { id: 'custom.architect', label: '架构', defaultAccessMode: 'read', enabled: true })
+  const reviews = f.createService()
+  const args = { collabRoleId: 'custom.architect', sourceSessionId: f.exec.agent.id, task: '幂等保留', acceptance: '旧快照', repoPath: f.repository, requestId: 'custom-deleted-retry' }
+  const first = await reviews.spawn(args, f.exec)
+  await softDeleteCustomRole(f.config, 'custom.architect')
+  const duplicate = await reviews.spawn(args, f.exec)
+  assert.equal(duplicate.duplicateRequest, true)
+  assert.equal(duplicate.taskId, first.taskId)
+  assert.equal(duplicate.collabRoleId, 'custom.architect')
+  await assert.rejects(reviews.spawn({ ...args, task: '新任务', requestId: 'custom-deleted-new' }, f.exec), /unknown or disabled|unknown collab role/)
+})
+
+test('spawn explicit modelRoute changes review-read fingerprint and stays separate from legacy review identity', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const base = { collabRoleId: 'review', sourceSessionId: f.exec.agent.id, task: '指纹区分', acceptance: '显式路由', repoPath: f.repository, requestId: 'route-fingerprint' }
+  const explicit = { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }
+  const first = await reviews.spawn({ ...base, modelRoute: explicit }, f.exec)
+  assert.deepEqual(first.modelRoute, explicit)
+  await assert.rejects(reviews.spawn({ ...base, task: '旧 review 读取同键' }, f.exec), /different collaboration request/)
+  await assert.rejects(reviews.spawn({ ...base, modelRoute: { ...explicit, model: 'gpt-6.3-astra' } }, f.exec), /different collaboration request/)
+})
+
 test('review session title falls back to repo name for prompt-like source titles', async t => {
   const f = await fixture()
   t.after(f.dispose)

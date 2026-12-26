@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
+import { normalizeAccessControl } from './collaboration.js'
 import { buildCollabSessionTitleForRole, collabRolePolicyForDefinition, getBuiltinCollabRole, resolveCollabRoleAccess } from './collab-roles.js'
 import { listCustomRoles, normalizeModelRoute, resolveConfiguredCollabRole, saveCustomRole, softDeleteCustomRole } from './collab-role-config.js'
 import { resolveReviewWorkspace } from './workspace.js'
@@ -545,7 +546,7 @@ function requestFingerprint(args, sourceSessionId) {
 }
 
 function spawnRequestFingerprint(args, sourceSessionId, access) {
-  if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0) {
+  if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0 && !args.modelRoute) {
     return requestFingerprint({ task: args.task, acceptance: args.acceptance, repoPath: args.repoPath }, sourceSessionId)
   }
   return createHash('sha256').update(JSON.stringify({
@@ -678,6 +679,21 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       }
     }
     if (record.modelRoute) await applyModelSelection(ctx, targetAgent, record.modelRoute)
+    else {
+      try {
+        const current = targetAgent?.model?.current?.()
+        if (current && typeof current.provider === 'string' && current.provider && typeof current.model === 'string' && current.model
+          && EFFORT_PRIORITY.includes(current.reasoningEffort)) {
+          record.modelRoute = { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort }
+          await updateReviewState(config, next => {
+            const stored = requestRecord(next, requesterId, requestId)
+            if (!stored) return false
+            stored.modelRoute = record.modelRoute
+            return true
+          })
+        }
+      } catch {}
+    }
     await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
     await service.initialize?.()
 
@@ -925,42 +941,66 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     const suppliedRequestId = typeof args?.requestId === 'string' ? args.requestId.trim() : ''
     if (suppliedRequestId.length > 160) throw new RangeError('requestId exceeds 160 characters')
     const requestId = suppliedRequestId || randomUUID()
-    let role
-    let access
-    let explicitModelRoute
-    let requestedModelRoute
-    try {
-      role = await resolveConfiguredCollabRole(config, args?.collabRoleId)
-      access = resolveCollabRoleAccess(role, { accessMode: args?.accessMode, writeScopes: args?.writeScopes, repoPath: args?.repoPath })
-      explicitModelRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
-      requestedModelRoute = explicitModelRoute || role.modelRoute
-    } catch (error) {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
-    }
-    const resolvedModelRoute = requestedModelRoute
-      ? await resolveRoleModelRoute(ctx, requestedModelRoute).catch(error => { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' }) })
-      : undefined
-    const fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance }, sourceSessionId, access)
     const lockKey = `${requesterId}\u0000${requestId}`
-
     let resumeLegacy = false
     const outcome = await requestLock(lockKey, async () => {
       let state = await loadReviewState(config)
       let record = requestRecord(state, requesterId, requestId)
-      if (record && record.fingerprint !== fingerprint) {
-        throw new Error('requestId was already used for a different collaboration request')
-      }
-      if (record?.receipt) {
-        if (record.accessMode !== 'write' && archiver !== undefined) {
-          if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
-          await archiver.restore(record.sessionId)
+      if (record) {
+        const recordRoleId = record.collabRoleId || 'review'
+        if (args?.collabRoleId !== recordRoleId) {
+          throw new Error('requestId was already used for a different collaboration request')
         }
-        return { ...record.receipt, duplicateRequest: true }
+        let recordAccess
+        let recordExplicitRoute
+        try {
+          const mode = args?.accessMode === undefined ? (record.accessMode ?? 'read') : args.accessMode
+          const scopes = args?.writeScopes === undefined
+            ? (args?.accessMode === undefined ? (record.writeScopes ?? []) : [])
+            : args.writeScopes
+          recordAccess = normalizeAccessControl(mode, scopes)
+          recordExplicitRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
+        } catch (error) {
+          throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
+        }
+        const recordFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: recordExplicitRoute, task, acceptance }, sourceSessionId, recordAccess)
+        if (record.fingerprint !== recordFingerprint) {
+          throw new Error('requestId was already used for a different collaboration request')
+        }
+        if (record.receipt) {
+          if (record.accessMode !== 'write' && archiver !== undefined) {
+            if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
+            await archiver.restore(record.sessionId)
+          }
+          return { ...record.receipt, duplicateRequest: true }
+        }
+        if (record.origin !== 'spawn') {
+          resumeLegacy = true
+          return null
+        }
+        return continueSpawn(record, { task, acceptance, requestId }, exec)
       }
-      if (record && record.origin !== 'spawn') {
-        resumeLegacy = true
-        return null
+
+      let role
+      let access
+      let explicitModelRoute
+      let requestedModelRoute
+      let resolvedModelRoute
+      let fingerprint
+      try {
+        role = await resolveConfiguredCollabRole(config, args?.collabRoleId)
+        access = resolveCollabRoleAccess(role, { accessMode: args?.accessMode, writeScopes: args?.writeScopes, repoPath: args?.repoPath })
+        explicitModelRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
+        requestedModelRoute = explicitModelRoute || role.modelRoute
+      } catch (error) {
+        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
       }
+      if (requestedModelRoute) {
+        resolvedModelRoute = await resolveRoleModelRoute(ctx, requestedModelRoute).catch(error => {
+          throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
+        })
+      }
+      fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance }, sourceSessionId, access)
 
       if (!record) {
         const settings = await loadSettings(config)
