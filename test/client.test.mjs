@@ -411,6 +411,17 @@ test('selecting a loaded custom role updates the collaboration form without fall
   assert.match(text(dialog), /自定义角色/)
 })
 
+test('role list load failure is visible with a retry action in the collaboration dialog', () => {
+  sessionStore.clear()
+  const props = { api: {}, sessionId: 'session-author', onClose() {}, onCreated() {} }
+  const dialog = component(ui.CreateCollaboration, props, [
+    null, { collabRoleId: 'review', task: '', acceptance: '', repoPath: '', accessMode: 'read', writeScopes: '' }, false, '', false, ui.COLLAB_ROLE_OPTIONS, '自定义角色列表读取失败。',
+  ])
+  assert.match(text(dialog), /当前仅显示内置角色/)
+  const retry = find(dialog, node => typeof node.props?.onClick === 'function' && text(node).includes('重试加载角色'))
+  assert.ok(retry)
+})
+
 test('role manager parses model routes and saves a custom role through the role API', async () => {
   const calls = []
   const api = {

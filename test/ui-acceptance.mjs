@@ -33,6 +33,8 @@ const presets=[{id:'dsh-stack',name:'dsh-stack模式'},{id:'standard',name:'stan
 const sessions=[{id:'sample-author',title:'样本 · 主开发',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\main',status:'running',selectable:true},{id:'sample-unassigned-source',title:'样本 · 未登记来源',workspaceId:'__unassigned__',workspaceKind:'unassigned',cwd:'D:\\\\sample\\\\unassigned-session-cwd',status:'idle',selectable:true},{id:'sample-other-source',title:'样本 · 跨目录来源（长名称触达与换行验收）',workspaceId:'sample-workspace-alt',cwd:'D:\\\\sample\\\\alternate',status:'idle',selectable:true},{id:'sample-reviewer',title:'样本 · 审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\review',status:'idle',selectable:true},{id:'sample-reviewer-b',title:'样本 · 忙碌审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\busy-review',status:'running',selectable:true},{id:'sample-global-author',title:'样本 · 全局发起会话',workspaceId:'sample-workspace-main',cwd:'D:\\\\sample\\\\global-author-cwd',status:'idle',selectable:true},{id:'sample-global-reviewer',title:'样本 · 全局审查会话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\global-reviewer-cwd',status:'idle',selectable:true},{id:'sample-archived',title:'样本 · 已归档对话',workspaceId:'sample-workspace-review',cwd:'D:\\\\sample\\\\archive',status:'inactive',selectable:false,unavailableReason:'样本：已归档，无法恢复'}];
 const workspaces=[{id:'sample-workspace-main',title:'样本 · 主工作区',path:'D:\\\\sample\\\\workspace-main'},{id:'sample-workspace-alt',title:'样本 · 其他工作区',path:'D:\\\\sample\\\\workspace-alt'},{id:'sample-workspace-review',title:'样本 · 审查工作区',path:'D:\\\\sample\\\\workspace-review'},{id:'__unassigned__',title:'未分配工作区',path:'',kind:'unassigned'},{id:'sample-workspace-empty',title:'样本 · 空工作区',path:'D:\\\\sample\\\\empty'}];
 const catalog={workspaces,sessions,truncated:false};
+const builtinRoleRows=[{id:'review',label:'审查',titlePrefix:'同砚·审查：',defaultAccessMode:'read',builtin:true},{id:'develop',label:'开发',titlePrefix:'同砚·开发：',defaultAccessMode:'write',builtin:true},{id:'research',label:'调研',titlePrefix:'同砚·调研：',defaultAccessMode:'read',builtin:true},{id:'verify',label:'验证',titlePrefix:'同砚·验证：',defaultAccessMode:'read',builtin:true},{id:'docs',label:'文档',titlePrefix:'同砚·文档：',defaultAccessMode:'write',builtin:true}];
+const customRoleRows=[];
 let reviewSequence=0;
 const tasks=[{id:'sample-review-1',title:'样本 · 客户端协作审查',requesterId:'sample-author',targetSessionId:'sample-reviewer',status:'reviewing',phase:'awaiting-result',task:'样本任务：审查客户端的字段展示与验证证据。',acceptance:'样本标准：实际值可见；保留验证命令与退出码。',repoPath:'D:\\\\dsh-plugins\\\\dsh-session-collab',review:{workspace:'D:\\\\code_review',workspaceReason:'样本：未指定来源仓库，使用默认工作区',provider:'sample-local',model:'sample-review',preset:'dsh-stack',reasoningEffort:'xhigh',fallbackReason:'样本：主模型请求失败，已采用回退模型'},createdAt:'2026-12-14T07:40:00+08:00',updatedAt:'2026-12-14T07:55:00+08:00',events:[{type:'review',title:'样本 · 审查意见',text:'样本记录：右栏需要显示已选择的工作区与原因。',at:'2026-12-14T07:45:00+08:00',sessionId:'sample-reviewer'},{type:'modification',title:'样本 · 字段展示调整',text:'样本记录：补充审查参数与当前阶段。',at:'2026-12-14T07:50:00+08:00',sessionId:'sample-author',changedFiles:['client.js','client.css']},{type:'check',title:'样本 · 验证记录',text:'这里的命令与退出码均为样本输入，不是本次测试结果。',at:'2026-12-14T07:55:00+08:00',sessionId:'sample-author',changedFiles:['test/client.test.mjs'],checks:[{command:'node --test test/client.test.mjs',exitCode:0,output:'样本输出：13 项测试通过。'},{command:'node --check client.js',status:'样本：已运行'}]}]},{id:'sample-unknown-2',title:'样本 · 未知状态任务',requesterId:'sample-author',targetSessionId:'sample-reviewer-b',status:'future-state',createdAt:'2026-12-14T07:30:00+08:00',updatedAt:'2026-12-14T07:35:00+08:00',events:[{type:'blocked',title:'样本 · 等待资料',text:'样本输入：未提供审查配置，按未记录展示。',at:'2026-12-14T07:35:00+08:00'}]}];
 for(let i=1;i<=13;i++)tasks.push({id:'sample-global-'+i,title:'样本 · 全局无关委托 '+i+' · 这是一个较长的标题，用于确认列表会截断而不是挤在一起',requesterId:'sample-global-author',targetSessionId:'sample-global-reviewer',status:'completed',task:'全局公开协作样本',createdAt:'2026-12-14T07:10:00+08:00',updatedAt:'2026-12-14T07:20:00+08:00',events:[]});
@@ -68,6 +70,18 @@ async function call(channel,endpoint,payload){
    const receipt={taskId:created.id,status:created.status};control.reviewLedger[payload.requestId]={payload:clone(payload),receipt};control.reviewFollowups++;tasks.push(created);persistServer();if(control.loseNextReviewResponse){control.loseNextReviewResponse=false;control.lostPayload=clone(payload);persistServer();return {ok:false,error:{message:'样本：服务端已保存并followup，响应丢失'}}}
    return {ok:true,value:clone(receipt)};
   }
+ if(endpoint==='collab/roles/list')return {ok:true,value:{roles:clone([...builtinRoleRows,...customRoleRows])}};
+ if(endpoint==='collab/roles/save'){
+   const role=clone(payload.role);const index=customRoleRows.findIndex(row=>row.id===role.id);
+   if(index>=0)customRoleRows[index]=role;else customRoleRows.push(role);
+   return {ok:true,value:{role,roles:clone([...builtinRoleRows,...customRoleRows])}};
+ }
+ if(endpoint==='collab/roles/delete'){
+   const index=customRoleRows.findIndex(row=>row.id===payload.id);
+   if(index<0)return {ok:false,error:{code:'invalid-input',message:'样本：未知自定义角色'}};
+   const [role]=customRoleRows.splice(index,1);
+   return {ok:true,value:{id:role.id,role,roles:clone([...builtinRoleRows,...customRoleRows])}};
+ }
  if(endpoint==='collab/spawn'){
    if(control.collabHold)await new Promise(resolve=>control.collabPending.push(resolve));
    const created={id:'sample-collab-'+(++reviewSequence),title:'同砚·开发：'+String(payload.task||'').slice(0,24),requesterId:payload.sourceSessionId,targetSessionId:'sample-collab-target-'+reviewSequence,status:'queued',task:payload.task,acceptance:payload.acceptance,repoPath:payload.repoPath||'',accessMode:payload.accessMode||'read',writeScopes:payload.writeScopes||[],origin:'spawn',collabRoleId:payload.collabRoleId,roleLabel:'开发',agentPresetId:'dsh-stack',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()};
@@ -602,6 +616,37 @@ try {
    await evaluate(`fixture.control.collabHold=false;fixture.control.collabPending.splice(0).forEach(fn=>fn())`)
    await wait(`!document.querySelector('[role=dialog]')`)
    await check('collaboration spawn payload omits local origin and creates a task',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='collab/spawn').at(-1);return !!call&&call.payload.collabRoleId==='develop'&&call.payload.accessMode==='write'&&!Object.hasOwn(call.payload,'origin')&&fixture.tasks.some(row=>row.origin==='spawn'&&row.collabRoleId==='develop')})()`)
+
+   await click('角色管理')
+   await wait(`!!document.querySelector('#ty-collab-roles-title')`)
+   await check('role manager lists builtin roles',`document.querySelector('[role=dialog]').innerText.includes('审查（review）')&&document.querySelector('[role=dialog]').innerText.includes('内置')`)
+   await fillProduct('#ty-role-id','custom.architect')
+   await fillProduct('#ty-role-label','架构')
+   await fillProduct('#ty-role-scopes','docs')
+   await fillProduct('#ty-role-model-provider','openminds-me')
+   await fillProduct('#ty-role-model-model','gpt-6.3-astra')
+   await fillProduct('#ty-role-model-effort','xhigh')
+   await click('保存自定义角色')
+   await wait(`document.querySelector('[role=dialog]').innerText.includes('custom.architect')&&document.querySelector('[role=dialog]').innerText.includes('自定义')`)
+   await check('role manager saves a custom role with model route',`fixture.calls.some(c=>c.endpoint==='collab/roles/save'&&c.payload.role.id==='custom.architect'&&c.payload.role.modelRoute.provider==='openminds-me'&&c.payload.role.modelRoute.reasoningEffort==='xhigh')&&document.querySelector('[role=dialog]').innerText.includes('路由 openminds-me/gpt-6.3-astra')`)
+   await click('编辑')
+   await wait(`document.querySelector('#ty-role-id')?.disabled===true&&document.querySelector('#ty-role-id')?.value==='custom.architect'`)
+   await click('取消编辑')
+   await wait(`document.querySelector('#ty-role-id')?.disabled===false`)
+   await click('软删除')
+   await wait(`!document.querySelector('[role=dialog]').innerText.includes('custom.architect')`)
+   await check('role manager soft deletes through the role RPC',`fixture.calls.some(c=>c.endpoint==='collab/roles/delete'&&c.payload.id==='custom.architect')`)
+   await click('关闭')
+   await wait(`!document.querySelector('[role=dialog]')`)
+   await evaluate(`fixture.control.errors['collab/roles/list']='样本：角色列表读取失败'`)
+   await click('角色管理')
+   await wait(`document.querySelector('[role=dialog]')?.innerText.includes('角色列表读取失败')`)
+   await check('role list failure is visible with retry',`document.querySelector('[role=dialog]').innerText.includes('重试读取角色')`)
+   await evaluate(`delete fixture.control.errors['collab/roles/list']`)
+   await click('重试读取角色')
+   await wait(`!document.querySelector('[role=dialog]')?.innerText.includes('角色列表读取失败')&&document.querySelector('[role=dialog]').innerText.includes('审查（review）')`)
+   await click('关闭')
+   await wait(`!document.querySelector('[role=dialog]')`)
 
    assert.deepEqual(errors, [], 'no uncaught browser exceptions')
  measurements.push({check:'no uncaught browser exceptions',passed:true})

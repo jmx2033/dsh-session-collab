@@ -208,6 +208,11 @@ window.__ModuleLoader__.load({
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
+      function loadRoles() {
+        setLoading(true); setError('')
+        api.listCollabRoles().then(value => { setRoles(value.roles || []); setLoading(false) })
+          .catch(err => { setError(err?.message || '无法读取角色列表。'); setLoading(false) })
+      }
       useEffect(() => {
         let alive = true
         api.listCollabRoles().then(value => { if (alive) { setRoles(value.roles || []); setLoading(false) } })
@@ -244,7 +249,7 @@ window.__ModuleLoader__.load({
         h('h3', { id: 'ty-collab-roles-title' }, editingId ? '编辑自定义角色' : '协作角色管理'),
         h('p', null, '内置角色只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
         h('div', { className: 'ty-form' },
-          error && h('p', { className: 'ty-form-error', role: 'alert' }, error),
+          error && h('p', { className: 'ty-form-error', role: 'alert' }, error, !loading && h(Button, { disabled: busy, onClick: loadRoles }, '重试读取角色')),
           loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts' },
             roles.map(role => h(React.Fragment, { key: role.id },
               h('dt', null, `${role.label || role.id}（${role.id}）`), h('dd', null, `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${role.modelRoute ? ` · 路由 ${role.modelRoute.provider}/${role.modelRoute.model}` : ''}`,
@@ -730,28 +735,40 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [confirming, setConfirming] = useState(Boolean(restored))
       const [roleOptions, setRoleOptions] = useState(COLLAB_ROLE_OPTIONS)
+      const [roleListError, setRoleListError] = useState('')
       const ref = useRef(null)
       const requestId = useRef(restored?.requestId || globalThis.crypto?.randomUUID?.() || `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       const locked = Boolean(pendingRequest || restored || pendingError)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
+      function applyRoleList(value) {
+        const builtinIds = new Set(COLLAB_ROLE_OPTIONS.map(row => row.id))
+        const custom = (value?.roles || []).filter(role => role && (role.custom || !builtinIds.has(role.id)))
+          .map(role => ({
+            id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
+            defaultAccessMode: role.defaultAccessMode || 'read',
+            ...(role.repoPath ? { repoPath: role.repoPath } : {}),
+            ...(Array.isArray(role.suggestedWriteScopes) ? { suggestedWriteScopes: role.suggestedWriteScopes } : {}),
+            hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
+          }))
+        setRoleOptions([...COLLAB_ROLE_OPTIONS, ...custom])
+        setRoleListError('')
+      }
+      function loadRoleOptions() {
+        if (typeof api.listCollabRoles !== 'function') return
+        setRoleListError('')
+        api.listCollabRoles().then(value => applyRoleList(value)).catch(err => {
+          setRoleListError(err?.message || '自定义角色列表读取失败。')
+        })
+      }
       useEffect(() => {
         if (typeof api.listCollabRoles !== 'function') return
         let alive = true
-        api.listCollabRoles().then(value => {
-          if (!alive) return
-          const builtinIds = new Set(COLLAB_ROLE_OPTIONS.map(row => row.id))
-          const custom = (value?.roles || []).filter(role => role && (role.custom || !builtinIds.has(role.id)))
-            .map(role => ({
-              id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
-              defaultAccessMode: role.defaultAccessMode || 'read',
-              ...(role.repoPath ? { repoPath: role.repoPath } : {}),
-              ...(Array.isArray(role.suggestedWriteScopes) ? { suggestedWriteScopes: role.suggestedWriteScopes } : {}),
-              hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
-            }))
-          setRoleOptions([...COLLAB_ROLE_OPTIONS, ...custom])
-        }).catch(() => {})
+        setRoleListError('')
+        api.listCollabRoles().then(value => { if (alive) applyRoleList(value) }).catch(err => {
+          if (alive) setRoleListError(err?.message || '自定义角色列表读取失败。')
+        })
         return () => { alive = false }
       }, [api])
       const roleOption = collabRoleOption(form.collabRoleId, roleOptions)
@@ -872,6 +889,7 @@ window.__ModuleLoader__.load({
           pendingError && h('div', { role: 'alert', className: 'ty-form-error' }, pendingError, h(Button, { disabled: busy, onClick: rereadPending }, '重读待核查请求')),
           confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '协作任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), h('p', { className: 'ty-prose' }, `角色：${roleOption.label}（${form.collabRoleId}）；访问模式：${write ? '可写' : '只读'}${write ? `；写入范围：${scopes.join('、')}` : ''}${form.repoPath.trim() ? `；仓库：${form.repoPath.trim()}` : ''}`)) : h(React.Fragment, null,
             h('label', null, '协作角色', h('select', { id: 'ty-collab-role', value: form.collabRoleId, disabled: busy || locked, onChange: event => chooseRole(event.target.value) }, roleOptions.map(row => h('option', { key: row.id, value: row.id }, `${row.label}（${row.id}）`)))),
+            roleListError && h('p', { className: 'ty-form-error', role: 'alert' }, `${roleListError} 当前仅显示内置角色，自定义角色可能未加载。`, h(Button, { disabled: busy || locked, onClick: loadRoleOptions }, '重试加载角色')),
             h('p', { className: 'ty-note' }, roleOption.hint),
             h('label', null, '协作任务', h('textarea', { id: 'ty-collab-task', required: true, maxLength: 24000, value: form.task, disabled: busy || locked, onChange: event => update('task', event.target.value), placeholder: '说明需要审查、实现或调研的范围与关注点' })),
             h('label', null, '验收标准', h('textarea', { id: 'ty-collab-acceptance', required: true, maxLength: 24000, value: form.acceptance, disabled: busy || locked, onChange: event => update('acceptance', event.target.value), placeholder: '例如：指出可复现问题并附文件位置、验证命令，或说明完成的改动与实测结果' })),
