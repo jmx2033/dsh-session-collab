@@ -5,7 +5,9 @@
 - 完成同砚侧 v1.5 经纬对接公开合同：新增 `sessionApi.tasks.get({ taskId })`（`TASK_READ_API_VERSION = 1`），提供版本化、只读安全投影的最终任务读取，含 `summary/changedFiles/openIssues/artifacts/checks` 明细，不返回 `rolePolicy`、内部事件或审查字段；任务不存在返回 `null`。
 - `roleSessions` 新增独立、可选、能力协商的 `displayMetadata`：`ensure/create` 可接收顶层 `display`（`roleLabel`/`titlePrefix`），仅用于新建或结构滚动后的角色会话标题，不进入 `ROLE_SNAPSHOT_FIELDS`、`config` 或配置指纹，不重命名已有会话；旧记录形状不变。另声明 `delegateRoleTag` 可选能力，经纬仅在能力存在时发送 `roleTag`。
 - 明确边界：v1.5 只做同砚侧公开合同与兼容性；经纬适配器/运行时与跨包联调由经纬负责方同步，不修改经纬仓库。`roleSessions` 仍以全局 `roleId` 为键，模型仍只用 `preset/provider/model`，`reasoningEffort/routePool/fallback` 留在 spawn 角色路由。
-- 新增 ADR 0002；`test/public-task-read.test.mjs`、`test/role-sessions.test.mjs`、真实宿主 `test/host-rpc-acceptance.mjs` 覆盖公开读取、display 能力、原子结果与旧合同回归。当前全量 `npm test` **407/407**、双宿主验收通过；路线图/ADR 保留在源码仓库 `docs/`，不随运行包发布。
+- 多角度复审修复：legacy `collab_delegate` 目标在建任务前核验为可验证 primary 会话（拒绝 subagent/未知冷目标）；角色切换清空旧 repoPath/writeScopes，禁用自定义角色不进入新建下拉；公开任务投影对损坏/超长字段 fail-closed 且 task/acceptance 上限与 24000 创建合同对齐。
+- 高版本适配：0.2.2-rc.5 与 0.3.0-rc.5 双宿主加载/路由/任务读取验收通过；0.3.0 Cordis 4.2.1 与关键服务/客户端槽位经源码核对保留；同一 client.js 在 React 18.3.1/19.3.1 隔离桥均通过 135/135 组件验收。完整高版本桌面整机 UI 未在本机复现，列为覆盖缺口。
+- 新增 ADR 0002；`test/public-task-read.test.mjs`、`test/role-sessions.test.mjs`、真实宿主 `test/host-rpc-acceptance.mjs` 覆盖公开读取、display 能力、原子结果与旧合同回归。当前全量 `npm test` **409/409**、双宿主验收通过；路线图/ADR 保留在源码仓库 `docs/`，不随运行包发布。
 
 ## [1.4.0] - 2026-12-26
 
