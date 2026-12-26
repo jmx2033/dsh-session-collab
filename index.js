@@ -8,7 +8,7 @@ import { createReviewArchiver } from './archive.js'
 import { createHostArchiveAdapter } from './host-archive.js'
 import { installWriteSafetyGuard } from './write-safety.js'
 import { createRoleSessionService } from './role-sessions.js'
-import { SESSION_API_VERSION, TASK_EVENT_API_VERSION, TASK_EVENT_TYPES, describeSessionApi } from './session-api.js'
+import { SESSION_API_VERSION, TASK_EVENT_API_VERSION, TASK_EVENT_TYPES, TASK_READ_API_VERSION, describeSessionApi, publicTaskSnapshot } from './session-api.js'
 import { listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -105,13 +105,25 @@ export function apply(ctx, config = {}) {
     latestSeq: () => service.latestTaskEventSeq(),
     describe: () => describeSessionApi().taskEvents,
   }
+  const tasks = {
+    version: TASK_READ_API_VERSION,
+    get: async options => {
+      const taskId = typeof options?.taskId === 'string' ? options.taskId.trim() : ''
+      if (!taskId) throw new TypeError('taskId must be non-empty text')
+      const task = await service.getTask(taskId)
+      return task ? publicTaskSnapshot(task) : null
+    },
+    describe: () => describeSessionApi().tasks,
+  }
   service.roleSessions = roleSessions
   service.taskEvents = taskEvents
+  service.tasks = tasks
   service.sessionApi = {
     version: SESSION_API_VERSION,
     describe: () => describeSessionApi(),
     roleSessions,
     taskEvents,
+    tasks,
   }
   service.version = currentPluginVersion()
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))

@@ -34,6 +34,7 @@ export const ROLE_CONFIG_POLICY = Object.freeze({
   description: '快照指纹不变时幂等复用；非结构性配置变化仅递增 configVersion 并复用 sessionId；preset 或 repoPath 变化换发新 sessionId，旧会话保留在 retiredSessions。',
 })
 
+export const TASK_READ_API_VERSION = 1
 export const TASK_EVENT_API_VERSION = 1
 export const TASK_EVENT_TYPES = Object.freeze([
   'task.created',
@@ -214,6 +215,52 @@ export function normalizeTaskChecks(value) {
   return value.map((entry, index) => normalizeCheck(entry, index))
 }
 
+export function publicTaskSnapshot(task) {
+  if (!task || typeof task !== 'object' || Array.isArray(task) || typeof task.id !== 'string' || !task.id) return null
+  const access = normalizeAccessControl(task.accessMode, task.writeScopes)
+  let result
+  if (task.result && typeof task.result === 'object' && !Array.isArray(task.result)) {
+    const row = {}
+    if (typeof task.result.summary === 'string') row.summary = task.result.summary.slice(0, 24000)
+    if (Array.isArray(task.result.changedFiles)) row.changedFiles = task.result.changedFiles.filter(item => typeof item === 'string').slice(0, 100).map(item => item.slice(0, 1000))
+    if (Array.isArray(task.result.openIssues)) row.openIssues = task.result.openIssues.filter(item => typeof item === 'string').slice(0, 50).map(item => item.slice(0, 2000))
+    const artifacts = normalizeTaskArtifacts(task.result.artifacts)
+    if (artifacts !== undefined) row.artifacts = artifacts
+    const checks = normalizeTaskChecks(task.result.checks)
+    if (checks !== undefined) row.checks = checks
+    if (task.result.lateResult === true) row.lateResult = true
+    if (typeof task.result.recordedAs === 'string' && task.result.recordedAs) row.recordedAs = task.result.recordedAs.slice(0, 64)
+    if (Object.keys(row).length) result = row
+  }
+  const route = task.modelRoute && typeof task.modelRoute === 'object' && !Array.isArray(task.modelRoute)
+    ? Object.fromEntries(['provider', 'model', 'reasoningEffort'].flatMap(key => typeof task.modelRoute[key] === 'string' && task.modelRoute[key] ? [[key, task.modelRoute[key].slice(0, 160)]] : []))
+    : undefined
+  return {
+    id: task.id,
+    status: task.status,
+    requesterId: task.requesterId,
+    targetSessionId: task.targetSessionId,
+    task: task.task,
+    acceptance: task.acceptance,
+    repoPath: task.repoPath,
+    accessMode: access.accessMode,
+    writeScopes: access.writeScopes,
+    ...(typeof task.origin === 'string' && task.origin ? { origin: task.origin.slice(0, 64) } : {}),
+    ...(typeof task.collabRoleId === 'string' && task.collabRoleId ? { collabRoleId: task.collabRoleId.slice(0, 128) } : {}),
+    ...(typeof task.roleLabel === 'string' && task.roleLabel ? { roleLabel: task.roleLabel.slice(0, 64) } : {}),
+    ...(typeof task.titlePrefix === 'string' && task.titlePrefix ? { titlePrefix: task.titlePrefix.slice(0, 64) } : {}),
+    ...(typeof task.agentPresetId === 'string' && task.agentPresetId ? { agentPresetId: task.agentPresetId.slice(0, 128) } : {}),
+    ...(typeof task.roleTag === 'string' && task.roleTag ? { roleTag: task.roleTag.slice(0, 128) } : {}),
+    ...(route && route.provider && route.model ? { modelRoute: route } : {}),
+    ...(typeof task.phase === 'string' && task.phase ? { phase: task.phase.slice(0, 64) } : {}),
+    ...(['createdAt', 'updatedAt', 'dispatchedAt', 'completedAt', 'cancelledAt'].reduce((acc, key) => {
+      if (typeof task[key] === 'string' && task[key]) acc[key] = task[key].slice(0, 64)
+      return acc
+    }, {})),
+    ...(result ? { result } : {}),
+  }
+}
+
 export function describeSessionApi() {
   return {
     name: SESSION_API_NAME,
@@ -232,6 +279,10 @@ export function describeSessionApi() {
         describe: { args: [], returns: 'this contract section' },
       },
       snapshotFields: ROLE_SNAPSHOT_FIELDS,
+      displayMetadata: {
+        version: 1, optional: true, fields: ['roleLabel', 'titlePrefix'],
+        applies: 'new or rolled-over role sessions only; never part of config snapshot/fingerprint and ignored for existing sessions',
+      },
       defaults: { preset: ROLE_DEFAULT_PRESET, provider: '', model: '', systemPrompt: '', rules: [], skills: [], accessMode: 'read', writeScopes: [] },
       presetFallback: 'requested preset, then standard',
       configPolicy: ROLE_CONFIG_POLICY,
@@ -241,6 +292,21 @@ export function describeSessionApi() {
         'systemPrompt/rules/skills are returned in the role snapshot for the orchestrator to inject when delegating tasks; session-level DSH system prompts are not rewritten.',
         'accessMode/writeScopes are persisted role defaults; task-level write safety remains enforced by delegate tasks created with that snapshot.',
       ],
+    },
+    tasks: {
+      version: TASK_READ_API_VERSION,
+      access: 'sessionCollab.sessionApi.tasks.get({ taskId })',
+      args: ['taskId'],
+      returns: 'safe public task projection including status, access/role metadata and final result summary/changedFiles/openIssues/artifacts/checks; null when absent',
+      notes: [
+        'Versioned public read for orchestrators; does not expose internal review fields, role prompts, raw events or system messages.',
+        'Unlike taskEvents.replay, this returns final structured artifacts/checks details needed by external gates.',
+      ],
+    },
+    delegateRoleTag: {
+      version: 1, optional: true, field: 'roleTag',
+      semantics: 'display/audit label only; does not change permissions, titles, presets, models, or target prompts',
+      pattern: 'opaque system:id label (e.g. jingwei:architect)',
     },
     taskEvents: {
       version: TASK_EVENT_API_VERSION,

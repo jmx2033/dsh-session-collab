@@ -163,6 +163,33 @@ test('create persists a normalized role snapshot and starts a live preset sessio
   assert.deepEqual(agent.model.current(), { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
 })
 
+test('display metadata titles only new role sessions without entering snapshot or fingerprints', async (t) => {
+  const f = await fixture(t)
+  const renames = []
+  f.services.sessionController.rename = async request => { renames.push({ ...request }); return { sessionId: request.sessionId, title: request.title, seq: 1 } }
+  const config = f.snapshot()
+  const created = await f.roleSessions.ensure({ roleId: 'architect', config, display: { roleLabel: '架构' } })
+  assert.deepEqual(created.display, { roleLabel: '架构', titlePrefix: '同砚·架构：' })
+  assert.equal(Object.hasOwn(created.config, 'display'), false)
+  assert.equal(renames.length, 1)
+  assert.equal(renames[0].sessionId, created.sessionId)
+  assert.equal(renames[0].title, `同砚·架构：${path.basename(f.repo)}`)
+  const stored = JSON.parse(await readFile(f.roleFile, 'utf8'))
+  assert.deepEqual(stored.roles[0].display, { roleLabel: '架构', titlePrefix: '同砚·架构：' })
+  assert.equal(Object.hasOwn(stored.roles[0].config, 'display'), false)
+
+  const unchanged = await f.roleSessions.ensure({ roleId: 'architect', config, display: { roleLabel: '新名', titlePrefix: '同砚·新名：' } })
+  assert.equal(unchanged.reused, true)
+  assert.deepEqual(unchanged.display, { roleLabel: '架构', titlePrefix: '同砚·架构：' })
+  assert.equal(renames.length, 1)
+
+  const plain = await f.roleSessions.ensure({ roleId: 'plain', config })
+  assert.equal(plain.configFingerprint, created.configFingerprint)
+  assert.equal(Object.hasOwn(plain, 'display'), false)
+  await assert.rejects(f.roleSessions.ensure({ roleId: 'bad', config, display: { roleLabel: 'bad\nlabel' } }), /display\.roleLabel/)
+  assert.ok(describeSessionApi().roleSessions.displayMetadata.fields.includes('roleLabel'))
+})
+
 test('ensure is idempotent, concurrent-safe and follows versioned reuse vs structural rollover policy', async (t) => {
   const f = await fixture(t)
   const config = f.snapshot()

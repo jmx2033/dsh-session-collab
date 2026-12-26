@@ -12,6 +12,7 @@
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { buildCollabSessionTitleForRole } from './collab-roles.js'
 import { defaultStateFile } from './store.js'
 import {
   ROLE_CONFIG_POLICY,
@@ -54,11 +55,42 @@ function optionalSessionId(value) {
   return value.trim()
 }
 
+function normalizeRoleDisplay(value) {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('display metadata must be an object')
+  const keys = Object.keys(value)
+  if (keys.some(key => !['roleLabel', 'titlePrefix'].includes(key))) throw new TypeError('display metadata has an unknown field')
+  if (typeof value.roleLabel !== 'string' || !value.roleLabel.trim() || value.roleLabel.trim().length > 64 || /[\u0000-\u001f\u007f]/.test(value.roleLabel)) {
+    throw new TypeError('display.roleLabel must be plain text up to 64 characters')
+  }
+  const roleLabel = value.roleLabel.trim()
+  const titlePrefix = value.titlePrefix === undefined ? `同砚·${roleLabel}：` : value.titlePrefix
+  if (typeof titlePrefix !== 'string' || titlePrefix.length > 64 || !titlePrefix.startsWith('同砚·') || !titlePrefix.endsWith('：') || /[\u0000-\u001f\u007f]/.test(titlePrefix)) {
+    throw new TypeError('display.titlePrefix must start with 同砚· and end with ：')
+  }
+  return { roleLabel, titlePrefix }
+}
+
+async function applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId) {
+  if (!display) return
+  const controller = hostService(ctx, 'sessionController')
+  if (typeof controller?.rename !== 'function') return
+  try {
+    const title = buildCollabSessionTitleForRole({ titlePrefix: display.titlePrefix }, undefined, undefined, roleId, snapshot.repoPath)
+    const result = await controller.rename({ sessionId, title })
+    if (!result || typeof result.title !== 'string' || !result.title) {
+      throw new Error('sessionController.rename returned no confirmed title')
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`session-collab: role session title could not be set for ${sessionId}: ${error?.message || error}`)
+  }
+}
+
 function snapshotInput(args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new TypeError('role session arguments must be an object')
   }
-  const allowed = new Set(['roleId', 'config', 'snapshot', 'sessionId'])
+  const allowed = new Set(['roleId', 'config', 'snapshot', 'sessionId', 'display'])
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) throw new TypeError(`unknown role session field: ${key}`)
   }
@@ -95,6 +127,7 @@ function validateRoleState(value) {
     }
     const fingerprint = roleConfigFingerprint(normalized)
     if (fingerprint !== record.configFingerprint) throw new TypeError('role config snapshot does not match its fingerprint')
+    if (record.display !== undefined) normalizeRoleDisplay(record.display)
     if (record.retiredSessions !== undefined) {
       if (!Array.isArray(record.retiredSessions)) throw new TypeError('role retiredSessions must be an array')
       for (const retired of record.retiredSessions) {
@@ -358,6 +391,7 @@ function receipt(record, extras = {}) {
     workspaceId: record.workspaceId,
     workspace: record.workspace,
     policy: ROLE_CONFIG_POLICY.id,
+    ...(record.display ? { display: clone(record.display) } : {}),
     ...extras,
   }
 }
@@ -368,6 +402,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
   async function ensure(args) {
     const roleId = roleIdOf(args?.roleId)
     const inputSessionId = optionalSessionId(args?.sessionId)
+    const display = normalizeRoleDisplay(args?.display)
     const { snapshot, fingerprint } = await prepareSnapshot(snapshotInput(args))
     return withFileLock(stateFile, async () => {
       const state = await readState(stateFile)
@@ -388,10 +423,12 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
         const record = {
           roleId, sessionId, configVersion: 1, configFingerprint: fingerprint, config: snapshot,
           effectivePreset, workspaceId: workspace.workspaceId, workspace: workspace.workspace,
+          ...(display ? { display } : {}),
           createdAt: now, updatedAt: now, retiredSessions: [],
         }
         state.roles.push(record)
         await writeState(stateFile, state)
+        await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
         return receipt(record, {
           created: true, reused: false, configChanged: false, sessionRolledOver: false,
           sessionStarted: activation.started, unarchived: activation.unarchived,
@@ -440,6 +477,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
       })
       existing.updatedAt = new Date().toISOString()
       await writeState(stateFile, state)
+      if (rolledOver) await applyRoleDisplayTitle(ctx, existing.sessionId, existing.display, existing.config, roleId)
       return receipt(existing, {
         created: false, reused: true, configChanged, sessionRolledOver: rolledOver,
         sessionStarted: activation.started, unarchived: activation.unarchived,
@@ -453,6 +491,7 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
   async function create(args) {
     const roleId = roleIdOf(args?.roleId)
     const inputSessionId = optionalSessionId(args?.sessionId)
+    const display = normalizeRoleDisplay(args?.display)
     const { snapshot, fingerprint } = await prepareSnapshot(snapshotInput(args))
     return withFileLock(stateFile, async () => {
       const state = await readState(stateFile)
@@ -474,10 +513,12 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
       const record = {
         roleId, sessionId, configVersion: 1, configFingerprint: fingerprint, config: snapshot,
         effectivePreset, workspaceId: workspace.workspaceId, workspace: workspace.workspace,
+        ...(display ? { display } : {}),
         createdAt: now, updatedAt: now, retiredSessions: [],
       }
       state.roles.push(record)
       await writeState(stateFile, state)
+      await applyRoleDisplayTitle(ctx, sessionId, display, snapshot, roleId)
       return receipt(record, {
         created: true, reused: false, configChanged: false, sessionRolledOver: false,
         sessionStarted: activation.started, unarchived: activation.unarchived,
