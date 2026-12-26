@@ -142,6 +142,135 @@ window.__ModuleLoader__.load({
       return folded.includes('.git') || folded.some(segment => SCOPE_CONFIG_DIRS.has(segment))
         || SCOPE_CONFIG_FILES.has(base) || /^tsconfig(?:\..+)?\.json$/.test(base) || /^package(?:-lock)?\.json$/.test(base)
     }
+    function parseRoleRouteLines(value) {
+      const rows = value.split(/\r?\n/).map(row => row.trim()).filter(Boolean).map((row, index) => {
+        const parts = row.split('/').map(part => part.trim())
+        if (parts.length < 2 || parts.length > 3 || !parts[0] || !parts[1]) throw new Error(`模型路由第 ${index + 1} 行格式应为 provider/model/effort`)
+        return { provider: parts[0], model: parts[1], ...(parts[2] ? { reasoningEffort: parts[2] } : {}) }
+      })
+      return rows
+    }
+    function formatRoleRouteLines(rows) {
+      return Array.isArray(rows) ? rows.map(row => `${row.provider}/${row.model}${row.reasoningEffort ? '/' + row.reasoningEffort : ''}`).join('\n') : ''
+    }
+    function emptyRoleForm() {
+      return {
+        id: '', label: '', titlePrefix: '', defaultAccessMode: 'read', repoPath: '', suggestedWriteScopes: '',
+        defaultAgentPreset: 'standard', modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '',
+        systemPrompt: '', rules: '', enabled: true,
+      }
+    }
+    function roleToForm(role) {
+      const route = role?.modelRoute || {}
+      return {
+        id: role?.id || '', label: role?.label || '', titlePrefix: role?.titlePrefix || '',
+        defaultAccessMode: role?.defaultAccessMode || 'read', repoPath: role?.repoPath || '',
+        suggestedWriteScopes: (role?.suggestedWriteScopes || []).join('\n'), defaultAgentPreset: role?.defaultAgentPreset || 'standard',
+        modelProvider: route.provider || '', modelModel: route.model || '', modelEffort: route.reasoningEffort || '',
+        routePool: formatRoleRouteLines(route.routePool), fallback: formatRoleRouteLines(route.fallback),
+        systemPrompt: role?.systemPrompt || '', rules: (role?.rules || []).join('\n'), enabled: role?.enabled !== false,
+      }
+    }
+    function formToRole(form, editing) {
+      const role = {
+        id: form.id.trim(), label: form.label.trim(),
+        ...(form.titlePrefix.trim() ? { titlePrefix: form.titlePrefix.trim() } : {}),
+        defaultAccessMode: form.defaultAccessMode, defaultAgentPreset: form.defaultAgentPreset.trim() || 'standard',
+        suggestedWriteScopes: form.suggestedWriteScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean),
+        systemPrompt: form.systemPrompt.trim(), rules: form.rules.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
+        enabled: form.enabled === true,
+      }
+      const repoPath = form.repoPath.trim()
+      if (repoPath) role.repoPath = repoPath
+      const route = {}
+      if (form.modelProvider.trim() || form.modelModel.trim()) {
+        if (!form.modelProvider.trim() || !form.modelModel.trim()) throw new Error('模型路由 provider 与 model 必须同时填写。')
+        route.provider = form.modelProvider.trim()
+        route.model = form.modelModel.trim()
+        if (form.modelEffort.trim()) route.reasoningEffort = form.modelEffort.trim()
+      } else if (form.modelEffort.trim()) throw new Error('填写 reasoningEffort 前需要 provider 与 model。')
+      const routePool = parseRoleRouteLines(form.routePool)
+      const fallback = parseRoleRouteLines(form.fallback)
+      if (routePool.length) route.routePool = routePool
+      if (fallback.length) route.fallback = fallback
+      if (Object.keys(route).length) role.modelRoute = route
+      return role
+    }
+    function RoleManager({ api, onClose }) {
+      const [roles, setRoles] = useState([])
+      const [loading, setLoading] = useState(true)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [form, setForm] = useState(emptyRoleForm)
+      const [editingId, setEditingId] = useState('')
+      const ref = useRef(null)
+      const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
+      useDialogFocus(ref, close)
+      useBusyDialogFocus(ref, busy)
+      useEffect(() => {
+        let alive = true
+        api.listCollabRoles().then(value => { if (alive) { setRoles(value.roles || []); setLoading(false) } })
+          .catch(err => { if (alive) { setError(err?.message || '无法读取角色列表。'); setLoading(false) } })
+        return () => { alive = false }
+      }, [api])
+      function update(key, value) { setForm(old => ({ ...old, [key]: value })); setError('') }
+      async function refreshRoles() { const value = await api.listCollabRoles(); setRoles(value.roles || []) }
+      function editRole(role) { setEditingId(role.id); setForm(roleToForm(role)); setError('') }
+      async function save(event) {
+        event.preventDefault()
+        if (busy) return
+        setBusy(true); setError('')
+        try {
+          const role = formToRole(form, editingId)
+          if (!/^custom\.[a-z0-9][a-z0-9_.-]{0,56}$/.test(role.id)) throw new Error('自定义角色 ID 必须是 custom.<slug>（小写字母/数字/._-）。')
+          const value = await api.saveCollabRole({ role })
+          setRoles(value.roles || []); setEditingId(''); setForm(emptyRoleForm()); setError('')
+        } catch (err) { setError(err?.message || '角色未保存，请核对字段。') }
+        setBusy(false)
+      }
+      async function removeRole(role) {
+        if (busy) return
+        setBusy(true); setError('')
+        try {
+          const value = await api.deleteCollabRole({ id: role.id })
+          setRoles(value.roles || [])
+          if (editingId === role.id) { setEditingId(''); setForm(emptyRoleForm()) }
+        } catch (err) { setError(err?.message || '角色未删除，请核对字段。') }
+        setBusy(false)
+      }
+      const customRoles = roles.filter(role => role.custom || /^custom\./.test(role.id))
+      return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-roles-title' },
+        h('h3', { id: 'ty-collab-roles-title' }, editingId ? '编辑自定义角色' : '协作角色管理'),
+        h('p', null, '内置角色只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
+        h('div', { className: 'ty-form' },
+          error && h('p', { className: 'ty-form-error', role: 'alert' }, error),
+          loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts' },
+            roles.map(role => h(React.Fragment, { key: role.id },
+              h('dt', null, `${role.label || role.id}（${role.id}）`), h('dd', null, `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${role.modelRoute ? ` · 路由 ${role.modelRoute.provider}/${role.modelRoute.model}` : ''}`,
+                !role.builtin && h(React.Fragment, null, ' ', h(Button, { disabled: busy, onClick: () => editRole(role) }, '编辑'), ' ', h(Button, { disabled: busy, className: 'ty-button-danger', onClick: () => { removeRole(role) } }, '软删除'))))))),
+        h('form', { className: 'ty-form', onSubmit: save },
+          h('h4', null, editingId ? `编辑 ${editingId}` : '新增/更新自定义角色'),
+          h('label', null, '角色 ID', h('input', { id: 'ty-role-id', value: form.id, disabled: busy || Boolean(editingId), onChange: event => update('id', event.target.value), placeholder: 'custom.architect' })),
+          h('label', null, '展示名', h('input', { id: 'ty-role-label', value: form.label, disabled: busy, onChange: event => update('label', event.target.value), placeholder: '例如 架构' })),
+          h('label', null, '标题前缀（留空默认 同砚·<展示名>：）', h('input', { id: 'ty-role-prefix', value: form.titlePrefix, disabled: busy, onChange: event => update('titlePrefix', event.target.value), placeholder: '同砚·架构：' })),
+          h('label', null, '默认访问模式', h('select', { id: 'ty-role-access', value: form.defaultAccessMode, disabled: busy, onChange: event => update('defaultAccessMode', event.target.value) }, h('option', { value: 'read' }, 'read（默认只读）'), h('option', { value: 'write' }, 'write（默认写，仍需显式范围）'))),
+          h('label', null, '默认仓库策略（可选，绝对路径）', h('input', { id: 'ty-role-repo', value: form.repoPath, disabled: busy, onChange: event => update('repoPath', event.target.value), placeholder: '可留空；write 任务仍需显式 repoPath' })),
+          h('label', null, '建议写入范围（仅 UI 预填，不自动授权）', h('textarea', { id: 'ty-role-scopes', value: form.suggestedWriteScopes, disabled: busy, onChange: event => update('suggestedWriteScopes', event.target.value), placeholder: '每行一个相对路径' })),
+          h('label', null, '默认 agent preset', h('input', { id: 'ty-role-preset', value: form.defaultAgentPreset, disabled: busy, onChange: event => update('defaultAgentPreset', event.target.value), placeholder: 'standard' })),
+          h('label', null, '模型路由 provider', h('input', { id: 'ty-role-model-provider', value: form.modelProvider, disabled: busy, onChange: event => update('modelProvider', event.target.value) })),
+          h('label', null, '模型路由 model', h('input', { id: 'ty-role-model-model', value: form.modelModel, disabled: busy, onChange: event => update('modelModel', event.target.value) })),
+          h('label', null, '模型路由 reasoningEffort（可选）', h('input', { id: 'ty-role-model-effort', value: form.modelEffort, disabled: busy, onChange: event => update('modelEffort', event.target.value), placeholder: 'max/xhigh/high/medium/low/off' })),
+          h('label', null, 'routePool 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-role-route-pool', value: form.routePool, disabled: busy, onChange: event => update('routePool', event.target.value) })),
+          h('label', null, 'fallback 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-role-fallback', value: form.fallback, disabled: busy, onChange: event => update('fallback', event.target.value) })),
+          h('label', null, '角色补充 systemPrompt（不覆盖权限/安全）', h('textarea', { id: 'ty-role-system-prompt', value: form.systemPrompt, disabled: busy, onChange: event => update('systemPrompt', event.target.value) })),
+          h('label', null, '角色 rules（每行一条）', h('textarea', { id: 'ty-role-rules', value: form.rules, disabled: busy, onChange: event => update('rules', event.target.value) })),
+          h('label', null, h('input', { id: 'ty-role-enabled', type: 'checkbox', checked: form.enabled !== false, disabled: busy, onChange: event => update('enabled', event.target.checked) }), ' 启用该角色'),
+          h('p', { className: 'ty-note' }, form.label.trim() ? `标题预览：${form.titlePrefix.trim() || `同砚·${form.label.trim()}：`}某任务摘要` : '保存前请填写展示名。'),
+          h('div', { className: 'ty-savebar' },
+            h(Button, { disabled: busy, onClick: close }, '关闭'),
+            editingId && h(Button, { disabled: busy, onClick: () => { setEditingId(''); setForm(emptyRoleForm()); setError('') } }, '取消编辑'),
+            h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : editingId ? '保存修改' : '保存自定义角色')))))
+    }
     function readPendingCollab() {
       let value
       try { value = window.sessionStorage.getItem(PENDING_COLLAB_KEY) }
@@ -599,13 +728,30 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [confirming, setConfirming] = useState(Boolean(restored))
+      const [roleOptions, setRoleOptions] = useState(COLLAB_ROLE_OPTIONS)
       const ref = useRef(null)
       const requestId = useRef(restored?.requestId || globalThis.crypto?.randomUUID?.() || `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       const locked = Boolean(pendingRequest || restored || pendingError)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
-      const roleOption = collabRoleOption(form.collabRoleId)
+      useEffect(() => {
+        if (typeof api.listCollabRoles !== 'function') return
+        let alive = true
+        api.listCollabRoles().then(value => {
+          if (!alive) return
+          const builtinIds = new Set(COLLAB_ROLE_OPTIONS.map(row => row.id))
+          const custom = (value?.roles || []).filter(role => role && (role.custom || !builtinIds.has(role.id)))
+            .map(role => ({
+              id: role.id, label: role.label || role.id, titlePrefix: role.titlePrefix || `同砚·${role.label || role.id}：`,
+              defaultAccessMode: role.defaultAccessMode || 'read',
+              hint: `自定义角色；默认 ${role.defaultAccessMode || 'read'}${role.modelRoute ? '，含角色模型路由' : ''}`,
+            }))
+          setRoleOptions([...COLLAB_ROLE_OPTIONS, ...custom])
+        }).catch(() => {})
+        return () => { alive = false }
+      }, [api])
+      const roleOption = collabRoleOption(form.collabRoleId, roleOptions)
       const scopes = form.writeScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean)
       const write = form.accessMode === 'write'
       const explicitOverride = form.accessMode !== roleOption.defaultAccessMode
@@ -616,7 +762,7 @@ window.__ModuleLoader__.load({
           pendingRequestRef.current = payload
           requestId.current = payload.requestId
           setPendingRequest(payload)
-          const role = collabRoleOption(payload.collabRoleId)
+          const role = collabRoleOption(payload.collabRoleId, roleOptions)
           setForm({
             collabRoleId: payload.collabRoleId, task: payload.task, acceptance: payload.acceptance,
             repoPath: payload.repoPath || '', accessMode: payload.accessMode || role.defaultAccessMode,
@@ -683,8 +829,8 @@ window.__ModuleLoader__.load({
           clearPendingCollab(payload.requestId)
           pendingRequestRef.current = null
           setPendingRequest(null)
-          const role = collabRoleOption(payload.collabRoleId)
-          const title = `同砚·${role.label}：${payload.task.trim().split(/\r?\n/)[0].slice(0, 80)}`
+          const role = collabRoleOption(payload.collabRoleId, roleOptions)
+          const title = `${role.titlePrefix || `同砚·${role.label}：`}${payload.task.trim().split(/\r?\n/)[0].slice(0, 80)}`
           onCreated({
             ...result,
             requesterId: payload.sourceSessionId,
@@ -716,7 +862,7 @@ window.__ModuleLoader__.load({
         h('form', { className: 'ty-form', onSubmit: submit },
           pendingError && h('div', { role: 'alert', className: 'ty-form-error' }, pendingError, h(Button, { disabled: busy, onClick: rereadPending }, '重读待核查请求')),
           confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '协作任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), h('p', { className: 'ty-prose' }, `角色：${roleOption.label}（${form.collabRoleId}）；访问模式：${write ? '可写' : '只读'}${write ? `；写入范围：${scopes.join('、')}` : ''}${form.repoPath.trim() ? `；仓库：${form.repoPath.trim()}` : ''}`)) : h(React.Fragment, null,
-            h('label', null, '协作角色', h('select', { id: 'ty-collab-role', value: form.collabRoleId, disabled: busy || locked, onChange: event => chooseRole(event.target.value) }, COLLAB_ROLE_OPTIONS.map(row => h('option', { key: row.id, value: row.id }, `${row.label}（${row.id}）`)))),
+            h('label', null, '协作角色', h('select', { id: 'ty-collab-role', value: form.collabRoleId, disabled: busy || locked, onChange: event => chooseRole(event.target.value) }, roleOptions.map(row => h('option', { key: row.id, value: row.id }, `${row.label}（${row.id}）`)))),
             h('p', { className: 'ty-note' }, roleOption.hint),
             h('label', null, '协作任务', h('textarea', { id: 'ty-collab-task', required: true, maxLength: 24000, value: form.task, disabled: busy || locked, onChange: event => update('task', event.target.value), placeholder: '说明需要审查、实现或调研的范围与关注点' })),
             h('label', null, '验收标准', h('textarea', { id: 'ty-collab-acceptance', required: true, maxLength: 24000, value: form.acceptance, disabled: busy || locked, onChange: event => update('acceptance', event.target.value), placeholder: '例如：指出可复现问题并附文件位置、验证命令，或说明完成的改动与实测结果' })),
@@ -927,6 +1073,7 @@ window.__ModuleLoader__.load({
       const [createSeed, setCreateSeed] = useState(null)
       const [editingSettings, setEditingSettings] = useState(false)
       const [creatingCollab, setCreatingCollab] = useState(false)
+      const [managingRoles, setManagingRoles] = useState(false)
       const settings = normalizeSettings(savedSettings || data?.settings)
       const viewMode = viewOverride || settings.defaultView
       const sessions = data?.sessions || []
@@ -953,6 +1100,7 @@ window.__ModuleLoader__.load({
       const select = id => { setSelected(id); setMobileSelected(true); setNotice(null) }
       const closeCreate = useCallback(() => { setCreating(false); setCreateSeed(null) }, [])
       const closeCollab = useCallback(() => setCreatingCollab(false), [])
+      const closeRoles = useCallback(() => setManagingRoles(false), [])
       const closeAction = useCallback(() => setAction(null), [])
       useEffect(() => { setSavedSettings(null) }, [data?.settings])
       function reset(patch = {}) { setFilters({ ...emptyFilters, ...patch }); setSelected(null); setMobileSelected(false); setNotice(null) }
@@ -986,6 +1134,7 @@ window.__ModuleLoader__.load({
       if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
       return h(Shell, null,
         h(Header, { subtitle: observedSessionId ? '当前观察 · ' + sessionName(sessions, observedSessionId) : '跨会话协作' },
+          h(Button, { icon: 'settings', onClick: () => setManagingRoles(true) }, '角色管理'),
           h(Button, { icon: 'settings', onClick: () => setEditingSettings(true) }, '协作设置'),
           h(Button, { icon: 'refresh', onClick: () => { setNotice(null); refresh() }, disabled: loading, 'aria-label': '刷新协作关系' }, '刷新'),
           h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreating(false); setCreateSeed(null); setCreatingCollab(true) } }, '发起协作'),
@@ -1006,6 +1155,7 @@ window.__ModuleLoader__.load({
             h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId && task?.requesterId === observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreatingCollab(false); setCreating(true); setNotice(null) } : undefined })),
         creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
         creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, onClose: closeCollab, onCreated: received }),
+        managingRoles && h(RoleManager, { api, onClose: closeRoles }),
         action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
     }
     function SettingsView({ api, sessionId, onBack, onSaved }) {
@@ -1152,7 +1302,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
     }
   },
 })

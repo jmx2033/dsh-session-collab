@@ -396,6 +396,65 @@ test('writeScopes enforces 50-item and 1024-character backend limits before RPC'
   }
 })
 
+test('role manager parses model routes and saves a custom role through the role API', async () => {
+  const calls = []
+  const api = {
+    saveCollabRole: async payload => { calls.push(plain(payload.role)); return { role: payload.role, roles: [{ id: 'review', label: '审查', builtin: true }, { ...payload.role, custom: true }] } },
+  }
+  const form = {
+    id: 'custom.architect', label: '架构', titlePrefix: '同砚·架构：', defaultAccessMode: 'read', repoPath: 'D:\\repo',
+    suggestedWriteScopes: 'docs\nsrc', defaultAgentPreset: 'standard', modelProvider: 'openminds-me', modelModel: 'gpt-6.3-astra',
+    modelEffort: 'xhigh', routePool: 'xingchiapi-me/gpt-6.1-sol/high', fallback: '', systemPrompt: '只读并引用证据', rules: '不自动 commit\n不编造', enabled: true,
+  }
+  const dialog = component(ui.RoleManager, { api, onClose() {} }, [[], false, false, '', form, ''])
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].id, 'custom.architect')
+  assert.equal(calls[0].label, '架构')
+  assert.equal(calls[0].titlePrefix, '同砚·架构：')
+  assert.deepEqual(calls[0].suggestedWriteScopes, ['docs', 'src'])
+  assert.deepEqual(calls[0].modelRoute, {
+    provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'xhigh',
+    routePool: [{ provider: 'xingchiapi-me', model: 'gpt-6.1-sol', reasoningEffort: 'high' }],
+  })
+  assert.deepEqual(calls[0].rules, ['不自动 commit', '不编造'])
+  assert.match(text(dialog), /内置角色只读/)
+})
+
+test('role management helper rejects partially specified routes and validates custom role IDs', () => {
+  assert.deepEqual(plain(ui.parseRoleRouteLines('p/m\nq/n/high')), [{ provider: 'p', model: 'm' }, { provider: 'q', model: 'n', reasoningEffort: 'high' }])
+  assert.throws(() => ui.parseRoleRouteLines('broken'), /格式应为/)
+  assert.throws(() => ui.parseRoleRouteLines('p/m/high/extra'), /格式应为/)
+  assert.throws(() => ui.formToRole({
+    id: 'custom.x', label: 'x', titlePrefix: '', defaultAccessMode: 'read', repoPath: '', suggestedWriteScopes: '', defaultAgentPreset: 'standard',
+    modelProvider: 'p', modelModel: '', modelEffort: '', routePool: '', fallback: '', systemPrompt: '', rules: '', enabled: true,
+  }, false), /必须同时填写/)
+  const role = ui.formToRole({
+    id: 'custom.x', label: 'x', titlePrefix: '', defaultAccessMode: 'read', repoPath: '', suggestedWriteScopes: '', defaultAgentPreset: 'standard',
+    modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '', systemPrompt: '', rules: '', enabled: false,
+  }, false)
+  assert.equal(role.enabled, false)
+  assert.equal(Object.hasOwn(role, 'modelRoute'), false)
+})
+
+test('create collaboration can submit a custom role loaded from role management', async () => {
+  sessionStore.clear()
+  const calls = []
+  let created = null
+  const api = { spawn: async payload => { calls.push(plain(payload)); return { taskId: 'spawn-custom', status: 'queued', targetSessionId: 'session-custom' } } }
+  const roleOptions = [...ui.COLLAB_ROLE_OPTIONS, { id: 'custom.architect', label: '架构', titlePrefix: '同砚·架构：', defaultAccessMode: 'read', hint: '自定义角色' }]
+  const dialog = component(ui.CreateCollaboration, { api, sessionId: 'session-author', onClose() {}, onCreated: task => { created = task } }, [
+    null, { collabRoleId: 'custom.architect', task: '设计接口', acceptance: '引用证据', repoPath: '', accessMode: 'read', writeScopes: '' }, false, '', true, roleOptions,
+  ])
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].collabRoleId, 'custom.architect')
+  assert.equal(calls[0].accessMode, 'read')
+  assert.equal(created.task.title, '同砚·架构：设计接口')
+  assert.equal(created.task.collabRoleId, 'custom.architect')
+  assert.equal(sessionStore.has('session-collab-pending-collaboration'), false)
+})
+
 test('review fails closed when pending session storage cannot be read or is corrupt', async () => {
   sessionStore.clear()
   const original = { sourceSessionId: 'session-author', targetSessionId: 'session-reviewer', task: 'old unknown request', acceptance: 'old acceptance', requestId: 'old-stable-key' }
