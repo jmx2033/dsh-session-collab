@@ -6,7 +6,7 @@
 
 当前状态：v1.3 / v1.4 / v1.5.1 同砚侧已实现并通过独立复审；完整单测 415/415、隔离 UI 验收 138/138、双宿主 Host HTTP 合同通过；打包清单只包含运行文件。v1.5.1 新增同砚发起会话默认完全权限设置、内置角色默认 read/write 可调，以及首屏快照加载优化；v1.5 的 `sessionApi.tasks.get` 安全公开任务读取、`roleSessions` `display` 能力与 `delegateRoleTag` 能力声明保留；经纬仓库由其负责方同步，本仓库不改经纬代码。
 
-高版本适配：DSH 0.2.2-rc.5（当前安装）与 0.3.0-rc.5（refs）双宿主均完成插件 ESM 加载/fetch RPC/任务读取/通知消费验收；0.3.0 的 Cordis 4.2.1 root 访问、关键服务方法（sessionController/workspaceRegistry/agentPresets/llm/sessionQuery/workingDirectory）与客户端 `slots.inject`/`register`、`settings.section`/`conversation.view` 槽位经源码核对保留。同一 `client.js` 在 React 18.3.1 隔离浏览器桥下通过 138/138 组件验收；React 19.3.1 桥此前通过 135/135，本版未重跑该桥；高版本完整桌面整机启动/端到端 UI 尚未在本机复现，列为此项覆盖缺口。
+高版本适配：DSH 0.2.2-rc.5（当前安装）与 0.3.0-rc.5（refs）双宿主均完成插件 ESM 加载/fetch RPC/任务读取/通知消费验收；0.3.0 的 Cordis 4.2.1 root 访问、关键服务方法（sessionController/workspaceRegistry/agentPresets/llm/sessionQuery/workingDirectory）与客户端 `slots.inject`/`register`、`settings.section`/`conversation.view` 槽位经源码核对保留。同一 `client.js` 在 React 18.3.1 隔离浏览器桥下通过 138/138；在 DSH Desktop 0.3.0-rc.5 实际携带的 React 19.3.1 动态模块分块下同样通过 138/138，实际桌面进程已加载同砚 1.5.1（`collab_status` 正常，启动后无同砚相关崩溃）；高版本完整桌面整机 UI 仍以隔离样本 RPC 验收，非真实任务库端到端。
 
 角色能力：`collab_spawn` 支持 `review` / `develop` / `research` / `verify` / `docs` 内置角色与启用的 `custom.<slug>` 自定义角色。默认权限：`spawnPermissionPreset` 默认 `danger-full-access`（可在设置页切换 `workspace-write`），仅作用于同砚发起的协作角色会话；内置角色默认 read/write 可在“角色管理”分别调整（`roleDefaultAccessModes`），自定义角色由“角色管理”维护（严格 schema、软删除保留历史且不复用 ID、建议范围仅 UI 预填、`modelRoute` 仅作用于新 spawn 会话）。`collab_delegate` 可选 `roleTag` 只作展示/审计；角色默认不替代任务显式权限，`write` 始终要求显式绝对 `repoPath` 与合法相对 `writeScopes`；legacy `collab_review`/`review/create` 旧行为保留。架构决策见源码仓库 `docs/adr/0001-collab-roles-v1.3.md` 与 `docs/adr/0002-collab-bridge-v1.5.md`（生命周期文档只随源码仓库保留，不随运行包发布）。
 
@@ -70,6 +70,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 415/415（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；React 19.3.1 桥上一版为 135/135，本版未重跑），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.1，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 415/415（0 失败/跳过），`node test/ui-acceptance.mjs` 138/138（真实 React 18.3.1 + Edge 隔离样本、0 未捕获异常；DSH 0.3.0-rc.5 实际 React 19.3.1 动态分块下亦为 138/138），双宿主 `node test/host-rpc-acceptance.mjs <安装根>`（0.2.2-rc.5 / 0.3.0-rc.5）通过，`npm run version:check` 通过；`npm pack --dry-run --json` 26 个条目（version 1.5.1，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
 当前本地发布版本 `v1.5.1` 已完成本地全量验收、双宿主 Host HTTP 合同与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。远端 `main` 与 `v1.5.1` tag 已推送（提交 `cc99c6d`），当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。

@@ -10,17 +10,45 @@ const assets = process.env.DSH_UI_ASSETS || 'D:/DeepSeek Harness/resources/app/d
 const edge = process.env.DSH_UI_EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 await fs.mkdir(artifacts, { recursive: true })
-const files = await fs.readdir(assets)
-const entryName = files.find(name => /^index-.*\.js$/.test(name))
-assert.ok(entryName, 'installed host frontend entry exists')
-const entry = await fs.readFile(path.join(assets, entryName), 'utf8')
-// Retain the host's compiled React modules verbatim, without running its application bootstrap.
-const helperStart = entry.indexOf('function Qu(')
-const helperEnd = entry.indexOf('(function(){', helperStart)
-const reactStart = entry.indexOf('function qa(')
-const reactEnd = entry.indexOf('function gS(', reactStart)
-assert.ok(helperStart >= 0 && helperEnd > helperStart && reactStart > 0 && reactEnd > reactStart, 'host React module boundaries are unchanged')
-const runtime = `${entry.slice(helperStart, helperEnd)}\n${entry.slice(reactStart, reactEnd)}\nwindow.__UI_REACT__=x;window.__UI_REACT_DOM__=M9;`
+let runtime
+let source
+if (process.env.DSH_UI_REACT_DIR) {
+  const dir = process.env.DSH_UI_REACT_DIR
+  source = dir
+  const chunkNames = ['client.rolldown-runtime.js', 'client.react.js', 'client.react-dom.js', 'client.react-dom-client.js', 'client.react-jsx-runtime.js']
+  const chunks = (await Promise.all(chunkNames.map(name => fs.readFile(path.join(dir, name), 'utf8')))).join('\n')
+  runtime = `(function(){
+    const records = new Map(), cache = new Map()
+    window.__ModuleLoader__ = { load(record) { records.set(record.chunk || record.id, record) } }
+${chunks}
+    function load(name) {
+      if (cache.has(name)) return cache.get(name).exports
+      const record = records.get(name)
+      if (!record) throw new Error('missing host React chunk ' + name)
+      const module = { exports: {} }
+      cache.set(name, module)
+      const result = record.factory(spec => load(String(spec).replace(/^\\.\\//, '')))
+      if (result !== undefined) module.exports = result
+      return module.exports
+    }
+    const React = load('client.react.js')
+    window.__UI_REACT__ = React
+    window.__UI_REACT_DOM__ = Object.assign({}, load('client.react-dom-client.js'), load('client.react-dom.js'))
+  })()`
+} else {
+  const files = await fs.readdir(assets)
+  const entryName = files.find(name => /^index-.*\.js$/.test(name))
+  assert.ok(entryName, 'installed host frontend entry exists')
+  const entry = await fs.readFile(path.join(assets, entryName), 'utf8')
+  source = path.join(assets, entryName)
+  // Retain the host's compiled React modules verbatim, without running its application bootstrap.
+  const helperStart = entry.indexOf('function Qu(')
+  const helperEnd = entry.indexOf('(function(){', helperStart)
+  const reactStart = entry.indexOf('function qa(')
+  const reactEnd = entry.indexOf('function gS(', reactStart)
+  assert.ok(helperStart >= 0 && helperEnd > helperStart && reactStart > 0 && reactEnd > reactStart, 'host React module boundaries are unchanged')
+  runtime = `${entry.slice(helperStart, helperEnd)}\n${entry.slice(reactStart, reactEnd)}\nwindow.__UI_REACT__=x;window.__UI_REACT_DOM__=M9;`
+}
 const client = await fs.readFile(path.join(pluginDir, 'client.js'), 'utf8')
 const css = await fs.readFile(path.join(pluginDir, 'client.css'), 'utf8')
 const script = text => text.replaceAll('</script', '<\\/script')
@@ -138,7 +166,7 @@ try {
  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
  await cdp('Page.navigate',{url:pathToFileURL(path.join(artifacts,'fixture.html')).href})
  await wait('!!window.fixture && !!document.querySelector(".ty-task")')
- await check('host React 18.3.1 and actual slots are mounted',`fixture.version==='18.3.1'&&fixture.registration.includes('conversation.view')&&fixture.registration.includes('settings.section')&&fixture.registration.includes('settings.section.icon')`)
+ await check('host React runtime and actual slots are mounted',`['18.3.1','19.3.1'].includes(fixture.version)&&fixture.registration.includes('conversation.view')&&fixture.registration.includes('settings.section')&&fixture.registration.includes('settings.section.icon')`)
  await check('sample banner prominently labels synthetic RPC and data',`document.querySelector('#sample-banner').innerText.includes('非真实宿主')`)
  await check('plugin background stays opaque under transparent host theme variables',`[['.ty-root','rgb(20, 35, 43)'],['.ty-top','rgb(17, 32, 39)'],['.ty-rail','rgb(16, 32, 39)'],['.ty-inspector','rgb(23, 42, 50)']].every(([selector,color])=>getComputedStyle(document.querySelector(selector)).backgroundColor===color)`)
  await check('header offers the current theme and one switch button',`document.querySelector('[aria-label="切换同砚主题"]')?.innerText.includes('墨蓝书房')===true`)
@@ -655,7 +683,7 @@ try {
 
    assert.deepEqual(errors, [], 'no uncaught browser exceptions')
  measurements.push({check:'no uncaught browser exceptions',passed:true})
- const report={kind:'offline-real-react-dom-with-sample-rpc',sampleNotice:'Synthetic RPC and sample tasks; this is not a live host acceptance',react:await evaluate('fixture.version'),source:path.join(assets,entryName),serverStarted:false,downloads:false,checks:measurements.length,passed:measurements.length,failures:0,screenshots:(await fs.readdir(artifacts)).filter(name=>name.endsWith('.png')),measurements}
+ const report={kind:'offline-real-react-dom-with-sample-rpc',sampleNotice:'Synthetic RPC and sample tasks; this is not a live host acceptance',react:await evaluate('fixture.version'),source,serverStarted:false,downloads:false,checks:measurements.length,passed:measurements.length,failures:0,screenshots:(await fs.readdir(artifacts)).filter(name=>name.endsWith('.png')),measurements}
  await fs.writeFile(path.join(artifacts,'report.json'),JSON.stringify(report,null,2))
  console.log(JSON.stringify(report,null,2))
 } finally {
