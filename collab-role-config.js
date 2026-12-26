@@ -139,7 +139,9 @@ export function normalizeCustomRoleInput(input, { stored = false } = {}) {
     ? 'standard'
     : textField(input.defaultAgentPreset, 'defaultAgentPreset', { required: true, max: 64 })
   const modelRoute = normalizeModelRoute(input.modelRoute)
-  const systemPrompt = textField(input.systemPrompt, 'systemPrompt', { max: 4000 })
+  const systemPrompt = input.systemPrompt === undefined || input.systemPrompt === '' || input.systemPrompt === null
+    ? undefined
+    : textField(input.systemPrompt, 'systemPrompt', { max: 4000 })
   const rules = normalizeRules(input.rules)
   const enabled = input.enabled === undefined ? true : input.enabled
   if (typeof enabled !== 'boolean') throw new TypeError('enabled must be boolean')

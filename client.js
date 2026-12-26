@@ -177,9 +177,10 @@ window.__ModuleLoader__.load({
         ...(form.titlePrefix.trim() ? { titlePrefix: form.titlePrefix.trim() } : {}),
         defaultAccessMode: form.defaultAccessMode, defaultAgentPreset: form.defaultAgentPreset.trim() || 'standard',
         suggestedWriteScopes: form.suggestedWriteScopes.split(/[\n,，]/).map(value => value.trim()).filter(Boolean),
-        systemPrompt: form.systemPrompt.trim(), rules: form.rules.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
+        rules: form.rules.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
         enabled: form.enabled === true,
       }
+      if (form.systemPrompt.trim()) role.systemPrompt = form.systemPrompt.trim()
       const repoPath = form.repoPath.trim()
       if (repoPath) role.repoPath = repoPath
       const route = {}

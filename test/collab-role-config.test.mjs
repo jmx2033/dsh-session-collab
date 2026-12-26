@@ -82,6 +82,8 @@ test('custom role schema rejects unsafe or unknown fields and keeps role definit
   assert.throws(() => normalizeCustomRoleInput(roleInput({ suggestedWriteScopes: ['package.json'] })), /protected/)
   assert.throws(() => normalizeCustomRoleInput(roleInput({ script: 'process.exit(1)' })), /unknown field/)
   assert.throws(() => normalizeCustomRoleInput(roleInput({ enabled: 'yes' })), /enabled/)
+  assert.equal(normalizeCustomRoleInput(roleInput({ systemPrompt: '' })).systemPrompt, undefined)
+  assert.throws(() => normalizeCustomRoleInput(roleInput({ systemPrompt: 'x'.repeat(4001) })), /systemPrompt/)
   assert.throws(() => normalizeCustomRoleInput(roleInput({ rules: ['x'.repeat(501)] })), /rules/)
 })
 
