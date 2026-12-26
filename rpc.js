@@ -53,7 +53,8 @@ function settingsPatch(patch) {
 }
 
 function participants(task) {
-  return [task.requesterId, task.targetSessionId, ...(task.participants ?? []).map(row => row.sessionId)]
+  const rows = Array.isArray(task.participants) ? task.participants : []
+  return [task.requesterId, task.targetSessionId, ...rows.map(row => row && typeof row === 'object' ? row.sessionId : undefined)]
 }
 
 async function summaries(ctx, signal) {
@@ -586,7 +587,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     const task = candidates[cursor]
     const state = { clipped: false }
     const item = projectTask(task, state, settings)
-    const needed = new Set(participants(item).filter(value => typeof value === 'string'))
+    const needed = new Set(participants(item).filter(value => typeof value === 'string' && value))
     await loadSummaries([...needed].filter(id => !summaryCache.has(id)))
     const projectedSessions = []
     const plannedSessionIds = new Set(linkedSessionIds)

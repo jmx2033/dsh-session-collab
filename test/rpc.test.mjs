@@ -277,6 +277,18 @@ test('session catalog reports clipping when its metadata safety budget is reache
   assert.ok(value.workspaces[0].title.length < 500000)
 })
 
+test('snapshot tolerates malformed participant rows during summary prefetch', async t => {
+  const { call, service } = await setup(t)
+  service.store.list = async () => [{
+    id: 'dirty-participants', requesterId: source, targetSessionId: target, status: 'queued',
+    task: 'dirty', acceptance: 'ok', participants: [null, { sessionId: 42 }, {}, { sessionId: source, role: 'requester' }],
+    events: [],
+  }]
+  const { ok, value } = await call('snapshot', {})
+  assert.equal(ok, true)
+  assert.equal(value.tasks[0].id, 'dirty-participants')
+})
+
 test('snapshot uses the fast settings path and never waits for the full model catalog', async t => {
   const { call, calls } = await setup(t)
   const { ok, value } = await call('snapshot', {})
