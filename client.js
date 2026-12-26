@@ -493,7 +493,7 @@ window.__ModuleLoader__.load({
       return normalizeSnapshot({ ...firstPage, tasks, sessions: [...sessions.values()] }, sessionId)
     }
     function useSnapshot(api, sessionId) {
-      const [state, setState] = useState({ data: null, error: '', loading: true })
+      const [state, setState] = useState({ data: null, error: '', loading: true, partial: false })
       const [revision, setRevision] = useState(0)
       const interval = Math.max(2000, Math.min(60000, Number(state.data?.settings?.pollIntervalMs) || 5000))
       useEffect(() => {
@@ -505,10 +505,10 @@ window.__ModuleLoader__.load({
           try {
             const data = await loadSnapshot(api, sessionId, !hasData ? partial => {
               hasData = true
-              if (alive) setState({ data: partial, error: '', loading: false })
+              if (alive) setState({ data: partial, error: '', loading: false, partial: true })
             } : undefined)
             hasData = true
-            if (alive) setState({ data, error: '', loading: false })
+            if (alive) setState({ data, error: '', loading: false, partial: false })
           } catch (error) {
             if (alive) setState(old => ({ ...old, error: error?.message || '暂时无法读取协作关系。', loading: false }))
           }
@@ -1098,7 +1098,7 @@ window.__ModuleLoader__.load({
     function CollaborationView({ api, sessionId, navigate }) {
       const [observedSessionId, setObservedSessionId] = useState(sessionId)
       const [createdTask, setCreatedTask] = useState(null)
-      const { data, error, loading, refresh } = useSnapshot(api, observedSessionId)
+      const { data, error, loading, partial, refresh } = useSnapshot(api, observedSessionId)
       const [selected, setSelected] = useState(null)
       const [mobileSelected, setMobileSelected] = useState(false)
       const [creating, setCreating] = useState(false)
@@ -1185,7 +1185,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
         area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早')),
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
-        error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && ' 当前显示上次成功读取的记录。', h(Button, { onClick: refresh }, '重试')),
+        error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),
         loading ? h(Empty, { title: '正在读取协作关系', text: '正在查询任务和参与会话。', loading: true }) :
           !data && error ? h(Empty, { title: '暂时没有读到协作记录', text: '连接恢复后可在这里重新读取。' }) :

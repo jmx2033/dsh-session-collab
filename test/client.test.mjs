@@ -144,6 +144,16 @@ test('loadSnapshot exposes the first page before all remaining pages finish load
   assert.deepEqual(plain(result.tasks.map(row => row.id)), [task.id, 'older'])
 })
 
+test('partial snapshot failure is labeled as partial rather than a complete prior result', () => {
+  const data = { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: { createReview: true, taskActions: true } }
+  const view = component(ui.CollaborationView, { api: {}, sessionId: 'session-author' }, [
+    'session-author', null, { data, error: '读取失败', loading: false, partial: true }, 0, null, false, false, null, null,
+    { current: false, query: '', filter: 'all' },
+  ])
+  assert.match(text(view), /仅加载了部分记录/)
+  assert.doesNotMatch(text(view), /上次成功读取/)
+})
+
 test('snapshot keeps every collaboration task and prioritizes current participation', () => {
   const older = { ...task, id: 'older', updatedAt: '2026-12-13T15:01:00Z' }
   const multi = { ...task, id: 'multi', requesterId: 'session-other', targetSessionId: 'session-third', participants: [{ sessionId: 'session-author', role: 'editor' }], updatedAt: '2026-12-13T16:02:00Z' }
