@@ -25,7 +25,7 @@ async function setup(t, maxConcurrent = 2, options = {}) {
   const emit = (name, ...args) => { for (const listener of listeners.get(name) || []) listener(...args) }
   const query = {
     async readSession(id) {
-      return { header: { id }, events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] }
+      return { session: { id }, events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] }
     },
   }
   const agent = (id) => {
@@ -130,14 +130,14 @@ test('registers the eight collaboration tools without webServer injection', asyn
 test('legacy collab_delegate rejects subagent and unverifiable targets before creating tasks', async t => {
   const f = await setup(t)
   f.query.readSession = async id => ({
-    header: { id, ...(id === 'session-child' ? { origin: 'subagent' } : {}), ...(id === 'session-deep' ? { delegationDepth: 2 } : {}) },
+    session: { id, ...(id === 'session-child' ? { origin: 'subagent' } : {}), ...(id === 'session-deep' ? { delegationDepth: 2 } : {}) },
     events: [],
   })
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'child target'), targetSessionId: 'session-child' }, f.requesterExec), /primary session/)
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'deep target'), targetSessionId: 'session-deep' }, f.requesterExec), /primary session/)
   f.query.readSession = async () => { throw new Error('not persisted') }
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'cold unknown'), targetSessionId: 'session-cold' }, f.requesterExec), /cannot be verified/)
-  f.query.readSession = async () => ({ header: {}, events: [] })
+  f.query.readSession = async () => ({ session: {}, events: [] })
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'headerless'), targetSessionId: 'session-headerless' }, f.requesterExec), /missing session header/)
   assert.equal((await f.service.store.list()).length, 0)
 })
@@ -253,7 +253,7 @@ test('inactive target resumes with its own saved model and receives a valid user
 
 test('cold target resume preserves its saved reasoning effort without preset or workspace overrides', async t => {
   const { service, query, resumes, repo, requesterExec } = await setup(t)
-  query.readSession = async id => ({ header: { id }, events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}`, reasoningEffort: 'xhigh' } }] })
+  query.readSession = async id => ({ session: { id }, events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}`, reasoningEffort: 'xhigh' } }] })
   await service.tools.delegate(delegateArgs(repo, 'preserve target depth'), requesterExec)
   assert.deepEqual(resumes, [{ resumeSessionId: 'session-worker', agentOptions: { provider: 'test-provider', model: 'model-session-worker', reasoningEffort: 'xhigh' } }])
 })
@@ -1716,7 +1716,7 @@ async function backfillTimerHarness(t) {
   })
   const cleanups = []
   const routes = new Map()
-  const query = { async readSession(id) { return { header: { id }, events: [] } } }
+  const query = { async readSession(id) { return { session: { id }, events: [] } } }
   const ctx = {
     connection: { fetch: { register(route) { routes.set(route.path, route); return async () => routes.delete(route.path) } } },
     tools: { register() {} },

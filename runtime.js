@@ -858,7 +858,7 @@ export function createCollaborationService(ctx, config = {}) {
       } catch (error) {
         throw new TypeError(`target session ${targetSessionId} cannot be verified: ${error?.message || error}`)
       }
-      const header = snapshot?.header
+      const header = snapshot?.session
       if (!header || typeof header !== 'object' || header.id !== targetSessionId) {
         throw new TypeError(`target session ${targetSessionId} cannot be verified: missing session header`)
       }
