@@ -130,12 +130,19 @@ test('registers the eight collaboration tools without webServer injection', asyn
 test('legacy collab_delegate rejects subagent and unverifiable targets before creating tasks', async t => {
   const f = await setup(t)
   f.query.readSession = async id => ({
-    session: { id, ...(id === 'session-child' ? { origin: 'subagent' } : {}), ...(id === 'session-deep' ? { delegationDepth: 2 } : {}), ...(id === 'session-parentid' ? { parentSessionId: 'session-parent' } : {}) },
+    session: {
+      id,
+      ...(id === 'session-child' ? { origin: 'subagent' } : {}),
+      ...(id === 'session-side' ? { origin: 'side' } : {}),
+      ...(id === 'session-rewind' ? { origin: 'rewind' } : {}),
+      ...(id === 'session-deep' ? { delegationDepth: 2 } : {}),
+      ...(id === 'session-parent' ? { parentSession: 'session-source' } : {}),
+    },
     events: [],
   })
-  await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'child target'), targetSessionId: 'session-child' }, f.requesterExec), /primary session/)
-  await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'deep target'), targetSessionId: 'session-deep' }, f.requesterExec), /primary session/)
-  await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'parent id target'), targetSessionId: 'session-parentid' }, f.requesterExec), /primary session/)
+  for (const target of ['session-child', 'session-side', 'session-rewind', 'session-deep', 'session-parent']) {
+    await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, `rejected ${target}`), targetSessionId: target }, f.requesterExec), /primary session/)
+  }
   f.query.readSession = async () => { throw new Error('not persisted') }
   await assert.rejects(f.service.tools.delegate({ ...delegateArgs(f.repo, 'cold unknown'), targetSessionId: 'session-cold' }, f.requesterExec), /cannot be verified/)
   f.query.readSession = async () => ({ session: {}, events: [] })
