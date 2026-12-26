@@ -70,6 +70,7 @@ async function setup(t, ready) {
     async saveCustomCollabRole(role) { customRoles.set(role.id, role); return role },
     async deleteCustomCollabRole(id) { const role = customRoles.get(id); if (!role) throw new TypeError('unknown custom role'); customRoles.delete(id); return { ...role, deletedAt: new Date().toISOString() } },
     async getSettings() { calls.push('get'); state.settings = await loadSettings(reviewConfig); return state },
+    async getSnapshotSettings() { state.settings = await loadSettings(reviewConfig); return { settings: state.settings } },
     async updateSettings(patch) { calls.push('update'); state.settings = await saveSettings(reviewConfig, patch); return state },
     async create(args, exec) { calls.push({ args, exec }); return { taskId: 'review-1', status: 'queued' } },
     async spawn(args, exec) { calls.push({ spawnArgs: args, spawnExec: exec }); return { taskId: 'spawn-1', status: 'queued', collabRoleId: args.collabRoleId } },
@@ -96,6 +97,7 @@ async function setup(t, ready) {
     await rm(root, { recursive: true, force: true })
   })
   await service.initialize()
+  service.store.listReadOnly = async (...args) => service.store.list(...args)
   const testWriteSafety = async () => {}
   testWriteSafety.ensureAgent = async () => {}
   service.setWriteSafetyInstaller(testWriteSafety)
@@ -273,6 +275,14 @@ test('session catalog reports clipping when its metadata safety budget is reache
   assert.equal(value.truncated, true)
   assert.ok(JSON.stringify(value).length <= 400000)
   assert.ok(value.workspaces[0].title.length < 500000)
+})
+
+test('snapshot uses the fast settings path and never waits for the full model catalog', async t => {
+  const { call, calls } = await setup(t)
+  const { ok, value } = await call('snapshot', {})
+  assert.equal(ok, true)
+  assert.equal(value.settings.maxConcurrent, 2)
+  assert.equal(calls.includes('get'), false)
 })
 
 test('snapshot queries participant sessions via projections and never enumerates the full session list', async t => {

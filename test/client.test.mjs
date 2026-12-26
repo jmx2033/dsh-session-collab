@@ -128,6 +128,22 @@ test('RPC failures and incomplete mutation receipts cannot produce success', asy
   await assert.rejects(unknownStatus.createReview({ requestId: 'stable' }), /回执不完整/)
 })
 
+test('loadSnapshot exposes the first page before all remaining pages finish loading', async () => {
+  const older = { ...task, id: 'older' }
+  const pages = [
+    { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {}, nextOffset: 1 },
+    { tasks: [older], sessions, settings: ui.DEFAULTS, capabilities: {}, nextOffset: null },
+  ]
+  const offsets = []
+  const partials = []
+  const api = { snapshot: async (_sessionId, offset) => { offsets.push(offset ?? 0); return pages[offset ? 1 : 0] } }
+  const result = await ui.loadSnapshot(api, 'session-author', value => partials.push(value))
+  assert.deepEqual(offsets, [0, 1])
+  assert.equal(partials.length, 1)
+  assert.deepEqual(plain(partials[0].tasks.map(row => row.id)), [task.id])
+  assert.deepEqual(plain(result.tasks.map(row => row.id)), [task.id, 'older'])
+})
+
 test('snapshot keeps every collaboration task and prioritizes current participation', () => {
   const older = { ...task, id: 'older', updatedAt: '2026-12-13T15:01:00Z' }
   const multi = { ...task, id: 'multi', requesterId: 'session-other', targetSessionId: 'session-third', participants: [{ sessionId: 'session-author', role: 'editor' }], updatedAt: '2026-12-13T16:02:00Z' }

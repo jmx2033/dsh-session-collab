@@ -83,22 +83,39 @@ function targetedSummaryRow(ctx, sessionId, projection) {
   }
 }
 
+function withSummaryTimeout(promise, timeoutMs = 1500) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`session projection timed out after ${timeoutMs}ms`)), timeoutMs)
+    timer.unref?.()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 async function targetedSummaries(ctx, signal, sessionIds, loadLegacyItems) {
   const controller = hostService(ctx, 'sessionController')
   const ids = [...sessionIds]
   if (!controller || ids.length === 0) return new Map()
   if (typeof controller.projections === 'function') {
     const rows = new Map()
-    for (const sessionId of ids) {
-      try {
-        const projection = await controller.projections({ sessionId }, signal)
-        if (projection !== undefined && projection !== null) {
-          rows.set(sessionId, targetedSummaryRow(ctx, sessionId, projection))
+    const concurrency = Math.min(8, ids.length)
+    let next = 0
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const index = next++
+        if (index >= ids.length) return
+        const sessionId = ids[index]
+        try {
+          const projection = await withSummaryTimeout(controller.projections({ sessionId }, signal))
+          if (projection !== undefined && projection !== null) {
+            rows.set(sessionId, targetedSummaryRow(ctx, sessionId, projection))
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`session-collab: snapshot session projection failed for ${sessionId}: ${error?.message || error}`)
         }
-      } catch (error) {
-        ctx.logger?.warn?.(`session-collab: snapshot session projection failed for ${sessionId}: ${error?.message || error}`)
       }
-    }
+    })
+    await Promise.all(workers)
     return rows
   }
   if (typeof controller.list !== 'function') return new Map()
@@ -481,8 +498,11 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   if (payload.sessionId !== undefined) sessionId(payload.sessionId)
   const offset = payload.offset === undefined ? 0 : payload.offset
   check(Number.isSafeInteger(offset) && offset >= 0, '分页offset应为非负安全整数。')
-  const candidates = await service.store.list()
-  const { settings } = await reviews.getSettings()
+  const [candidates, settingsPacket] = await Promise.all([
+    typeof service.store.listReadOnly === 'function' ? service.store.listReadOnly() : service.store.list(),
+    typeof reviews.getSnapshotSettings === 'function' ? reviews.getSnapshotSettings() : reviews.getSettings(),
+  ])
+  const settings = settingsPacket.settings
   const result = { tasks: [], sessions: [], settings, stats: taskStats(candidates, settings), truncated: false, nextOffset: null, capabilities: {
     createReview: typeof reviews.create === 'function',
     taskActions: typeof service.tools.cancel === 'function' && typeof service.tools.recover === 'function',
@@ -524,6 +544,17 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   const linkedSessionIds = new Set()
   let cursor = offset
   let stopAfterTask = false
+  const prefetchIds = []
+  const prefetchSeen = new Set()
+  for (let index = cursor; index < Math.min(candidates.length, cursor + 100); index++) {
+    for (const id of participants(candidates[index])) {
+      if (typeof id === 'string' && id && !summaryCache.has(id) && !prefetchSeen.has(id)) {
+        prefetchSeen.add(id)
+        prefetchIds.push(id)
+      }
+    }
+  }
+  if (prefetchIds.length) await loadSummaries(prefetchIds)
   for (; cursor < candidates.length && result.tasks.length < 100; cursor++) {
     const task = candidates[cursor]
     const state = { clipped: false }

@@ -289,6 +289,13 @@ export class TaskStore {
     })
   }
 
+  async listReadOnly() {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      return this.#state.tasks.slice()
+    })
+  }
+
   async latestTaskEventSeq() {
     return this.#exclusive(async () => {
       if (!this.#loaded) throw new Error('session-collab task store is not initialized')

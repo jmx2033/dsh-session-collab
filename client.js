@@ -467,9 +467,10 @@ window.__ModuleLoader__.load({
         styles: () => request('styles', null),
       }
     }
-    async function loadSnapshot(api, sessionId) {
+    async function loadSnapshot(api, sessionId, onPartial) {
       let offset = 0
       let firstPage
+      let notified = false
       const tasks = []
       const sessions = new Map()
       while (true) {
@@ -479,6 +480,10 @@ window.__ModuleLoader__.load({
         tasks.push(...page.tasks)
         for (const session of Array.isArray(page.sessions) ? page.sessions : []) {
           if (session?.id) sessions.set(session.id, { ...sessions.get(session.id), ...session })
+        }
+        if (!notified && onPartial) {
+          notified = true
+          onPartial(normalizeSnapshot({ ...firstPage, tasks: [...tasks], sessions: [...sessions.values()] }, sessionId))
         }
         const nextOffset = page.nextOffset
         if (nextOffset === undefined || nextOffset === null) break
@@ -494,10 +499,14 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let alive = true
         let timer
+        let hasData = Boolean(state.data)
         setState(old => ({ ...old, loading: !old.data }))
         async function refresh() {
           try {
-            const data = await loadSnapshot(api, sessionId)
+            const data = await loadSnapshot(api, sessionId, !hasData ? partial => {
+              if (alive) setState({ data: partial, error: '', loading: false })
+            } : undefined)
+            hasData = true
             if (alive) setState({ data, error: '', loading: false })
           } catch (error) {
             if (alive) setState(old => ({ ...old, error: error?.message || '暂时无法读取协作关系。', loading: false }))
@@ -1332,7 +1341,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
     }
   },
 })

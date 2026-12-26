@@ -1164,6 +1164,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   return {
     getSettings,
+    getSnapshotSettings: async () => ({ settings: await loadSettings(config) }),
     updateSettings,
     create,
     spawn,
