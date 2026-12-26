@@ -36,7 +36,13 @@ test('public task read returns safe role/access metadata and final structured ar
   assert.throws(() => publicTaskSnapshot({ ...task, task: { injected: true } }), /stored task task is invalid/)
   assert.throws(() => publicTaskSnapshot({ ...task, acceptance: ['x'] }), /stored task acceptance is invalid/)
   assert.throws(() => publicTaskSnapshot({ ...task, status: '' }), /stored task status is invalid/)
-  assert.throws(() => publicTaskSnapshot({ ...task, task: 'x'.repeat(30001) }), /stored task task is invalid/)
+  assert.throws(() => publicTaskSnapshot({ ...task, task: 'x'.repeat(24001) }), /stored task task is invalid/)
+  const longAcceptance = publicTaskSnapshot({ ...task, acceptance: 'y'.repeat(24000) })
+  assert.equal(longAcceptance.acceptance.length, 24000)
+  assert.equal(publicTaskSnapshot({ ...task, acceptance: 'z'.repeat(4001) }).acceptance.length, 4001)
+  const longTaskText = publicTaskSnapshot({ ...task, task: 'w'.repeat(24000) })
+  assert.equal(longTaskText.task.length, 24000)
+  assert.throws(() => publicTaskSnapshot({ ...task, acceptance: 'y'.repeat(24001) }), /stored task acceptance is invalid/)
 })
 
 test('describeSessionApi advertises versioned tasks.get separately from global taskEvents replay', () => {
