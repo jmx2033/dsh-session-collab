@@ -99,6 +99,10 @@ test('product settings strictly validate types, nonnegative safe durations, and 
   for (const value of [null, 'D:/refs', [1], ['relative/path'], ['D:/'], [path.resolve('.git')], Array.from({ length: 33 }, (_, i) => path.resolve(`refs-${i}`))]) {
     assert.throws(() => normalizeSettings({ readOnlyReferenceRoots: value }), /readOnlyReferenceRoots/)
   }
+  for (const dangerous of [os.homedir(), path.dirname(os.homedir()), path.join(os.homedir(), '.dsh'), path.join(os.homedir(), '.ssh'), path.join(os.homedir(), 'sessions'), path.join(os.homedir(), 'profiles'), path.resolve('credentials'), path.resolve('secrets')]) {
+    assert.throws(() => normalizeSettings({ readOnlyReferenceRoots: [dangerous] }), /readOnlyReferenceRoots/, dangerous)
+  }
+  assert.deepEqual(normalizeSettings({ readOnlyReferenceRoots: [path.join(os.homedir(), 'reference-repos')] }).readOnlyReferenceRoots, [path.join(os.homedir(), 'reference-repos')])
   const routes = normalizeSettings({ roleModelRoutes: {
     review: { provider: ' ziro-me ', model: ' gpt-6-astra ', reasoningEffort: 'max' },
     research: { routePool: [{ provider: 'openminds-me', model: 'gpt-6.1-sol' }, { provider: 'openminds-me', model: 'gpt-6.1-sol' }] },

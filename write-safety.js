@@ -1,4 +1,6 @@
 import path from 'node:path'
+import os from 'node:os'
+import { realpathSync } from 'node:fs'
 import { normalizeAccessControl } from './collaboration.js'
 import { ACTIVE_TASK_STATES } from './store.js'
 
@@ -12,6 +14,15 @@ const CONFIG_FILES = new Set([
   'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'turbo.json', 'tsconfig.json', 'yarn.lock',
 ])
 const CONFIG_DIRECTORIES = new Set(['.dsh', '.github', '.husky', '.vscode'])
+const REFERENCE_DENY_DIRS = new Set([
+  '.git', '.dsh', '.ssh', '.aws', '.gnupg', 'sessions', 'profiles', 'credentials', 'secrets',
+])
+const REFERENCE_DENY_FILES = new Set([
+  '.env', '.netrc', '.npmrc', '.pypirc', '.git-credentials', 'credentials', 'credentials.json',
+  'secrets', 'secrets.json', 'auth.json', 'cookies', 'cookies.txt', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519',
+  'login data', 'login data for account',
+])
+const REFERENCE_DENY_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx', '.ppk'])
 const ALL_AGENT_INSTALLATIONS = (globalThis[Symbol.for('dsh-session-collab.write-safety.installations')] ??= new WeakMap())
 const DISPOSE_IDLE_TIMEOUT_MS = 30_000
 
@@ -32,11 +43,21 @@ function pathIsAbsolute(value) {
   return path.isAbsolute(value) || path.win32.isAbsolute(value)
 }
 
+function canonicalPath(value) {
+  const normalized = path.normalize(value)
+  try {
+    return realpathSync.native(normalized)
+  } catch {}
+  const parent = path.dirname(normalized)
+  if (parent === normalized) return normalized
+  return path.join(canonicalPath(parent), path.basename(normalized))
+}
+
 function normalizedAbsolute(value, name) {
   if (typeof value !== 'string' || !value.trim() || !pathIsAbsolute(value)) {
     throw new TypeError(`${name} must be an absolute path`)
   }
-  return path.normalize(value)
+  return canonicalPath(path.normalize(value))
 }
 
 function foldPath(value) {
@@ -180,26 +201,50 @@ function hasGitSegment(value) {
   return value.split(/[\\/]/).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
 }
 
+function forbiddenReferenceSegments(value) {
+  return value.split(/[\\/]/).filter(Boolean).map(segment => segment.toLocaleLowerCase('en-US'))
+}
+
+function referenceRootAllowed(absolute) {
+  const { root } = path.parse(absolute)
+  if (foldPath(absolute) === foldPath(root)) return false
+  if (forbiddenReferenceSegments(absolute).some(segment => REFERENCE_DENY_DIRS.has(segment))) return false
+  const home = canonicalPath(os.homedir())
+  const dshHome = canonicalPath(process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh'))
+  if (containsPath(absolute, home) || containsPath(absolute, dshHome)) return false
+  return true
+}
+
 function configuredReferenceRoots(task) {
   const roots = []
   for (const value of Array.isArray(task?.readOnlyReferenceRoots) ? task.readOnlyReferenceRoots : []) {
     try {
       if (typeof value !== 'string' || !value.trim() || !pathIsAbsolute(value.trim())) continue
       const absolute = normalizedAbsolute(value.trim(), 'readOnlyReferenceRoots')
-      const { root } = path.parse(absolute)
-      if (foldPath(absolute) === foldPath(root) || hasGitSegment(absolute)) continue
+      if (!referenceRootAllowed(absolute)) continue
       roots.push(absolute)
     } catch {}
   }
   return roots
 }
 
+function referenceRelativeAllowed(relative) {
+  const segments = relative.split(path.sep).filter(Boolean).map(segment => segment.toLocaleLowerCase('en-US'))
+  if (segments.some(segment => REFERENCE_DENY_DIRS.has(segment))) return false
+  const base = segments.at(-1) || ''
+  if (!base || REFERENCE_DENY_FILES.has(base) || /^\.env(?:\.|$)/.test(base)) return false
+  return !REFERENCE_DENY_EXTENSIONS.has(path.extname(base))
+}
+
 function referencePathAllowed(task, actualPath, { allowRoot = false } = {}) {
   for (const root of configuredReferenceRoots(task)) {
     if (!containsPath(root, actualPath)) continue
-    if (!allowRoot && foldPath(root) === foldPath(actualPath)) continue
+    if (foldPath(root) === foldPath(actualPath)) {
+      if (allowRoot) return true
+      continue
+    }
     const relative = path.relative(foldPath(root), foldPath(actualPath))
-    if (!relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')) return true
+    if (referenceRelativeAllowed(relative)) return true
   }
   return false
 }

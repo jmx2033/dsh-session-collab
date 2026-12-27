@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.5.5] - 2026-12-27
+
+- 只读参考根安全加固（吸收独立只读评估 `collab-fd3bf92b…`）：设置校验拒绝文件系统根、用户主目录/其祖先、DSH home、`.git/.dsh/.ssh/.aws/.gnupg/sessions/profiles/credentials/secrets`；读取/搜索时继续过滤敏感目录、`.env*`、凭据/浏览器登录/SSH 私钥文件名和 `.pem/.key/.p12/.pfx/.kdbx/.ppk` 扩展。
+- 路径判定改用 `realpath` 规范化（不存在目标解析最近存在祖先），阻止白名单参考根内的 symlink/junction 指向外部；仓库/写路径仍独立限制 `repoPath + writeScopes`。本机只读根收窄为 `artifacts/refs/dsh-0.3.0-rc.5`，不再放行整份 refs。
+- 核对宿主 0.3 `apply_patch` 经 `fs/write-intent/edit-intent/delete-intent` 走同一写守卫；shell/ops_inspect_local_file/MCP 不在这套逐工具只读集合内，继续仅作协作纪律而非 OS 沙箱。
+- 回归：`test/write-safety.test.mjs` 新增表驱动 `read/read_image/grep/glob/ops_grep/ops_glob`、敏感文件与 junction 逃逸测试；`npm test` **424/424**。UI 验收沿用上轮 139/139（本轮未改客户端）。
+
 ## [1.5.4] - 2026-12-27
 
 - 失败终态自动通知：自动恢复超时/路由池耗尽把任务落为 `failed`（`failureStage: model-route`）并写 `notificationStatus: pending`，通过新增 `notifyTask` 复用既有失败/完成通知发送、重试、回执消费链路；通知文案明确区分“任务失败”与“完成”，不会伪装结果。

@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { defaultStateFile } from './store.js'
 import { COLLAB_ROLE_IDS } from './collab-roles.js'
@@ -50,6 +51,14 @@ function foldPath(value) {
   return process.platform === 'win32' ? resolved.toLocaleLowerCase('en-US') : resolved
 }
 
+function containsFoldedPath(root, target) {
+  const relative = path.relative(foldPath(root), foldPath(target))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+const SENSITIVE_REFERENCE_SEGMENTS = new Set([
+  '.git', '.dsh', '.ssh', '.aws', '.gnupg', 'sessions', 'profiles', 'credentials', 'secrets',
+])
 const MODEL_ROUTE_EFFORTS = new Set(['max', 'xhigh', 'high', 'medium', 'low', 'off'])
 const MODEL_ROUTE_FIELDS = new Set(['provider', 'model', 'reasoningEffort', 'routePool', 'fallback'])
 
@@ -215,9 +224,12 @@ export function normalizeSettings(value = {}) {
     const normalized = path.normalize(trimmed)
     const { root } = path.parse(normalized)
     const withoutTrailing = normalized.length > root.length ? normalized.replace(/[\\/]+$/, '') : normalized
+    const home = foldPath(os.homedir())
+    const dshHome = foldPath(process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh'))
     if (foldPath(withoutTrailing) === foldPath(root)
-      || withoutTrailing.split(/[\\/]/).some(segment => segment.toLocaleLowerCase('en-US') === '.git')) {
-      throw new TypeError('readOnlyReferenceRoots must not expose a filesystem root or .git directory')
+      || withoutTrailing.split(/[\\/]/).some(segment => SENSITIVE_REFERENCE_SEGMENTS.has(segment.toLocaleLowerCase('en-US')))
+      || containsFoldedPath(withoutTrailing, home) || containsFoldedPath(withoutTrailing, dshHome)) {
+      throw new TypeError('readOnlyReferenceRoots must not expose a filesystem root, home, DSH home, sessions/profiles, credentials, or .git directory')
     }
     const key = foldPath(withoutTrailing)
     if (rootKeys.has(key)) continue

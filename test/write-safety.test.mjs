@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import test from 'node:test'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -626,4 +628,51 @@ test('configured read-only reference roots extend reads and searches without gra
   assert.equal(referenceWrite.kind, 'post-result')
   assert.equal(referenceWrite.result.isError, true)
   assert.match(referenceWrite.result.error.message, /outside explicit writeScopes|outside repoPath|protected/i)
+})
+
+test('read-only roots allow listed read/search tools but reject sensitive paths and root-as-file', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const referenceRoot = path.resolve('.write-safety-reference-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [], readOnlyReferenceRoots: [referenceRoot] })])
+  for (const name of ['read', 'read_image']) {
+    const allowed = await worker.prepare(name, { file_path: '../.write-safety-reference-fixture/docs/api.md' })
+    assert.equal(allowed.kind, 'dispatch', `${name} should read allowlisted file`)
+    const rootAsFile = await worker.prepare(name, { file_path: '../.write-safety-reference-fixture' })
+    assert.equal(rootAsFile.kind, 'post-result', `${name} must not read reference root as file`)
+    for (const secret of ['.env', '.env.local', 'credentials.json', 'secrets.json', 'auth.json', 'cookies.txt', 'docs/id_rsa', 'certs/server.pem', 'private.key', '.dsh/token', '.ssh/id_ed25519', 'profiles/a.txt', 'sessions/s.txt', 'credentials/a.txt']) {
+      const blocked = await worker.prepare(name, { file_path: `../.write-safety-reference-fixture/${secret}` })
+      assert.equal(blocked.kind, 'post-result', `${name} must reject ${secret}`)
+    }
+  }
+  for (const name of ['grep', 'glob', 'ops_grep', 'ops_glob']) {
+    const allowed = await worker.prepare(name, { pattern: 'x', path: '../.write-safety-reference-fixture/docs' })
+    assert.equal(allowed.kind, 'dispatch', `${name} should search allowlisted root`)
+    const rootSearch = await worker.prepare(name, { pattern: 'x', path: '../.write-safety-reference-fixture' })
+    assert.equal(rootSearch.kind, 'dispatch', `${name} should search reference root directory`)
+    for (const secretDir of ['.git', '.dsh', '.ssh', 'profiles', 'sessions', 'credentials']) {
+      const blocked = await worker.prepare(name, { pattern: 'x', path: `../.write-safety-reference-fixture/${secretDir}` })
+      assert.equal(blocked.kind, 'post-result', `${name} must reject ${secretDir}`)
+    }
+  }
+})
+
+test('reference root junction escaping outside is rejected by realpath containment', async t => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'session-collab-ref-junction-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const referenceRoot = path.join(base, 'ref')
+  const outside = path.join(base, 'outside')
+  await mkdir(path.join(referenceRoot, 'docs'), { recursive: true })
+  await mkdir(outside, { recursive: true })
+  await writeFile(path.join(referenceRoot, 'docs', 'api.md'), 'safe reference\n')
+  await writeFile(path.join(outside, 'secret.txt'), 'outside secret\n')
+  await symlink(outside, path.join(referenceRoot, 'link'), 'junction')
+  const repoPath = path.resolve('.write-safety-fixture')
+  const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [], readOnlyReferenceRoots: [referenceRoot] })])
+  const inside = await worker.prepare('read', { file_path: path.join(referenceRoot, 'docs', 'api.md') })
+  assert.equal(inside.kind, 'dispatch')
+  const escapedRead = await worker.prepare('read', { file_path: path.join(referenceRoot, 'link', 'secret.txt') })
+  assert.equal(escapedRead.kind, 'post-result')
+  assert.match(escapedRead.result.error.message, /outside repoPath/)
+  const escapedSearch = await worker.prepare('ops_grep', { pattern: 'secret', path: path.join(referenceRoot, 'link') })
+  assert.equal(escapedSearch.kind, 'post-result')
 })
