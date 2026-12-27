@@ -11,6 +11,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewProvider: '',
   reviewModel: '',
   routePool: [],
+  readOnlyReferenceRoots: [],
   defaultWorkspace: 'D:\\code_review',
   smartWorkspace: true,
   maxConcurrent: 0,
@@ -21,6 +22,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewSubagents: true,
   spawnPermissionPreset: 'danger-full-access',
   roleDefaultAccessModes: {},
+  roleModelRoutes: {},
   defaultView: 'relationships',
   showStats: true,
   moveCompletedToHistory: true,
@@ -41,6 +43,83 @@ const locks = new Map()
 
 function initialSettings(config) {
   return normalizeSettings({ ...DEFAULT_REVIEW_SETTINGS, ...(config.reviewSettings || {}) })
+}
+
+function foldPath(value) {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLocaleLowerCase('en-US') : resolved
+}
+
+const MODEL_ROUTE_EFFORTS = new Set(['max', 'xhigh', 'high', 'medium', 'low', 'off'])
+const MODEL_ROUTE_FIELDS = new Set(['provider', 'model', 'reasoningEffort', 'routePool', 'fallback'])
+
+function normalizeRouteText(value, name, max = 128) {
+  if (typeof value !== 'string' || value.includes('\0') || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new TypeError(`${name} must be plain text`)
+  }
+  const text = value.trim()
+  if (!text || text.length > max) throw new TypeError(`${name} is empty or too long`)
+  return text
+}
+
+function normalizeRoleRouteCandidate(value, name) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${name} must be an object`)
+  for (const key of Object.keys(value)) {
+    if (!['provider', 'model', 'reasoningEffort'].includes(key)) throw new TypeError(`${name} has an unknown field`)
+  }
+  const provider = normalizeRouteText(value.provider, `${name}.provider`)
+  const model = normalizeRouteText(value.model, `${name}.model`)
+  if (value.reasoningEffort === undefined) return { provider, model }
+  if (typeof value.reasoningEffort !== 'string' || !MODEL_ROUTE_EFFORTS.has(value.reasoningEffort)) {
+    throw new TypeError(`${name}.reasoningEffort is unsupported`)
+  }
+  return { provider, model, reasoningEffort: value.reasoningEffort }
+}
+
+function normalizeRoleRouteList(value, name) {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 10) throw new TypeError(`${name} must be an array of at most 10 routes`)
+  const rows = value.map((item, index) => normalizeRoleRouteCandidate(item, `${name}[${index}]`))
+  const seen = new Set()
+  return rows.filter(row => {
+    const key = JSON.stringify([row.provider, row.model, row.reasoningEffort ?? null])
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function normalizeRoleModelRoute(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('role model route must be an object')
+  for (const key of Object.keys(value)) if (!MODEL_ROUTE_FIELDS.has(key)) throw new TypeError('role model route has an unknown field')
+  const hasProvider = value.provider !== undefined
+  const hasModel = value.model !== undefined
+  if (hasProvider !== hasModel) throw new TypeError('role model route provider and model must be provided together')
+  let primary
+  if (hasProvider) {
+    primary = {
+      provider: normalizeRouteText(value.provider, 'role model route provider'),
+      model: normalizeRouteText(value.model, 'role model route model'),
+    }
+    if (value.reasoningEffort !== undefined) {
+      if (typeof value.reasoningEffort !== 'string' || !MODEL_ROUTE_EFFORTS.has(value.reasoningEffort)) {
+        throw new TypeError('role model route reasoningEffort is unsupported')
+      }
+      primary.reasoningEffort = value.reasoningEffort
+    }
+  } else if (value.reasoningEffort !== undefined) {
+    throw new TypeError('role model route reasoningEffort requires provider and model')
+  }
+  const routePool = normalizeRoleRouteList(value.routePool, 'role model route routePool')
+  const fallback = normalizeRoleRouteList(value.fallback, 'role model route fallback')
+  if (!primary && !routePool?.length && !fallback?.length) {
+    throw new TypeError('role model route requires provider/model or route candidates')
+  }
+  return {
+    ...(primary || {}),
+    ...(routePool === undefined ? {} : { routePool }),
+    ...(fallback === undefined ? {} : { fallback }),
+  }
 }
 
 export function normalizeSettings(value = {}) {
@@ -75,6 +154,15 @@ export function normalizeSettings(value = {}) {
     roleDefaultAccessModes[roleId] = mode
   }
   settings.roleDefaultAccessModes = roleDefaultAccessModes
+  if (!settings.roleModelRoutes || typeof settings.roleModelRoutes !== 'object' || Array.isArray(settings.roleModelRoutes)) {
+    throw new TypeError('roleModelRoutes must be an object keyed by built-in collaboration role')
+  }
+  const roleModelRoutes = {}
+  for (const [roleId, routeValue] of Object.entries(settings.roleModelRoutes)) {
+    if (!COLLAB_ROLE_IDS.includes(roleId)) throw new TypeError(`roleModelRoutes has unknown role: ${roleId}`)
+    roleModelRoutes[roleId] = normalizeRoleModelRoute(routeValue)
+  }
+  settings.roleModelRoutes = roleModelRoutes
   for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }
@@ -112,6 +200,31 @@ export function normalizeSettings(value = {}) {
     if (!routePool.includes(normalized)) routePool.push(normalized)
   }
   settings.routePool = routePool
+  if (!Array.isArray(settings.readOnlyReferenceRoots) || settings.readOnlyReferenceRoots.length > 32) {
+    throw new TypeError('readOnlyReferenceRoots must be an array of at most 32 absolute directory paths')
+  }
+  const roots = []
+  const rootKeys = new Set()
+  for (const entry of settings.readOnlyReferenceRoots) {
+    if (typeof entry !== 'string') throw new TypeError('readOnlyReferenceRoots entries must be absolute directory paths')
+    const trimmed = entry.trim()
+    if (!trimmed) continue
+    if (trimmed.length > 1024 || /[\u0000-\u001f\u007f]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+      throw new TypeError('readOnlyReferenceRoots entries must be absolute directory paths')
+    }
+    const normalized = path.normalize(trimmed)
+    const { root } = path.parse(normalized)
+    const withoutTrailing = normalized.length > root.length ? normalized.replace(/[\\/]+$/, '') : normalized
+    if (foldPath(withoutTrailing) === foldPath(root)
+      || withoutTrailing.split(/[\\/]/).some(segment => segment.toLocaleLowerCase('en-US') === '.git')) {
+      throw new TypeError('readOnlyReferenceRoots must not expose a filesystem root or .git directory')
+    }
+    const key = foldPath(withoutTrailing)
+    if (rootKeys.has(key)) continue
+    rootKeys.add(key)
+    roots.push(withoutTrailing)
+  }
+  settings.readOnlyReferenceRoots = roots
   return settings
 }
 

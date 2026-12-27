@@ -40,6 +40,8 @@ function harness({ status = 'dispatched', routes = [alternateAstra, sol], review
     events: [],
   }
   const service = {
+    notified: [],
+    async notifyTask(taskId) { this.notified.push(taskId) },
     store: {
       async list() { return [structuredClone(task)] },
       async transition(id, expected, patch) {
@@ -967,4 +969,6 @@ test('auto recovery has a total time budget and marks the task failed instead of
   assert.match(h.task.deliveryError, /5 分钟总时限/)
   assert.equal(h.task.review.fallbackStatus, 'failed')
   assert.match(h.task.review.fallbackBlockReason, /5 分钟总时限/)
+  assert.equal(h.task.notificationStatus, 'pending')
+  assert.deepEqual(h.service.notified, [h.task.id])
 })

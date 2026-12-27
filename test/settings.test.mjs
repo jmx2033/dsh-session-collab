@@ -94,6 +94,22 @@ test('product settings strictly validate types, nonnegative safe durations, and 
     assert.throws(() => normalizeSettings({ routePool: value }), /routePool/)
   }
   assert.deepEqual(normalizeSettings({ routePool: [' openminds-me/gpt-6.1-sol ', 'openminds-me/gpt-6.1-sol', ''] }).routePool, ['openminds-me/gpt-6.1-sol'])
+  const refRoot = path.resolve('.write-safety-reference-fixture')
+  assert.deepEqual(normalizeSettings({ readOnlyReferenceRoots: [refRoot, refRoot] }).readOnlyReferenceRoots, [refRoot])
+  for (const value of [null, 'D:/refs', [1], ['relative/path'], ['D:/'], [path.resolve('.git')], Array.from({ length: 33 }, (_, i) => path.resolve(`refs-${i}`))]) {
+    assert.throws(() => normalizeSettings({ readOnlyReferenceRoots: value }), /readOnlyReferenceRoots/)
+  }
+  const routes = normalizeSettings({ roleModelRoutes: {
+    review: { provider: ' ziro-me ', model: ' gpt-6-astra ', reasoningEffort: 'max' },
+    research: { routePool: [{ provider: 'openminds-me', model: 'gpt-6.1-sol' }, { provider: 'openminds-me', model: 'gpt-6.1-sol' }] },
+  } }).roleModelRoutes
+  assert.deepEqual(routes, {
+    review: { provider: 'ziro-me', model: 'gpt-6-astra', reasoningEffort: 'max' },
+    research: { routePool: [{ provider: 'openminds-me', model: 'gpt-6.1-sol' }] },
+  })
+  for (const value of [null, [], { unknown: { provider: 'ziro-me', model: 'gpt-6-astra' } }, { review: {} }, { review: { provider: 'ziro-me' } }, { research: { provider: 'openminds-me', model: 'x', reasoningEffort: 'turbo' } }, { develop: { provider: 'p', model: 'm', unknown: true } }]) {
+    assert.throws(() => normalizeSettings({ roleModelRoutes: value }), /roleModelRoutes|role model route/)
+  }
 })
 
 test('archive provenance lists only persisted successful review creations', async t => {

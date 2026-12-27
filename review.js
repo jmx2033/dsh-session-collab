@@ -1009,9 +1009,15 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         if (!role.custom && spawnSettings.roleDefaultAccessModes?.[role.id]) {
           role = { ...role, defaultAccessMode: spawnSettings.roleDefaultAccessModes[role.id] }
         }
+        if (!role.custom && spawnSettings.roleModelRoutes?.[role.id]) {
+          role = { ...role, modelRoute: spawnSettings.roleModelRoutes[role.id] }
+        }
         access = resolveCollabRoleAccess(role, { accessMode: args?.accessMode, writeScopes: args?.writeScopes, repoPath: args?.repoPath })
         explicitModelRoute = args?.modelRoute === undefined ? undefined : normalizeModelRoute(args.modelRoute)
         requestedModelRoute = explicitModelRoute || role.modelRoute
+        if (!requestedModelRoute && spawnSettings.reviewProvider && spawnSettings.reviewModel) {
+          requestedModelRoute = { provider: spawnSettings.reviewProvider, model: spawnSettings.reviewModel }
+        }
       } catch (error) {
         throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
       }

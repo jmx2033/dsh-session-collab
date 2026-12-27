@@ -315,7 +315,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
       fallbackFailureStatus: api.status,
     }
     try {
-      await persist(reviewPatch, [{ attempt, patch: {
+      const recorded = await persist(reviewPatch, [{ attempt, patch: {
         status: 'failed',
         httpStatus: api.status,
         failureCode: api.code,
@@ -325,7 +325,9 @@ export function attachFallback({ ctx, service, task, agent, message }) {
         status: 'failed',
         failureStage: 'model-route',
         deliveryError: reason,
+        notificationStatus: 'pending',
       })
+      if (recorded) await service.notifyTask?.(task.id)
     } catch (error) {
       safeWarn(error)
     }

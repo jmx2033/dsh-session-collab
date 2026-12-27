@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -209,6 +209,29 @@ window.__ModuleLoader__.load({
       if (Object.keys(route).length) role.modelRoute = route
       return role
     }
+    function emptyRouteForm() {
+      return { modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '' }
+    }
+    function routeToForm(route = {}) {
+      return {
+        modelProvider: route.provider || '', modelModel: route.model || '', modelEffort: route.reasoningEffort || '',
+        routePool: formatRoleRouteLines(route.routePool), fallback: formatRoleRouteLines(route.fallback),
+      }
+    }
+    function routeFromForm(form) {
+      const route = {}
+      if (form.modelProvider.trim() || form.modelModel.trim()) {
+        if (!form.modelProvider.trim() || !form.modelModel.trim()) throw new Error('模型路由 provider 与 model 必须同时填写。')
+        route.provider = form.modelProvider.trim()
+        route.model = form.modelModel.trim()
+        if (form.modelEffort.trim()) route.reasoningEffort = form.modelEffort.trim()
+      } else if (form.modelEffort.trim()) throw new Error('填写 reasoningEffort 前需要 provider 与 model。')
+      const routePool = parseRoleRouteLines(form.routePool)
+      const fallback = parseRoleRouteLines(form.fallback)
+      if (routePool.length) route.routePool = routePool
+      if (fallback.length) route.fallback = fallback
+      return route
+    }
     function RoleManager({ api, onClose }) {
       const [roles, setRoles] = useState([])
       const [loading, setLoading] = useState(true)
@@ -217,6 +240,10 @@ window.__ModuleLoader__.load({
       const [form, setForm] = useState(emptyRoleForm)
       const [editingId, setEditingId] = useState('')
       const [roleDefaults, setRoleDefaults] = useState({})
+      const [roleRoutes, setRoleRoutes] = useState({})
+      const [providers, setProviders] = useState([])
+      const [editingRouteId, setEditingRouteId] = useState('')
+      const [routeForm, setRouteForm] = useState(emptyRouteForm)
       const ref = useRef(null)
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
@@ -226,16 +253,24 @@ window.__ModuleLoader__.load({
           api.listCollabRoles(),
           typeof api.getSettings === 'function' ? api.getSettings().catch(() => ({ settings: {} })) : Promise.resolve({ settings: {} }),
         ])
-        return { roles: value.roles || [], defaults: settingsValue?.settings?.roleDefaultAccessModes || {} }
+        return {
+          roles: value.roles || [],
+          defaults: settingsValue?.settings?.roleDefaultAccessModes || {},
+          routes: settingsValue?.settings?.roleModelRoutes || {},
+          providers: Array.isArray(settingsValue?.providers) ? settingsValue.providers : [],
+        }
+      }
+      function applyRoleState(state) {
+        setRoles(state.roles); setRoleDefaults(state.defaults); setRoleRoutes(state.routes); setProviders(state.providers); setLoading(false)
       }
       function loadRoles() {
         setLoading(true); setError('')
-        loadRoleState().then(state => { setRoles(state.roles); setRoleDefaults(state.defaults); setLoading(false) })
+        loadRoleState().then(applyRoleState)
           .catch(err => { setError(err?.message || '无法读取角色列表。'); setLoading(false) })
       }
       useEffect(() => {
         let alive = true
-        loadRoleState().then(state => { if (alive) { setRoles(state.roles); setRoleDefaults(state.defaults); setLoading(false) } })
+        loadRoleState().then(state => { if (alive) applyRoleState(state) })
           .catch(err => { if (alive) { setError(err?.message || '无法读取角色列表。'); setLoading(false) } })
         return () => { alive = false }
       }, [api])
@@ -276,17 +311,83 @@ window.__ModuleLoader__.load({
         } catch (err) { setError(err?.message || '角色默认访问未保存，请核对字段。') }
         setBusy(false)
       }
+      function updateRoute(key, value) { setRouteForm(old => ({ ...old, [key]: value })); setError('') }
+      function editBuiltinRoute(role) {
+        setEditingRouteId(role.id)
+        setRouteForm(routeToForm(roleRoutes[role.id] || {}))
+        setError('')
+      }
+      async function saveBuiltinRoute(event) {
+        event.preventDefault()
+        if (busy || !editingRouteId) return
+        setBusy(true); setError('')
+        try {
+          const route = routeFromForm(routeForm)
+          const next = { ...roleRoutes }
+          if (Object.keys(route).length) next[editingRouteId] = route
+          else delete next[editingRouteId]
+          const value = await api.updateSettings({ roleModelRoutes: next })
+          const saved = value?.settings?.roleModelRoutes || next
+          setRoleRoutes(saved); setEditingRouteId(''); setRouteForm(emptyRouteForm())
+        } catch (err) { setError(err?.message || '内置角色模型路由未保存，请核对字段。') }
+        setBusy(false)
+      }
       const customRoles = roles.filter(role => role.custom || /^custom\./.test(role.id))
       return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-roles-title' },
         h('h3', { id: 'ty-collab-roles-title' }, editingId ? '编辑自定义角色' : '协作角色管理'),
-        h('p', null, '内置角色的默认访问模式可调，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
+        h('p', null, '内置角色的默认访问模式可调，内置模型路由也可按角色配置，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
         h('div', { className: 'ty-form' },
           error && h('p', { className: 'ty-form-error', role: 'alert' }, error, !loading && h(Button, { disabled: busy, onClick: loadRoles }, '重试读取角色')),
           loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts' },
-            roles.map(role => h(React.Fragment, { key: role.id },
-              h('dt', null, `${role.label || role.id}（${role.id}）`), h('dd', null, `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${role.modelRoute ? ` · 路由 ${role.modelRoute.provider}/${role.modelRoute.model}` : ''}`,
-                role.builtin && h(React.Fragment, null, ' ', h('label', null, '默认访问 ', h('select', { 'aria-label': `${role.id} 默认访问`, 'data-role-default': role.id, value: roleDefaults[role.id] || role.defaultAccessMode || 'read', disabled: busy, onChange: event => saveRoleDefault(role.id, event.target.value) }, h('option', { value: 'read' }, 'read（默认只读）'), h('option', { value: 'write' }, 'write（默认写，仍需显式范围）')))),
-                !role.builtin && h(React.Fragment, null, ' ', h(Button, { disabled: busy, onClick: () => editRole(role) }, '编辑'), ' ', h(Button, { disabled: busy, className: 'ty-button-danger', onClick: () => { removeRole(role) } }, '软删除'))))))),
+            roles.map(role => {
+              const activeRoute = role.builtin ? roleRoutes[role.id] : role.modelRoute
+              const routeLabel = activeRoute
+                ? ` · 路由 ${activeRoute.provider || activeRoute.routePool?.[0]?.provider || '候选池'}/${activeRoute.model || activeRoute.routePool?.[0]?.model || ''}`
+                : ' · 路由未单独配置（继承默认）'
+              return h(React.Fragment, { key: role.id },
+                h('dt', null, `${role.label || role.id}（${role.id}）`),
+                h('dd', null,
+                  `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${routeLabel}`,
+                  role.builtin ? [
+                    ' ',
+                    h('label', { key: 'access' }, '默认访问 ',
+                      h('select', { 'aria-label': `${role.id} 默认访问`, 'data-role-default': role.id, value: roleDefaults[role.id] || role.defaultAccessMode || 'read', disabled: busy, onChange: event => saveRoleDefault(role.id, event.target.value) },
+                        h('option', { value: 'read' }, 'read（默认只读）'), h('option', { value: 'write' }, 'write（默认写，仍需显式范围）'))),
+                    ' ',
+                    h(Button, { key: 'route', disabled: busy, onClick: () => editBuiltinRoute(role), 'data-role-model': role.id }, '模型路由'),
+                  ] : [
+                    ' ',
+                    h(Button, { key: 'edit', disabled: busy, onClick: () => editRole(role) }, '编辑'),
+                    ' ',
+                    h(Button, { key: 'remove', disabled: busy, className: 'ty-button-danger', onClick: () => { removeRole(role) } }, '软删除'),
+                  ],
+                ),
+              )
+            }),
+          ),
+          editingRouteId && h('form', { className: 'ty-form', onSubmit: saveBuiltinRoute },
+            h('h4', null, `内置角色模型路由：${editingRouteId}`),
+            h('label', null, 'provider', h('select', { id: 'ty-builtin-route-provider', value: routeForm.modelProvider, disabled: busy, onChange: event => setRouteForm(old => ({ ...old, modelProvider: event.target.value, modelModel: '' })) },
+              h('option', { value: '' }, '继承同砚默认审查模型'),
+              providers.some(row => row.id === routeForm.modelProvider) || !routeForm.modelProvider ? null : h('option', { value: routeForm.modelProvider }, `${routeForm.modelProvider}（当前配置）`),
+              providers.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
+            h('label', null, 'model', h('select', { id: 'ty-builtin-route-model', value: routeForm.modelModel, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelModel', event.target.value) },
+              h('option', { value: '' }, '请选择模型'),
+              (providers.find(row => row.id === routeForm.modelProvider)?.models || []).map(row => {
+                const id = typeof row === 'string' ? row : row.id
+                return h('option', { key: id, value: id }, typeof row === 'string' ? row : row.name || id)
+              }),
+              routeForm.modelModel && !(providers.find(row => row.id === routeForm.modelProvider)?.models || []).some(row => (typeof row === 'string' ? row : row.id) === routeForm.modelModel)
+                ? h('option', { value: routeForm.modelModel }, `${routeForm.modelModel}（当前配置）`) : null)),
+            h('label', null, 'reasoningEffort', h('select', { id: 'ty-builtin-route-effort', value: routeForm.modelEffort, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelEffort', event.target.value) },
+              h('option', { value: '' }, '自动选择最高可用等级'),
+              ['max', 'xhigh', 'high', 'medium', 'low', 'off'].map(value => h('option', { key: value, value }, value)))),
+            h('label', null, 'routePool 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-pool', value: routeForm.routePool, disabled: busy, onChange: event => updateRoute('routePool', event.target.value) })),
+            h('label', null, 'fallback 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-fallback', value: routeForm.fallback, disabled: busy, onChange: event => updateRoute('fallback', event.target.value) })),
+            h('p', { className: 'ty-note' }, '每个内置角色可独立选择不同供应商/模型与推理深度；全部留空并保存则继承同砚默认审查模型（未配置时用宿主默认）。'),
+            h('div', { className: 'ty-savebar' },
+              h(Button, { disabled: busy, onClick: () => { setEditingRouteId(''); setRouteForm(emptyRouteForm()); setError('') } }, '取消'),
+              h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存模型路由'))),
         h('form', { className: 'ty-form', onSubmit: save },
           h('h4', null, editingId ? `编辑 ${editingId}` : '新增/更新自定义角色'),
           h('label', null, '角色 ID', h('input', { id: 'ty-role-id', value: form.id, disabled: busy || Boolean(editingId), onChange: event => update('id', event.target.value), placeholder: 'custom.architect' })),
@@ -308,7 +409,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-savebar' },
             h(Button, { disabled: busy, onClick: close }, '关闭'),
             editingId && h(Button, { disabled: busy, onClick: () => { setEditingId(''); setForm(emptyRoleForm()); setError('') } }, '取消编辑'),
-            h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : editingId ? '保存修改' : '保存自定义角色')))))
+            h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : editingId ? '保存修改' : '保存自定义角色'))))))
     }
     function readPendingCollab() {
       let value
@@ -341,6 +442,7 @@ window.__ModuleLoader__.load({
       const settings = value?.settings || value || {}
       const normalized = { ...DEFAULTS, ...settings }
       if (typeof normalized.routePool === 'string') normalized.routePool = normalized.routePool.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
+      if (typeof normalized.readOnlyReferenceRoots === 'string') normalized.readOnlyReferenceRoots = normalized.readOnlyReferenceRoots.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
       return normalized
     }
     function routePoolPatch(value) {
@@ -355,6 +457,19 @@ window.__ModuleLoader__.load({
       }
       if (routes.length > 64) throw new Error('自动重跑路由池最多 64 条。')
       return routes
+    }
+    function readOnlyReferenceRootsPatch(value) {
+      if (!Array.isArray(value) && typeof value !== 'string') throw new Error('只读参考根须每行一个绝对路径。')
+      const rows = Array.isArray(value) ? value : String(value ?? '').split(/\r?\n/)
+      const roots = []
+      for (const row of rows) {
+        const root = typeof row === 'string' ? row.trim() : ''
+        if (!root) continue
+        if (root.length > 1024) throw new Error('只读参考根路径过长。')
+        if (!roots.includes(root)) roots.push(root)
+      }
+      if (roots.length > 32) throw new Error('只读参考根最多 32 条。')
+      return roots
     }
     function settingsPatch(draft) {
       const settings = normalizeSettings(draft)
@@ -389,7 +504,8 @@ window.__ModuleLoader__.load({
         roleDefaultAccessModes[roleId] = mode
       }
       const routePool = routePoolPatch(settings.routePool)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
+      const readOnlyReferenceRoots = readOnlyReferenceRootsPatch(settings.readOnlyReferenceRoots)
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -1316,6 +1432,17 @@ window.__ModuleLoader__.load({
                 onChange: event => update('routePool', event.target.value.split(/\r?\n/)),
               }),
               h('small', null, '按从上到下顺序尝试；也是未指定首选模型时的首选池；留空不会自动添加任何默认 provider/模型。当前目录没有或没有可用推理等级（max/xhigh/high/medium/low/off）的条目会被跳过。'))),
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '只读参考根（外部参考资料）'),
+            h('label', null, '只读参考根（每行一个绝对目录路径；留空仅允许仓库内读取）',
+              h('textarea', {
+                name: 'readOnlyReferenceRoots',
+                rows: 4,
+                value: Array.isArray(draft.readOnlyReferenceRoots) ? draft.readOnlyReferenceRoots.join('\n') : '',
+                disabled: busy,
+                placeholder: '每行一个绝对目录路径，例如：D:\\refs\\upstream',
+                onChange: event => update('readOnlyReferenceRoots', event.target.value.split(/\r?\n/)),
+              }),
+              h('small', null, '读取/搜索工具可访问仓库与此处目录（排除 .git 和盘符根）；写入仍仅允许仓库内且受 writeScopes 约束，参考根永远不获得写权限。'))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '审查工作区'),
             h('label', null, '默认工作区', h('input', { required: true, value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.smartWorkspace, disabled: busy, onChange: event => update('smartWorkspace', event.target.checked) }), '智能选择工作区'), h('p', { className: 'ty-note' }, '开启时优先复用宿主识别到的合适工作区；无法匹配时使用默认工作区。')),

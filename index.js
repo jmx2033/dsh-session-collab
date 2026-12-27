@@ -78,10 +78,12 @@ export function apply(ctx, config = {}) {
     ledgerFile: path.join(path.dirname(resolveReviewStateFile(config)), 'archive-ledger.json'),
     logger: ctx.logger,
   })
+  service.setReadOnlyRootsProvider?.(async () => (await loadSettings(config)).readOnlyReferenceRoots)
   const reviews = createReviewService(ctx, config, service, archiver)
   const updateReviewSettings = reviews.updateSettings
   reviews.updateSettings = async (patch) => {
     const result = await updateReviewSettings(patch)
+    await service.refreshReadOnlyRoots?.()
     try {
       await archiver.settingsChanged()
     } catch (error) {
@@ -337,7 +339,7 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_spawn',
-    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认 > 宿主默认；只在同角色候选内回退，全部不可用则报错，不读旧 review 模型设置。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认（内置角色可在 roleModelRoutes 按角色分别配置 provider/model/effort/候选，自定义角色用自己的 modelRoute）> 同砚默认审查供应商/模型（若已配置）> 宿主默认；只在同角色候选内回退，全部不可用则报错。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
     parameters: {
       type: 'object',
       properties: {

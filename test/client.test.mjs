@@ -487,7 +487,7 @@ test('role manager parses model routes and saves a custom role through the role 
     suggestedWriteScopes: 'docs\nsrc', defaultAgentPreset: 'standard', modelProvider: 'openminds-me', modelModel: 'gpt-6.3-astra',
     modelEffort: 'xhigh', routePool: 'xingchiapi-me/gpt-6.1-sol/high', fallback: '', systemPrompt: '只读并引用证据', rules: '不自动 commit\n不编造', enabled: true,
   }
-  const dialog = component(ui.RoleManager, { api, onClose() {} }, [[], false, false, '', form, ''])
+  const dialog = component(ui.RoleManager, { api, onClose() {} }, [[], false, false, '', form, '', {}, {}, [], '', { modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '' }])
   await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].id, 'custom.architect')

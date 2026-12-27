@@ -1818,3 +1818,59 @@ test('an early completion during delivery cannot be overwritten by the delivery 
   const task=(await service.store.list()).find(row=>row.id===receipt.taskId)
   assert.equal(task.status,'completed')
 })
+
+test('a terminal failed task notifies its requester once with failure details', async t => {
+  const { service, messages, repo, requesterExec } = await setup(t)
+  const { taskId } = await service.tools.delegate(delegateArgs(repo, 'terminal failure notice'), requesterExec)
+  await service.store.update(taskId, {
+    status: 'failed',
+    failureStage: 'model-route',
+    deliveryError: '自动恢复已超过 5 分钟总时限，停止重试并失败任务。',
+    notificationStatus: 'pending',
+  })
+  await service.notifyTask(taskId)
+  assert.equal(messages.get('session-requester').length, 1)
+  const notice = messages.get('session-requester')[0].content[0].text
+  assert.match(notice, /DSH 协作任务失败/)
+  assert.doesNotMatch(notice, /DSH 协作任务完成/)
+  assert.match(notice, /model-route/)
+  assert.match(notice, /5 分钟总时限/)
+  const saved = await service.getTask(taskId)
+  assert.equal(saved.status, 'failed')
+  assert.equal(saved.notificationStatus, 'sent')
+  await service.notifyTask(taskId)
+  assert.equal(messages.get('session-requester').length, 1)
+})
+
+test('delegate dispatch snapshots read-only reference roots and configured fallback routes', async t => {
+  const { service, repo, requesterExec, live, messages } = await setup(t)
+  live.set('session-worker', {
+    id: 'session-worker',
+    status: 'idle',
+    ctx: { tools: { guard() { return () => {} } } },
+    model: { current() { return { provider: 'test-provider', model: 'model-session-worker', reasoningEffort: 'xhigh' } } },
+    followup(message) {
+      if (!messages.has('session-worker')) messages.set('session-worker', [])
+      messages.get('session-worker').push(message)
+    },
+  })
+  const roots = [path.resolve('.write-safety-reference-fixture')]
+  await service.setReadOnlyRootsProvider(async () => roots)
+  const refresh = [{ provider: 'jarvisai', model: 'gpt-6.1-sol', reasoningEffort: 'max' }]
+  let seenRoute
+  service.setReviewRouteRefresher(async primary => {
+    seenRoute = primary
+    return {
+      fallbackProvider: refresh[0].provider,
+      fallbackModel: refresh[0].model,
+      fallbackReasoningEffort: refresh[0].reasoningEffort,
+      fallbackRoutes: refresh,
+    }
+  })
+  const result = await service.tools.delegate(delegateArgs(repo, 'delegate routed recovery'), requesterExec)
+  const row = (await service.store.list()).find(task => task.id === result.taskId)
+  assert.deepEqual(row.readOnlyReferenceRoots, roots)
+  assert.deepEqual(seenRoute, { provider: 'test-provider', model: 'model-session-worker', reasoningEffort: 'xhigh' })
+  assert.deepEqual(row.review.fallbackRoutes, refresh)
+  assert.equal(row.review.provider, undefined, 'delegate route fallback must not turn the task into a legacy review')
+})

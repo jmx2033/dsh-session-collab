@@ -160,6 +160,8 @@ export function createCollaborationService(ctx, config = {}) {
   let disposePromise
   let reviewAcquirer
   let reviewRouteRefresher
+  let readOnlyRootsProvider
+  let readOnlyRootsSnapshot = []
   let fallbackAttacher
   let writeSafetyInstaller
   const fallbackHandles = new Map()
@@ -184,7 +186,7 @@ export function createCollaborationService(ctx, config = {}) {
     if (!manual && disposed) return false
     if (notificationReceipts.get(messageId) !== receipt) return true
     try {
-      const result = await store.transition(receipt.taskId, ['completed'], task => (
+      const result = await store.transition(receipt.taskId, ['completed', 'failed'], task => (
         task.notificationMessageId === messageId && task.notificationStatus !== 'consumed' ? {
           notificationStatus: 'consumed',
           notificationConsumedAt: new Date().toISOString(),
@@ -361,12 +363,23 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   let recoveryDone = false
+  async function refreshReadOnlyRoots() {
+    if (typeof readOnlyRootsProvider !== 'function') return readOnlyRootsSnapshot
+    try {
+      const roots = await readOnlyRootsProvider()
+      if (Array.isArray(roots)) readOnlyRootsSnapshot = [...roots]
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: read-only reference roots could not be loaded: ${error?.message || error}`)
+    }
+    return readOnlyRootsSnapshot
+  }
   const initialize = () => {
     if (!initPromise) {
       initPromise = (async () => {
+        await refreshReadOnlyRoots()
         const state = await store.init()
         for (const task of state.tasks) {
-          if (task.status === 'completed' && task.notificationMessageId && ['sent', 'unknown', 'sending'].includes(task.notificationStatus)) {
+          if (['completed', 'failed'].includes(task.status) && task.notificationMessageId && ['sent', 'unknown', 'sending'].includes(task.notificationStatus)) {
             notificationReceipts.set(task.notificationMessageId, { taskId: task.id, sourceId: task.requesterId })
           }
           if (task.repositoryKey) continue
@@ -484,6 +497,20 @@ export function createCollaborationService(ctx, config = {}) {
     ].join('\n')
   }
 
+  function buildFailureNotice(task) {
+    return [
+      `[DSH 协作任务失败 ${task.id}]`,
+      `仓库：${task.repoPath}`,
+      `协作会话：${task.targetSessionId}`,
+      '',
+      `失败阶段：${task.failureStage || '未知'}`,
+      '原因：',
+      task.deliveryError || task.review?.fallbackBlockReason || '未提供失败原因。',
+      '',
+      '任务已停止，不会继续自动重试。请检查原因，再决定重新发起或改派。',
+    ].join('\n')
+  }
+
   function buildCompletionNotice(task) {
     const result = task.result || {}
     const files = Array.isArray(result.changedFiles) && result.changedFiles.length
@@ -522,7 +549,7 @@ export function createCollaborationService(ctx, config = {}) {
     notificationRetryTimer = setTimeout(() => {
       notificationRetryTimer = undefined
       void pump().then(async () => {
-        if (!disposed && (await store.list()).some(task => task.status === 'completed' && task.notificationStatus === 'pending')) retryPendingNotifications()
+        if (!disposed && (await store.list()).some(task => ['completed', 'failed'].includes(task.status) && task.notificationStatus === 'pending')) retryPendingNotifications()
       }).catch(error => ctx.logger?.warn?.(`session-collab: notification retry failed: ${error?.message || error}`))
     }, notificationRetryDelay)
     notificationRetryTimer.unref?.()
@@ -531,7 +558,7 @@ export function createCollaborationService(ctx, config = {}) {
 
   async function notifyRequester(task) {
     if (disposed) return
-    const claimed = await store.transition(task.id, ['completed'], (current) => {
+    const claimed = await store.transition(task.id, ['completed', 'failed'], (current) => {
       if (current.notificationStatus !== 'pending') return undefined
       return { notificationStatus: 'sending', notificationError: undefined }
     })
@@ -554,7 +581,10 @@ export function createCollaborationService(ctx, config = {}) {
     activeNotificationSends.set(task.id, sendDone)
     try {
       try {
-        const message = makeUserMessage(buildCompletionNotice(current), current.targetSessionId)
+        const message = makeUserMessage(
+          current.status === 'failed' ? buildFailureNotice(current) : buildCompletionNotice(current),
+          current.targetSessionId,
+        )
         const notificationTarget = requester.status === 'running' && typeof requester.steer === 'function' ? 'next-step' : 'next-turn'
         await markNotification(task.id, { notificationMessageId: message.id, notificationTarget })
         if (disposed) {
@@ -687,8 +717,29 @@ export function createCollaborationService(ctx, config = {}) {
         })
         return
       }
+      if (taskKind === 'delegate' && !task.review?.existingSession && reviewRouteRefresher) {
+        const current = target?.model?.current?.()
+        const primary = current
+          ? { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort }
+          : undefined
+        if (primary && ['max', 'xhigh', 'high', 'medium', 'low', 'off'].includes(primary.reasoningEffort)) {
+          try {
+            const refreshed = await reviewRouteRefresher(primary)
+            if (refreshed?.fallbackRoutes?.length) {
+              task.review = { ...(task.review || {}), ...refreshed }
+            }
+          } catch (error) {
+            ctx.logger?.warn?.(`session-collab: delegate fallback routes could not be refreshed for ${taskId}: ${error?.message || error}`)
+          }
+        }
+      }
       if (task.review && JSON.stringify(task.review) !== reviewSnapshot) {
         await store.update(taskId, { review: task.review })
+      }
+      const existingRoots = Array.isArray(task.readOnlyReferenceRoots) ? task.readOnlyReferenceRoots : []
+      if (JSON.stringify(existingRoots) !== JSON.stringify(readOnlyRootsSnapshot)) {
+        task.readOnlyReferenceRoots = [...readOnlyRootsSnapshot]
+        await store.update(taskId, { readOnlyReferenceRoots: [...readOnlyRootsSnapshot] })
       }
       const message = makeUserMessage(buildTaskPrompt(task), task.requesterId)
       try {
@@ -753,7 +804,7 @@ export function createCollaborationService(ctx, config = {}) {
     await initialize()
     const tasks = (await store.list()).sort(taskSort)
     for (const task of tasks) {
-      if (task.status !== 'completed' || task.notificationStatus !== 'pending' || notificationRuns.has(task.id)) continue
+      if (!['completed', 'failed'].includes(task.status) || task.notificationStatus !== 'pending' || notificationRuns.has(task.id)) continue
       trackNotification(task)
     }
 
@@ -1186,6 +1237,14 @@ export function createCollaborationService(ctx, config = {}) {
     maxConcurrent = value
   }
 
+  async function notifyTask(taskId) {
+    const task = (await store.list()).find(row => row.id === taskId)
+    if (task && ['completed', 'failed'].includes(task.status) && task.notificationStatus === 'pending') {
+      return trackNotification(task)
+    }
+    return undefined
+  }
+
   const service = {
     store,
     initialize,
@@ -1215,7 +1274,14 @@ export function createCollaborationService(ctx, config = {}) {
     },
     setReviewAcquirer(value) { reviewAcquirer = value },
     setReviewRouteRefresher(value) { reviewRouteRefresher = value },
+    setReadOnlyRootsProvider(value) {
+      if (value !== undefined && typeof value !== 'function') throw new TypeError('read-only roots provider must be a function')
+      readOnlyRootsProvider = value
+      return refreshReadOnlyRoots()
+    },
+    refreshReadOnlyRoots,
     setFallbackAttacher(value) { fallbackAttacher = value },
+    notifyTask,
     tools: { delegate, status, progress, finish, cancel, recover },
     replayTaskEvents: options => store.replayTaskEvents(options),
     latestTaskEventSeq: () => store.latestTaskEventSeq(),

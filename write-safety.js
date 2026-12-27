@@ -169,22 +169,56 @@ function resolveTaskPath(ctx, exec, field = 'file_path', fallback) {
   })
 }
 
-function readPathAllowed(task, actualPath) {
+function repoReadPathAllowed(task, actualPath) {
   const root = normalizedAbsolute(task.repoPath, 'repoPath')
   if (!containsPath(root, actualPath) || foldPath(root) === foldPath(actualPath)) return false
   const relative = path.relative(foldPath(root), foldPath(actualPath))
   return !relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
 }
 
+function hasGitSegment(value) {
+  return value.split(/[\\/]/).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
+}
+
+function configuredReferenceRoots(task) {
+  const roots = []
+  for (const value of Array.isArray(task?.readOnlyReferenceRoots) ? task.readOnlyReferenceRoots : []) {
+    try {
+      if (typeof value !== 'string' || !value.trim() || !pathIsAbsolute(value.trim())) continue
+      const absolute = normalizedAbsolute(value.trim(), 'readOnlyReferenceRoots')
+      const { root } = path.parse(absolute)
+      if (foldPath(absolute) === foldPath(root) || hasGitSegment(absolute)) continue
+      roots.push(absolute)
+    } catch {}
+  }
+  return roots
+}
+
+function referencePathAllowed(task, actualPath, { allowRoot = false } = {}) {
+  for (const root of configuredReferenceRoots(task)) {
+    if (!containsPath(root, actualPath)) continue
+    if (!allowRoot && foldPath(root) === foldPath(actualPath)) continue
+    const relative = path.relative(foldPath(root), foldPath(actualPath))
+    if (!relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')) return true
+  }
+  return false
+}
+
+function readPathAllowed(task, actualPath) {
+  return repoReadPathAllowed(task, actualPath) || referencePathAllowed(task, actualPath)
+}
+
 function searchPathAllowed(task, actualPath) {
   const root = normalizedAbsolute(task.repoPath, 'repoPath')
-  if (!containsPath(root, actualPath)) return false
-  const relative = path.relative(foldPath(root), foldPath(actualPath))
-  return !relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')
+  if (containsPath(root, actualPath)) {
+    const relative = path.relative(foldPath(root), foldPath(actualPath))
+    if (!relative.split(path.sep).some(segment => segment.toLocaleLowerCase('en-US') === '.git')) return true
+  }
+  return referencePathAllowed(task, actualPath, { allowRoot: true })
 }
 
 function actualPathAllowed(task, actualPath) {
-  if (!readPathAllowed(task, actualPath)) return false
+  if (!repoReadPathAllowed(task, actualPath)) return false
   const root = normalizedAbsolute(task.repoPath, 'repoPath')
   const relative = path.relative(foldPath(root), foldPath(actualPath))
   return !isProtectedRelative(relative)

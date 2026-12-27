@@ -29,7 +29,7 @@ function settingsPatch(patch) {
     check(false, '固定关系必须通过关系动作修改。')
   }
   fields(patch, [
-    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'defaultWorkspace', 'smartWorkspace',
+    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
     'autoArchiveEnabled', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
@@ -56,6 +56,18 @@ function settingsPatch(patch) {
       }
     }
     else if (key === 'routePool') check(Array.isArray(value) && value.length <= 64 && value.every(entry => typeof entry === 'string' && entry.length <= 160), 'routePool 须为 provider/model 字符串数组。')
+    else if (key === 'roleModelRoutes') {
+      check(value && typeof value === 'object' && !Array.isArray(value), 'roleModelRoutes 须为对象。')
+      for (const [roleId, route] of Object.entries(value)) {
+        let known = false
+        try { normalizeCollabRoleId(roleId); known = true } catch {}
+        check(known, `未知内置角色：${roleId}`)
+        check(route && typeof route === 'object' && !Array.isArray(route), `角色 ${roleId} 的模型路由须为对象。`)
+      }
+    }
+    else if (key === 'readOnlyReferenceRoots') {
+      check(Array.isArray(value) && value.length <= 32 && value.every(entry => typeof entry === 'string' && entry.length <= 1024), 'readOnlyReferenceRoots 须为绝对路径字符串数组。')
+    }
     else text(value, key, 256, true)
   }
   return patch

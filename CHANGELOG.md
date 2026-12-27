@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.5.4] - 2026-12-27
+
+- 失败终态自动通知：自动恢复超时/路由池耗尽把任务落为 `failed`（`failureStage: model-route`）并写 `notificationStatus: pending`，通过新增 `notifyTask` 复用既有失败/完成通知发送、重试、回执消费链路；通知文案明确区分“任务失败”与“完成”，不会伪装结果。
+- 可配置只读参考根：`reviews.json` 新增 `readOnlyReferenceRoots`（最多 32 个绝对目录，拒绝盘符/文件系统根和 `.git`），设置页可编辑；投递时快照到任务，`read/grep/glob` 可读取/搜索仓库与白名单根，但写入仍仅限 `repoPath` 内且受 `writeScopes` 约束，参考根不获得写权限。
+- `collab_delegate` 路由池补齐：目标当前路由有效时，投递前按同砚已配置路由池生成 fallbackRoutes 存入任务，复用既有自动重试/切路由/失败收口；不把普通 delegate 改成 legacy review。路由/只读根读取缓存，避免每任务读盘拖慢目标队列续派。
+- 角色可独立使用不同模型供应商的模型：设置新增 `roleModelRoutes`，内置角色（review/develop/research/verify/docs）各自可配置 provider/model/reasoningEffort/routePool/fallback；自定义角色继续使用自己的 `modelRoute`。`collab_spawn` 优先级为：显式 `modelRoute` > 角色路由 > 同砚默认审查模型 > 宿主默认；角色管理页可分别为每个内置角色选择供应商、模型、推理深度并保存，显式参数仍优先。
+- 回归：`npm test` **422/422**（新增 failed 通知/只读参考根/委托路由快照/角色独立模型/设置校验）；`test/ui-acceptance.mjs` **139/139**（DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1，含内置角色模型路由选择保存）。
+
 ## [1.5.3] - 2026-12-27
 
 - 修复自动路由恢复在 DSH 0.3 `agent/request-error` 层被原生重试/上下文压缩吞没的问题：`fallback.js` 以 `prepend` 注册失败拦截，已分类的上游/AUTH/HTTP 路由失败不再被无限压缩重试，而是交回同砚状态机完成同路由重试、备用路由切换或终止；`CONTEXT_WINDOW_EXCEEDED` / image offload 仍交回宿主处理。

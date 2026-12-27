@@ -225,6 +225,43 @@ test('collab_spawn review uses new defaults and never applies legacy review perm
   assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access', 'danger-full-access'])
 })
 
+test('collab_spawn without explicit or role route uses the configured review default', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  await f.createService().updateSettings({ reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra', routePool: [] })
+  const reviews = f.createService()
+  const receipt = await reviews.spawn({
+    collabRoleId: 'research', task: '默认模型派发', acceptance: '采用同砚默认', repoPath: f.repository, requestId: 'spawn-configured-default',
+  }, f.exec)
+  assert.notEqual(receipt.modelRouteExplicit, true)
+  assert.deepEqual(receipt.modelRoute, { provider: 'openminds-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
+  assert.deepEqual(f.sessionMap.get(receipt.targetSessionId).model.current(), receipt.modelRoute)
+  assert.deepEqual(f.delegateCalls[0].options.metadata.modelRoute, receipt.modelRoute)
+})
+
+test('different built-in roles can use different model providers while explicit route still wins', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  await f.createService().updateSettings({
+    reviewProvider: 'openminds-me', reviewModel: 'gpt-6.3-astra', routePool: [],
+    roleModelRoutes: {
+      review: { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+      research: { provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' },
+    },
+  })
+  const reviews = f.createService()
+  const base = { sourceSessionId: f.exec.agent.id, task: '角色模型路由', acceptance: '各用各的', repoPath: f.repository }
+  const review = await reviews.spawn({ ...base, collabRoleId: 'review', requestId: 'role-route-review' }, f.exec)
+  const research = await reviews.spawn({ ...base, collabRoleId: 'research', requestId: 'role-route-research' }, f.exec)
+  assert.deepEqual(review.modelRoute, { provider: 'openminds-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' })
+  assert.deepEqual(research.modelRoute, { provider: 'xingchiapi-me', model: 'gpt-6.3-astra', reasoningEffort: 'max' })
+  assert.deepEqual(f.sessionMap.get(review.targetSessionId).model.current(), review.modelRoute)
+  assert.deepEqual(f.sessionMap.get(research.targetSessionId).model.current(), research.modelRoute)
+  const explicit = { provider: 'xingchiapi-me', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' }
+  const overridden = await reviews.spawn({ ...base, collabRoleId: 'review', requestId: 'role-route-explicit', modelRoute: explicit }, f.exec)
+  assert.deepEqual(overridden.modelRoute, explicit)
+})
+
 test('spawn permission and built-in default access follow configurable settings', async t => {
   const f = await fixture()
   t.after(f.dispose)
