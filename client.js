@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
       cancelled: ['已取消', 'muted'], failed: ['遇到问题', 'error'],
     }
     const ACTIVE = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'delivery-unknown'])
+    const STALE_UNRESOLVED_MS = 24 * 60 * 60 * 1000
     const PATHS = {
       book: 'M4 5.5c4-1 7-.3 12 2.5 5-2.8 8-3.5 12-2.5v19c-4-1-7-.3-12 2.5-5-2.8-8-3.5-12-2.5z M16 8v19 M8 11l4 1.2 M20 12.2l4-1.2 M8 16l4 1.2 M20 17.2l4-1.2',
       refresh: 'M26 12a10 10 0 1 0 0 8 M26 5v7h-7',
@@ -510,11 +511,19 @@ window.__ModuleLoader__.load({
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
     }
-    function needsAttention(task) {
+    function staleUnresolved(task, now = Date.now()) {
+      if (!task || !['failed', 'delivery-unknown'].includes(task.status)) return false
+      if (['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)) return false
+      const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
+      return Number.isFinite(at) && now - at >= STALE_UNRESOLVED_MS
+    }
+    function needsAttention(task, now = Date.now()) {
+      if (staleUnresolved(task, now)) return false
       return task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status) || !Object.hasOwn(STATES, task.status) || ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)
     }
-    function inHistory(task, settings) {
-      if (needsAttention(task)) return false
+    function inHistory(task, settings, now = Date.now()) {
+      if (staleUnresolved(task, now)) return true
+      if (needsAttention(task, now)) return false
       if (typeof task.isHistory === 'boolean') return task.isHistory
       return (task.status === 'completed' && settings.moveCompletedToHistory) || (task.status === 'cancelled' && settings.moveCancelledToHistory)
     }
@@ -565,7 +574,7 @@ window.__ModuleLoader__.load({
       return {
         running: tasks.filter(task => ['dispatching', 'dispatched', 'reviewing', 'modifying'].includes(task.status)).length,
         queued: tasks.filter(task => task.status === 'queued').length,
-        attention: tasks.filter(needsAttention).length,
+        attention: tasks.filter(task => needsAttention(task, now.getTime())).length,
         completedToday: completeGlobalStats ? globalStats.completedToday : completed.filter(task => today(completionTime(task))).length,
       }
     }
@@ -1463,7 +1472,7 @@ window.__ModuleLoader__.load({
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.showStats, disabled: busy, onChange: event => update('showStats', event.target.checked) }), '显示全局统计'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCompletedToHistory, disabled: busy, onChange: event => update('moveCompletedToHistory', event.target.checked) }), '完成后立即移入历史'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.moveCancelledToHistory, disabled: busy, onChange: event => update('moveCancelledToHistory', event.target.checked) }), '取消后立即移入历史'),
-            h('p', { className: 'ty-note' }, '等待、异常、交接待核实和回传待处理会保留在当前列表。')),
+            h('p', { className: 'ty-note' }, '近期异常、交接待核实和回传待处理会保留在当前列表；失败或交接待核实超过 24 小时且没有待处理回执的旧任务会自动转入历史档案（记录仍保留可查）。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '会话归档与历史'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.autoArchiveEnabled, disabled: busy, onChange: event => update('autoArchiveEnabled', event.target.checked) }), '自动归档空闲审查会话'),
             h('div', { className: 'ty-form-row' },

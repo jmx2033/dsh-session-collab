@@ -766,9 +766,20 @@ test('relationship keys fold repeated reviews and isolate not-yet-assigned targe
 })
 
 test('only settled completed or cancelled tasks move to history', () => {
+  const recent = new Date('2026-12-14T01:00:00+08:00').getTime()
   assert.equal(ui.inHistory({ ...task, status: 'completed' }, ui.DEFAULTS), true)
   assert.equal(ui.inHistory({ ...task, status: 'cancelled' }, ui.DEFAULTS), true)
-  for (const status of ['queued', 'reviewing', 'failed', 'delivery-unknown', 'waiting', 'future-state']) assert.equal(ui.inHistory({ ...task, status }, ui.DEFAULTS), false, status)
+  for (const status of ['queued', 'reviewing', 'failed', 'delivery-unknown', 'waiting', 'future-state']) assert.equal(ui.inHistory({ ...task, status }, ui.DEFAULTS, recent), false, status)
+  const staleFailed = { ...task, status: 'failed', autoRecoverable: false, updatedAt: '2026-12-12T15:00:00Z' }
+  assert.equal(ui.inHistory(staleFailed, ui.DEFAULTS, recent), true)
+  assert.equal(ui.needsAttention(staleFailed, recent), false)
+  assert.equal(ui.inHistory(staleFailed, { ...ui.DEFAULTS, moveCancelledToHistory: false }, recent), true)
+  assert.equal(ui.needsAttention({ ...staleFailed, status: 'delivery-unknown' }, recent), false)
+  for (const notificationStatus of ['pending', 'sending', 'unknown', 'failed']) {
+    const waiting = { ...staleFailed, notificationStatus }
+    assert.equal(ui.inHistory(waiting, ui.DEFAULTS, recent), false, notificationStatus)
+    assert.equal(ui.needsAttention(waiting, recent), true, notificationStatus)
+  }
   for (const notificationStatus of ['pending', 'sending', 'unknown', 'failed']) {
     const pending = { ...task, status: 'completed', notificationStatus, isHistory: true }
     assert.equal(ui.inHistory(pending, ui.DEFAULTS), false, notificationStatus)
@@ -811,7 +822,7 @@ test('new flat settings preserve defaults and validate booleans, numbers and vie
 
 test('statistics count normal work separately from exceptions and use the local completion day', () => {
   const now = new Date('2026-12-15T12:00:00+08:00')
-  const rows = [task, { ...task, id: 'queue', status: 'queued' }, { ...task, id: 'fail', status: 'failed' }, { ...task, id: 'done', status: 'completed', completedAt: now.toISOString() }, { ...task, id: 'older', status: 'completed', completedAt: new Date(now.getTime() - 86400000).toISOString() }, { ...task, id: 'pending', status: 'completed', notificationStatus: 'pending', completedAt: now.toISOString() }]
+  const rows = [task, { ...task, id: 'queue', status: 'queued' }, { ...task, id: 'fail', status: 'failed', updatedAt: new Date(now.getTime() - 3600000).toISOString() }, { ...task, id: 'stale-fail', status: 'failed', autoRecoverable: false, updatedAt: '2026-12-13T00:00:00Z' }, { ...task, id: 'done', status: 'completed', completedAt: now.toISOString() }, { ...task, id: 'older', status: 'completed', completedAt: new Date(now.getTime() - 86400000).toISOString() }, { ...task, id: 'pending', status: 'completed', notificationStatus: 'pending', completedAt: now.toISOString() }]
   assert.deepEqual(plain(ui.statisticsOf(rows, now)), { running: 1, queued: 1, attention: 2, completedToday: 2 })
 })
 

@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.5.6] - 2026-12-27
+
+- 修复旧失败任务永久滞留“当前协作/异常待处理”：`failed` / `delivery-unknown` 且无待处理回执（`pending/sending/unknown/failed`）的旧任务，超过 24 小时后由客户端自动归入历史档案；顶部异常统计同步排除，记录不删除，仍可在历史中查看。近期异常和待回执任务仍保留当前列表。实测 12 月 14 日 `collab-438d5bdc…` 因此不再占当前视图。
+- 回归：`test/client.test.mjs` 新增 24h 过期失败/交接待核实转历史、近期与待回执仍 attention 断言；全量 `npm test` **424/424**，真实 React 19 UI 验收 **139/139**。
+
 ## [1.5.5] - 2026-12-27
 
 - 只读参考根安全加固（吸收独立只读评估 `collab-fd3bf92b…`）：设置校验拒绝文件系统根、用户主目录/其祖先、DSH home、`.git/.dsh/.ssh/.aws/.gnupg/sessions/profiles/credentials/secrets`；读取/搜索时继续过滤敏感目录、`.env*`、凭据/浏览器登录/SSH 私钥文件名和 `.pem/.key/.p12/.pfx/.kdbx/.ppk` 扩展。
