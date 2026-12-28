@@ -269,7 +269,7 @@ try {
   await click('设置组件样本')
  await wait(`document.querySelectorAll('select').length===6`)
  await check('settings exposes the default conversation permission option', `document.querySelector('select[name="spawnPermissionPreset"]')?.value==='danger-full-access'`)
- await check('settings exposes four collab proactivity levels with manual option', `document.querySelector('select[name="collabProactivity"]')?.value==='normal'&&[...document.querySelector('select[name="collabProactivity"]').options].map(o=>o.value).join(',')==='manual,low,normal,high'`)
+ await check('settings exposes four collab proactivity levels with manual option', `document.querySelector('select[name="collabProactivity"]')?.value==='normal'&&[...document.querySelector('select[name="collabProactivity"]').options].map(o=>o.value).join(',')==='manual,low,normal,high'&&document.querySelector('[name="maxAutoCollabPerTask"]')?.value==='0'`)
  await evaluate(`(()=>{const s=document.querySelector('[name="reviewProvider"]');s.value='sample-second';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
  await wait(`document.querySelector('[name="reviewModel"]').value===''`)
  await check('changing provider resets model and replaces its catalog',`document.querySelector('[name="reviewModel"]').options[1].value==='sample-other'`)

@@ -43,6 +43,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(settings.autoArchiveEnabled, true)
   assert.equal(settings.hideArchivedCollabSessions, true)
   assert.equal(settings.collabProactivity, 'normal')
+  assert.equal(settings.maxAutoCollabPerTask, 0)
   assert.equal(settings.reviewFullAccess, true)
   assert.equal(settings.reviewSubagents, true)
   assert.equal(settings.temporaryArchiveMinutes, 30)
@@ -69,6 +70,11 @@ test('new flat product settings persist while retaining the legacy concurrency v
     assert.equal((await saveSettings(config, { collabProactivity: level })).collabProactivity, level)
   }
   assert.throws(() => normalizeSettings({ collabProactivity: 'turbo' }), /collabProactivity/)
+  assert.equal((await saveSettings(config, { maxAutoCollabPerTask: 0 })).maxAutoCollabPerTask, 0)
+  assert.equal((await saveSettings(config, { maxAutoCollabPerTask: 3 })).maxAutoCollabPerTask, 3)
+  for (const value of [-1, 1.5, '3', null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => normalizeSettings({ maxAutoCollabPerTask: value }), /maxAutoCollabPerTask/)
+  }
   assert.equal(saved.temporaryArchiveMinutes, 0)
   assert.equal(saved.archiveConcurrency, 3)
   assert.deepEqual(saved.routePool, ['openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra'])

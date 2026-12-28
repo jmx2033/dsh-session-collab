@@ -32,6 +32,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   autoArchiveEnabled: true,
   hideArchivedCollabSessions: true,
   collabProactivity: 'normal',
+  maxAutoCollabPerTask: 0,
   temporaryArchiveMinutes: 30,
   reusedArchiveHours: 24,
   pinnedCollaborations: [],
@@ -181,7 +182,7 @@ export function normalizeSettings(value = {}) {
   for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }
-  for (const key of ['maxConcurrent', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) {
+  for (const key of ['maxConcurrent', 'maxAutoCollabPerTask', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) {
     if (!Number.isSafeInteger(settings[key]) || settings[key] < 0) {
       throw new RangeError(`${key} must be a non-negative safe integer`)
     }

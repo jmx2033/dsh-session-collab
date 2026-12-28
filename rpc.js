@@ -32,7 +32,7 @@ function settingsPatch(patch) {
   fields(patch, [
     'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
-    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
+    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
   ])
   check(Object.keys(patch).length, '请提供需要更新的设置。')
@@ -42,7 +42,7 @@ function settingsPatch(patch) {
     else if (key === 'defaultView') check(value === 'relationships' || value === 'tasks', '默认视图需为 relationships 或 tasks。')
     else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents'].includes(key)) {
       check(typeof value === 'boolean', `${key} 需要布尔值。`)
-    } else if (['archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays'].includes(key)) {
+    } else if (['maxAutoCollabPerTask', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays'].includes(key)) {
       check(Number.isSafeInteger(value) && value >= 0, `${key} 应为非负安全整数。`)
     } else if (key === 'pollIntervalMs') check(Number.isInteger(value) && value >= 2000 && value <= 60000, '刷新间隔应为 2–60 秒。')
     else if (key === 'defaultWorkspace') text(value, key, 4096)

@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -525,6 +525,9 @@ window.__ModuleLoader__.load({
       if (typeof settings.reviewPreset !== 'string' || !settings.reviewPreset.trim()) throw new Error('请选择审查预设。')
       const collabProactivity = String(settings.collabProactivity || 'normal')
       if (!['manual', 'low', 'normal', 'high'].includes(collabProactivity)) throw new Error('请选择同砚协作热情度。')
+      const maxAutoCollabRaw = settings.maxAutoCollabPerTask
+      const maxAutoCollabPerTask = Number(maxAutoCollabRaw)
+      if (maxAutoCollabRaw === null || maxAutoCollabRaw === undefined || (typeof maxAutoCollabRaw === 'string' && !maxAutoCollabRaw.trim()) || !Number.isSafeInteger(maxAutoCollabPerTask) || maxAutoCollabPerTask < 0) throw new Error('每任务自动协作上限须为非负安全整数，0 表示不限制。')
       if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) throw new Error('请选择同砚发起对话默认权限。')
       const rawDefaults = settings.roleDefaultAccessModes ?? {}
       if (!rawDefaults || typeof rawDefaults !== 'object' || Array.isArray(rawDefaults)) throw new Error('角色默认访问配置无效。')
@@ -536,7 +539,7 @@ window.__ModuleLoader__.load({
       }
       const routePool = routePoolPatch(settings.routePool)
       const readOnlyReferenceRoots = readOnlyReferenceRootsPatch(settings.readOnlyReferenceRoots)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -1500,8 +1503,10 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'manual' }, '最低：只在主人明确要求时使用'),
                 h('option', { value: 'low' }, '低：按需（明确要求或高风险阻塞才建议复核）'),
                 h('option', { value: 'normal' }, '中：平衡（默认，非平凡改动自测后主动复核）'),
-                h('option', { value: 'high' }, '高：积极（复杂任务先调研/验证，改动默认复核，上限 2 个自动协作）'))),
-            h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
+                h('option', { value: 'high' }, '高：积极（复杂任务先调研/验证，改动默认复核，次数按上限设置）'))),
+            h('label', null, '每任务自动协作上限（0 = 不限制）',
+              h('input', { type: 'number', min: 0, step: 1, name: 'maxAutoCollabPerTask', value: draft.maxAutoCollabPerTask ?? 0, disabled: busy, onChange: event => update('maxAutoCollabPerTask', event.target.value) })),
+            h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),

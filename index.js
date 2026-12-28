@@ -30,12 +30,22 @@ const PROACTIVITY_POLICIES = Object.freeze({
   manual: '同砚协作工具仅在主人（用户）明确要求使用同砚、协作、审查、派发或指定协作会话时才使用；用户未明确要求时不要主动发起、不要主动建议，也不要自行创建协作会话。',
   low: '同砚协作默认按需：只在用户明确要求，或遇到权限、安全、数据风险且改动跨文件、无法自证时，才先说明理由再发起复核；普通任务、小改动、已有证据充分时不要主动调用同砚。',
   normal: '同砚：非平凡代码变更、复杂逻辑或风险较大的修复完成自测后，可主动安排独立复核，无需用户点按钮、点名功能或再次提醒；标点等低风险小改动不必审查。调研/验证只在证据不足、跨仓库或需要独立复核时按需使用；可用 collab_review 新建或 collab_delegate 复用既有审查者。',
-  high: '同砚协作保持积极：复杂任务默认先评估是否需要 collab_spawn 的 research/verify 先拆解、取证或验证；多文件、核心逻辑或风险较大的改动完成自测后主动安排 review；能独立并行的子任务主动派发。每任务自动发起的协作不超过 2 个，简单问答和小改动仍不要调用，不得为了使用同砚而拆分任务。',
+  high: '同砚协作保持积极：复杂任务默认先评估是否需要 collab_spawn 的 research/verify 先拆解、取证或验证；多文件、核心逻辑或风险较大的改动完成自测后主动安排 review；能独立并行的子任务主动派发。只在实际需要时发起，避免重复派发、重复审查或为了使用同砚而拆分任务；简单问答和小改动仍不要调用。',
 })
 const REVIEW_POLICY = '先用 collab_status 查看本会话已有协作关系和任务状态；用户明确指定审查目标时优先遵从，否则自主选择 collab_delegate 复用旧审查者或 collab_review 新建。同一改动复审或旧上下文适合时优先复用；独立任务、旧上下文过长或不适合、旧审查者忙或持续失败时可新建。历史审查存在不强制复用，也不必每次询问用户。在 task 文本中写清复用或新建理由、范围、自测证据和验收标准。新审查使用同砚设置的审查预设（默认 dsh-stack，宿主无该预设时自动退化到 standard），默认与被审来源会话使用同一实际工作区。作为被分配的审查者，任务已由来源规划并获授权，不是新的直接人类项目规划请求；收到任务后按 scope 与验收标准自行判断并直接执行，不得询问用户是否使用 TODO 板、是否开始或再次请求规划授权。可用 todo_write 记内部步骤，不得创建、派发或修改跨会话 TODO 板。阻碍写入 collab_progress，最终在 collab_finish 的 openIssues 中交回来源，不弹规划问句；此规则仅限被分配的审查任务，来源会话的人类新任务规划流程照常。不得再创建或委派审查者；用 collab_progress 记录实际发现与检查，再用 collab_finish 提交结果与未决问题。通知自动回传来源并尝试唤醒；来源自行核对结果，必要时修复，再按上述原则选择复审，无问题即结束，避免无休止审查链。只调用当前可用工具。并发策略固定为 target-session：同一目标会话的任务严格串行，不同目标会话即使同仓库、同目录或权限范围重叠也并行，不按同仓库或全局并发数排队。maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务拒绝 write/edit，其余工具（read/read_image、grep/glob、shell/脚本/PTC、技能、MCP/Godot 等）全部放行；写任务按 writeScopes 校验 write/edit；shell/PTC 须自行保证不越权修改业务文件并控制输出规模；无法执行的验证如实列入未决项。'
 
 function normalizeProactivity(value) {
   return COLLAB_PROACTIVITY_LEVELS.includes(value) ? value : 'normal'
+}
+
+function normalizeAutoCollabLimit(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function proactivityPolicy(level, maxAutoCollabPerTask) {
+  const base = PROACTIVITY_POLICIES[level] || PROACTIVITY_POLICIES.normal
+  if (level === 'manual' || !(maxAutoCollabPerTask > 0)) return base
+  return `${base} 每任务自动发起的协作不超过 ${maxAutoCollabPerTask} 个。`
 }
 
 function register(ctx, service, definition) {
@@ -52,6 +62,7 @@ function register(ctx, service, definition) {
 export function apply(ctx, config = {}) {
   const service = createCollaborationService(ctx, config)
   let collabProactivity = normalizeProactivity(config?.reviewSettings?.collabProactivity)
+  let maxAutoCollabPerTask = normalizeAutoCollabLimit(config?.reviewSettings?.maxAutoCollabPerTask)
   let injectedQuery
   let backfillTimer
   let disposed = false
@@ -93,11 +104,13 @@ export function apply(ctx, config = {}) {
   const reviews = createReviewService(ctx, config, service, archiver)
   void loadSettings(config).then(settings => {
     collabProactivity = normalizeProactivity(settings.collabProactivity)
+    maxAutoCollabPerTask = normalizeAutoCollabLimit(settings.maxAutoCollabPerTask)
   }).catch(error => ctx.logger?.warn?.('session-collab proactivity settings load failed: ' + (error?.message || error)))
   const updateReviewSettings = reviews.updateSettings
   reviews.updateSettings = async (patch) => {
     const result = await updateReviewSettings(patch)
     collabProactivity = normalizeProactivity(result?.settings?.collabProactivity)
+    maxAutoCollabPerTask = normalizeAutoCollabLimit(result?.settings?.maxAutoCollabPerTask)
     await service.refreshReadOnlyRoots?.()
     try {
       await archiver.settingsChanged()
@@ -207,7 +220,7 @@ export function apply(ctx, config = {}) {
         const hasSpawn = Boolean(scoped.tools.get('collab_spawn', scope, toolSet))
         if (!hasReview && !hasSpawn) return ''
         return [
-          PROACTIVITY_POLICIES[collabProactivity] || PROACTIVITY_POLICIES.normal,
+          proactivityPolicy(collabProactivity, maxAutoCollabPerTask),
           hasReview ? REVIEW_POLICY : '',
           hasSpawn ? SPAWN_POLICY : '',
         ].filter(Boolean).join('\n\n')

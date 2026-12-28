@@ -26,7 +26,7 @@ const contract = (name, fn) => test(name, { skip: !host && 'installed DSH prompt
 const policyName = 'session-collab:review-policy'
 const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_cancel', 'collab_recover', 'collab_progress', 'collab_spawn', 'collab_review']
 
-async function fixture(t, proactivity = 'normal') {
+async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'session-collab-autonomy-'))
   const root = new host.Context()
   root.provide('sessionProjections', { async register() { return () => {} } })
@@ -48,7 +48,7 @@ async function fixture(t, proactivity = 'normal') {
     root.tools.setExecutor({ describe: schemas => ({ schemas }) })
   }
   root.provide('connection', { fetch: { register() { return () => {} } } })
-  const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp, collabProactivity: proactivity } })
+  const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp, collabProactivity: proactivity, maxAutoCollabPerTask } })
   await fiber.await()
   await new Promise(resolve => setImmediate(resolve))
   await fiber.await()
@@ -104,7 +104,7 @@ contract('collabProactivity selects manual, low, normal and high prompt policies
     ['manual', /仅在主人（用户）明确要求.*不要主动发起.*不要主动建议/, /可主动安排独立复核/],
     ['low', /默认按需.*用户明确要求.*权限、安全、数据风险.*不要主动调用同砚/, /可主动安排独立复核/],
     ['normal', /非平凡代码变更.*复杂逻辑.*风险较大的修复.*自测.*主动.*collab_review/, /只在主人（用户）明确要求/],
-    ['high', /保持积极.*默认先评估.*collab_spawn.*research\/verify.*不超过 2 个/, /只在主人（用户）明确要求/],
+    ['high', /保持积极.*默认先评估.*collab_spawn.*research\/verify.*避免重复派发/, /只在主人（用户）明确要求/],
   ]
   for (const [level, pattern, forbidden] of expected) {
     const { root, source } = await fixture(t, level)
@@ -116,6 +116,21 @@ contract('collabProactivity selects manual, low, normal and high prompt policies
   }
 })
 
+contract('maxAutoCollabPerTask defaults unlimited and applies only when configured', async t => {
+  const unlimited = await fixture(t, 'high', 0)
+  const unlimitedSource = await unlimited.source('session-unlimited')
+  const unlimitedText = policy(await unlimited.root.systemPrompt.assemble(unlimitedSource.context))
+  assert.doesNotMatch(unlimitedText, /每任务自动发起的协作不超过 \d+ 个/)
+  const limited = await fixture(t, 'high', 3)
+  const limitedSource = await limited.source('session-limited')
+  const limitedText = policy(await limited.root.systemPrompt.assemble(limitedSource.context))
+  assert.match(limitedText, /每任务自动发起的协作不超过 3 个/)
+  const service = limited.root.get('sessionCollab')
+  await service.reviews.updateSettings({ maxAutoCollabPerTask: 0 })
+  const refreshed = policy(await limited.root.systemPrompt.assemble(limitedSource.context))
+  assert.doesNotMatch(refreshed, /每任务自动发起的协作不超过 \d+ 个/)
+})
+
 contract('saving collabProactivity updates the live prompt policy', async t => {
   const { root, source } = await fixture(t)
   const service = root.get('sessionCollab')
@@ -124,7 +139,7 @@ contract('saving collabProactivity updates the live prompt policy', async t => {
   await service.reviews.updateSettings({ collabProactivity: 'manual' })
   assert.match(policy(await root.systemPrompt.assemble(context)), /仅在主人（用户）明确要求/)
   await service.reviews.updateSettings({ collabProactivity: 'high' })
-  assert.match(policy(await root.systemPrompt.assemble(context)), /保持积极.*不超过 2 个/)
+  assert.match(policy(await root.systemPrompt.assemble(context)), /保持积极.*避免重复派发/)
 })
 
 contract('official complete prompt and runtime-context suppression retain the required review policy', async t => {
