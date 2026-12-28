@@ -8,6 +8,7 @@ import { COLLAB_ROLE_IDS } from './collab-roles.js'
 export const REVIEW_PRESET = 'dsh-stack'
 export const FALLBACK_REVIEW_PRESET = 'standard'
 export const SCHEDULING_POLICY = 'target-session'
+export const COLLAB_PROACTIVITY_LEVELS = Object.freeze(['manual', 'low', 'normal', 'high'])
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewProvider: '',
   reviewModel: '',
@@ -30,6 +31,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   moveCancelledToHistory: true,
   autoArchiveEnabled: true,
   hideArchivedCollabSessions: true,
+  collabProactivity: 'normal',
   temporaryArchiveMinutes: 30,
   reusedArchiveHours: 24,
   pinnedCollaborations: [],
@@ -150,6 +152,9 @@ export function normalizeSettings(value = {}) {
   }
   if (settings.defaultView !== 'relationships' && settings.defaultView !== 'tasks') {
     throw new TypeError('defaultView must be relationships or tasks')
+  }
+  if (!COLLAB_PROACTIVITY_LEVELS.includes(settings.collabProactivity)) {
+    throw new TypeError('collabProactivity must be one of manual, low, normal, high')
   }
   if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) {
     throw new TypeError('spawnPermissionPreset must be danger-full-access or workspace-write')
