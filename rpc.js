@@ -934,9 +934,9 @@ async function taskAction(service, payload, signal) {
 }
 
 async function cleanupStaleTasks(service, payload) {
-  fields(payload, ['confirm', 'now'])
+  fields(payload, ['confirm'])
   check(payload.confirm === true, '请确认清理超过 24 小时的旧异常记录。')
-  return service.cleanupStaleFailures({ now: Number.isFinite(payload.now) ? payload.now : undefined })
+  return service.cleanupStaleFailures()
 }
 
 const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'styles']

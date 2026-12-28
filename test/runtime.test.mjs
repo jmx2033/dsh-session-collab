@@ -86,7 +86,13 @@ async function setup(t, maxConcurrent = 2, options = {}) {
   service.setWriteSafetyInstaller(writeSafetyInstaller)
   t.after(async () => {
     await service.dispose()
-    await rm(root, { recursive: true, force: true })
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try { await rm(root, { recursive: true, force: true }); break }
+      catch (error) {
+        if (error?.code !== 'ENOTEMPTY' || attempt === 5) throw error
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
   })
   const requesterExec = { agent: { id: 'session-requester', session: { header: { cwd: repo } } } }
   const targetExec = { agent: { id: 'session-worker', session: { header: { cwd: repo } } } }
@@ -714,6 +720,43 @@ test('a completed turn without collab_finish auto-captures the final reply', asy
   assert.equal(task.status, 'completed')
   assert.equal(task.result.summary, 'APPROVE — final reply from reviewer.')
   assert.match(task.result.openIssues[0], /未调用 collab_finish/)
+})
+
+test('auto-continues a dispatched collaboration after max-tokens before finishing', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'continue after token limit'), requesterExec)
+  assert.equal(receipt.status, 'dispatched')
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  let continued
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    continued = messages.get('session-worker')[1]
+    if (continued) break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.ok(continued, 'expected an automatic continuation follow-up')
+  assert.match(continued.content[0].text, /自动续跑 1\/3/)
+  assert.match(continued.content[0].text, /collab_finish/)
+  const dispatched = await service.getTask(receipt.taskId)
+  assert.equal(dispatched.status, 'dispatched')
+  assert.ok(dispatched.events.some(event => event.type === 'continuation' && /max-tokens/.test(event.text)))
+
+  emit('session/event', session, { type: 'user/message', data: { message: { id: continued.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'continued final result' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'completed')
+  assert.equal(task.result.summary, 'continued final result')
 })
 
 test('delegate wait can be aborted by the user while delivery is still pending', async t => {

@@ -967,19 +967,21 @@ test('task/cleanup-stale removes only stale unresolved tasks after confirmation'
     { id: 'collab-old-unknown', status: 'delivery-unknown', updatedAt: old },
     { id: 'collab-recent-failed', status: 'failed', updatedAt: recent },
     { id: 'collab-old-pending', status: 'failed', updatedAt: old, notificationStatus: 'pending' },
+    { id: 'collab-old-sent', status: 'failed', updatedAt: old, notificationStatus: 'sent' },
     { id: 'collab-old-completed', status: 'completed', updatedAt: old },
   ]) {
     const created = await service.store.create({ ...base, requestId: row.id })
     await service.store.update(created.task.id, row)
   }
   assert.equal((await call('task/cleanup-stale', {})).error.code, 'invalid-input')
-  const receipt = await call('task/cleanup-stale', { confirm: true, now: Date.parse('2026-12-28T00:00:00.000Z') })
+  const receipt = await call('task/cleanup-stale', { confirm: true })
   assert.equal(receipt.ok, true)
   assert.equal(receipt.value.removed, 2)
   assert.deepEqual(receipt.value.ids.sort(), ['collab-old-failed', 'collab-old-unknown'])
   const remaining = (await service.store.list()).map(row => row.id)
   assert.ok(remaining.includes('collab-recent-failed'))
   assert.ok(remaining.includes('collab-old-pending'))
+  assert.ok(remaining.includes('collab-old-sent'))
   assert.ok(remaining.includes('collab-old-completed'))
   assert.equal(remaining.includes('collab-old-failed'), false)
 })

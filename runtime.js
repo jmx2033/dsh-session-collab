@@ -173,6 +173,8 @@ export function createCollaborationService(ctx, config = {}) {
   const deliveredTaskMessages = new Set()
   const lastAssistantByTurn = new Map()
   const autoFinishingIds = new Set()
+  const autoContinuationCounts = new Map()
+  const MAX_AUTO_CONTINUATIONS = 3
   let stopTurnGuard
   let archiveLifecycle = {}
   async function notifyArchive(event, sessionId, taskId) {
@@ -250,6 +252,7 @@ export function createCollaborationService(ctx, config = {}) {
       && typeof row.deliveryMessageId === 'string' && deliveredTaskMessages.has(row.deliveryMessageId))
     if (!task || autoFinishingIds.has(task.id)) return
     autoFinishingIds.add(task.id)
+    autoContinuationCounts.delete(task.id)
     deliveredTaskMessages.delete(task.deliveryMessageId)
     try {
       await finish({
@@ -262,6 +265,39 @@ export function createCollaborationService(ctx, config = {}) {
       ctx.logger?.warn?.(`session-collab: could not auto-complete task ${task.id} after turn end: ${error?.message || error}`)
     } finally {
       autoFinishingIds.delete(task.id)
+    }
+  }
+
+  async function autoContinueBeforeFinish(sessionId, turn, reason) {
+    const kind = typeof reason?.kind === 'string' ? reason.kind : ''
+    if (kind !== 'max-tokens' && kind !== 'interrupted') return
+    const tasks = await store.list()
+    const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
+      && typeof row.deliveryMessageId === 'string' && deliveredTaskMessages.has(row.deliveryMessageId))
+    if (!task || autoFinishingIds.has(task.id)) return
+    const count = autoContinuationCounts.get(task.id) || 0
+    if (count >= MAX_AUTO_CONTINUATIONS) {
+      await autoCompleteUnfinishedTurn(sessionId, turn)
+      return
+    }
+    autoContinuationCounts.set(task.id, count + 1)
+    const message = makeUserMessage(
+      `任务 ${task.id} 本轮因 ${kind} 结束，尚未调用 collab_finish 回传结果（自动续跑 ${count + 1}/${MAX_AUTO_CONTINUATIONS}）。请保留已完成进度，继续完成剩余工作，并立即调用 collab_finish 提交结论；不要再重复已完成步骤。`,
+      task.requesterId,
+    )
+    try {
+      const target = await acquireAgent(sessionId, task.requesterId)
+      if (disposed) return
+      await target.followup(message)
+      await store.update(task.id, current => current.status === 'dispatched' ? {
+        events: [...(current.events || []), {
+          id: randomUUID(), at: new Date().toISOString(), type: 'continuation',
+          title: '自动续跑', text: `本轮因 ${kind} 结束，已自动续跑（${count + 1}/${MAX_AUTO_CONTINUATIONS}）。`, sessionId,
+        }],
+      } : undefined)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: auto continuation failed for ${task.id}: ${error?.message || error}`)
+      await autoCompleteUnfinishedTurn(sessionId, turn)
     }
   }
 
@@ -284,10 +320,16 @@ export function createCollaborationService(ctx, config = {}) {
       if (text) lastAssistantByTurn.set(`${sessionId}\u0000${data.turn}`, text)
       return
     }
-    if (event.type === 'turn/end' && data.reason?.kind === 'completed' && Number.isInteger(data.turn)) {
-      void autoCompleteUnfinishedTurn(sessionId, data.turn).catch(error => {
-        ctx.logger?.warn?.(`session-collab: auto-capture turn end failed for ${sessionId}: ${error?.message || error}`)
-      })
+    if (event.type === 'turn/end' && Number.isInteger(data.turn)) {
+      if (data.reason?.kind === 'completed') {
+        void autoCompleteUnfinishedTurn(sessionId, data.turn).catch(error => {
+          ctx.logger?.warn?.(`session-collab: auto-capture turn end failed for ${sessionId}: ${error?.message || error}`)
+        })
+      } else if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') {
+        void autoContinueBeforeFinish(sessionId, data.turn, data.reason).catch(error => {
+          ctx.logger?.warn?.(`session-collab: auto-continue turn end failed for ${sessionId}: ${error?.message || error}`)
+        })
+      }
     }
   })
   let maxConcurrent = config.maxConcurrent ?? 0
@@ -1121,7 +1163,7 @@ export function createCollaborationService(ctx, config = {}) {
 
   function isStaleUnresolvedTask(task, now = Date.now()) {
     if (!task || !['failed', 'delivery-unknown'].includes(task.status)) return false
-    if (['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)) return false
+    if (['pending', 'sending', 'sent', 'unknown', 'failed'].includes(task.notificationStatus)) return false
     const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
     return Number.isFinite(at) && now - at >= 24 * 60 * 60 * 1000
   }
@@ -1132,7 +1174,7 @@ export function createCollaborationService(ctx, config = {}) {
     const tasks = await store.list()
     const removed = []
     for (const task of tasks.filter(task => isStaleUnresolvedTask(task, now))) {
-      const result = await store.remove(task.id, [task.status])
+      const result = await store.remove(task.id, [task.status], task.updatedAt)
       if (result?.changed) removed.push(task.id)
     }
     return { removed: removed.length, ids: removed }
@@ -1226,6 +1268,7 @@ export function createCollaborationService(ctx, config = {}) {
       stopTurnGuard = undefined
       deliveredTaskMessages.clear()
       lastAssistantByTurn.clear()
+      autoContinuationCounts.clear()
       disposePromise = (async () => {
         if (pumpPromise) await pumpPromise
         await Promise.allSettled([...dispatchingTargets.values()].map(({ promise }) => promise))

@@ -412,12 +412,15 @@ export class TaskStore {
     })
   }
 
-  async remove(id, expectedStatuses) {
+  async remove(id, expectedStatuses, expectedUpdatedAt) {
     return this.#commit((state) => {
       const index = state.tasks.findIndex((row) => row.id === id)
       if (index < 0) return { changed: false, value: { changed: false, task: undefined } }
       const task = state.tasks[index]
       if (Array.isArray(expectedStatuses) && !expectedStatuses.includes(task.status)) {
+        return { changed: false, value: { changed: false, task } }
+      }
+      if (typeof expectedUpdatedAt === 'string' && task.updatedAt !== expectedUpdatedAt) {
         return { changed: false, value: { changed: false, task } }
       }
       state.tasks.splice(index, 1)
