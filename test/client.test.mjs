@@ -948,12 +948,17 @@ test('partial filtered optimistic or malformed snapshot statistics cannot replac
   assert.equal(ui.statisticsOf([...rows, { ...rows[0], id: 'optimistic' }], now, { total: 1, completed: 1, completedToday: 0 }).completedToday, 2)
 })
 
-test('other observed sessions receive no pin handler or pin controls', () => {
+test('other observed sessions can directly unpin an existing relationship but cannot create one', async () => {
   const data = { tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {} }
   const view = component(ui.CollaborationView, { api: {}, sessionId: 'session-other' }, ['session-other', null, { data, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }])
-  assert.equal(find(view, node => node.type === ui.Inspector).props.onPin, undefined)
+  assert.equal(typeof find(view, node => node.type === ui.Inspector).props.onPin, 'function')
   const inspector = component(ui.Inspector, { task, sessions, sessionId: 'session-other', onPin() {} })
   assert.ok(!find(inspector, node => node.props?.onClick && text(node).includes('固定协作')))
+  const pinnedData = { ...data, settings: { ...ui.DEFAULTS, pinnedCollaborations: [ui.relationshipKey(task)] } }
+  const pinnedView = component(ui.CollaborationView, { api: {}, sessionId: 'session-other' }, ['session-other', null, { data: pinnedData, error: '', loading: false }, 0, null, false, false, null, null, { current: false, query: '', filter: 'all' }])
+  assert.equal(typeof find(pinnedView, node => node.type === ui.Inspector).props.onPin, 'function')
+  const pinnedInspector = component(ui.Inspector, { task, sessions, sessionId: 'session-other', pinned: true, onPin() {} })
+  assert.ok(find(pinnedInspector, node => node.props?.onClick && text(node).includes('取消固定')))
 })
 
 test('a stale pin handler rechecks the observed requester before sending any RPC', async () => {
@@ -966,19 +971,6 @@ test('a stale pin handler rechecks the observed requester before sending any RPC
   await onPin()
   assert.equal(calls, 0)
   assert.equal(stateValues[8].error, true)
-})
-
-test('settings without the original source context cannot unpin by borrowing a task requester', async () => {
-  let calls = 0
-  const draft = { ...ui.DEFAULTS, pinnedCollaborations: [ui.relationshipKey(task)] }
-  const api = { snapshot() { calls++; throw Error('must not read snapshot for an unauthorized unpin') }, relationshipAction() { calls++ } }
-  for (const sessionId of [undefined, 'session-other']) {
-    const view = component(ui.SettingsView, { api, sessionId }, [draft, [], '', false, false, 0])
-    const button = find(view, node => node.props?.['aria-label'] === '移除固定协作 1')
-    assert.equal(button.props.disabled, true)
-    await button.props.onClick()
-  }
-  assert.equal(calls, 0)
 })
 
 test('history exposes a cleanup action for stale failed records', async () => {

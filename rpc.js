@@ -889,9 +889,10 @@ async function relationshipAction(service, reviews, payload, serializeWrite) {
   const requesterId = sessionId(payload.sourceSessionId)
   check(payload.action === 'pin' || payload.action === 'unpin', '关系动作需为 pin 或 unpin。')
   const task = (await service.store.list()).find(row => row.id === taskId)
-  check(task && task.requesterId === requesterId, '仅任务发起会话可修改固定关系。', 'forbidden')
-  const key = relationshipKey(task)
+  check(task, '未找到对应协作任务。', 'not-found')
   const shouldPin = payload.action === 'pin'
+  if (shouldPin) check(task.requesterId === requesterId, '仅任务发起会话可固定协作关系。', 'forbidden')
+  const key = relationshipKey(task)
   return serializeWrite(async () => {
     const { settings } = await reviews.getSettings()
     const pins = [...new Set(Array.isArray(settings.pinnedCollaborations) ? settings.pinnedCollaborations : [])]

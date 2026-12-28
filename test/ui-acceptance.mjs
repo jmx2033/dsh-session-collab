@@ -89,7 +89,7 @@ async function call(channel,endpoint,payload){
      const offset=Number.isSafeInteger(payload?.offset)&&payload.offset>=0?payload.offset:0;if(offset===0)control.updatedFirstAfterPage=false;else if(!control.updatedFirstAfterPage){tasks[0].updatedAt='2026-12-14T16:55:00+08:00';control.updatedFirstAfterPage=true}const page=tasks.slice(offset,offset+2).map(task=>({...task,relationshipKey:JSON.stringify([task.requesterId,task.targetSessionId||task.id]),isHistory:((task.status==='completed'&&settings.moveCompletedToHistory)||(task.status==='cancelled'&&settings.moveCancelledToHistory))&&!['pending','sending','unknown','failed'].includes(task.notificationStatus),needsAttention:['failed','delivery-unknown','future-state','waiting'].includes(task.status)||['pending','sending','unknown','failed'].includes(task.notificationStatus)}));const participantIds=new Set(page.flatMap(task=>[task.requesterId,task.targetSessionId,...(task.participants||[]).map(row=>row.sessionId)].filter(Boolean)));const pageSessions=sessions.filter(row=>participantIds.has(row.id));const nextOffset=offset+page.length<tasks.length?offset+page.length:null;if(control.badCursor&&offset===0)return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset:offset,truncated:true,capabilities:{createReview:true,taskActions:true}})};return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset,truncated:nextOffset!==null,capabilities:{createReview:true,taskActions:true}})};
 
  }
- if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task||task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);const pinned=payload.action==='pin';settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
+ if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task)return {ok:false,error:{message:'样本：任务不存在'}};const pinned=payload.action==='pin';if(pinned&&task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
  if(endpoint==='settings/get')return {ok:true,value:clone({settings,providers,presets,version:'1.0.8'})};
  if(endpoint==='settings/update'){Object.assign(settings,payload.patch);persistServer();return {ok:true,value:clone({settings,providers,presets,version:'1.0.8'})}};
  if(endpoint==='review/create'){
@@ -472,8 +472,8 @@ try {
    await wait(`document.querySelectorAll('.ty-task').length===1`)
    await check('fixed relationship survives an actual page reload through acknowledged settings',`fixture.settings.pinnedCollaborations.length===1&&document.querySelector('[data-completed-count]').innerText==='2'`)
    await evaluate(`fixture.mount('settings.section')`)
-   await wait(`!!document.querySelector('.ty-pins button')`)
-   await check('global settings without a source context keep fixed relationships read only',`document.querySelector('.ty-pins button').disabled&&fixture.settings.pinnedCollaborations.length===1`)
+   await wait(`!!document.querySelector('[name="temporaryArchiveMinutes"]')`)
+   await check('settings page no longer mixes pinned relationship management into settings',`!document.querySelector('.ty-pins')&&fixture.settings.pinnedCollaborations.length===1`)
    await evaluate(`fixture.mount()`)
    await wait(`!!document.querySelector('.ty-layout')`)
    await click('协作设置')
@@ -561,23 +561,20 @@ try {
 
 
    await check('settings RPC never bypasses requester validation by writing pinnedCollaborations',`fixture.calls.filter(c=>c.endpoint==='settings/update').every(c=>!Object.hasOwn(c.payload.patch,'pinnedCollaborations'))`)
-   await check('settings opened from another observed source keep foreign fixed relationships read only',`document.querySelector('.ty-pins button').disabled&&fixture.settings.pinnedCollaborations.length===1`)
+   await check('settings page no longer exposes fixed relationship unpin controls',`!document.querySelector('.ty-pins')&&fixture.settings.pinnedCollaborations.length===1`)
    await click('返回协作')
-   await evaluate(`fixture.mount('conversation.view','sample-author')`)
-   await wait(`!!document.querySelector('.ty-layout')&&document.querySelector('.ty-subtitle').innerText.includes('样本 · 主开发')`)
-   await click('协作设置')
-   await wait(`!!document.querySelector('.ty-pins button')&&!document.querySelector('.ty-pins button').disabled`)
-   await evaluate(`fixture.control.errors['relationship/action']='产品样本：取消固定失败';document.querySelector('.ty-pins button').click()`)
-   await wait(`document.querySelector('.ty-settings [role=alert]')?.innerText.includes('取消固定失败')`)
-   await check('settings unpin failure keeps the acknowledged relationship and a retry control',`fixture.settings.pinnedCollaborations.length===1&&document.querySelectorAll('.ty-pins button').length===1&&!document.querySelector('.ty-pins button').disabled`)
-   await evaluate(`delete fixture.control.errors['relationship/action'];document.querySelector('.ty-pins button').click()`)
-   await wait(`fixture.settings.pinnedCollaborations.length===0&&document.querySelectorAll('.ty-pins button').length===0`)
-   await check('settings unpin saves immediately through the original requester and the relationship action receipt',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='relationship/action').at(-1);return call.payload.action==='unpin'&&call.payload.sourceSessionId==='sample-author'&&document.querySelector('.ty-settings').innerText.includes('已取消固定。')})()`)
-   await click('返回协作')
-   await evaluate(`fixture.mount()`)
-   await wait(`!!document.querySelector('.ty-layout')&&document.querySelectorAll('.ty-task').length===3`)
+   await evaluate(`fixture.mount('conversation.view','sample-other-session')`)
+   await wait(`!!document.querySelector('.ty-layout')&&document.querySelector('.ty-subtitle').innerText.includes('当前观察 · sample-other-session')`)
    await evaluate(`document.querySelectorAll('.ty-areas button')[2].click()`)
-   await wait(`document.querySelector('.ty-layout')?.dataset.area==='pinned'&&document.querySelectorAll('.ty-task').length===0`)
+   await wait(`document.querySelector('.ty-layout')?.dataset.area==='pinned'&&document.querySelectorAll('.ty-task').length===1`)
+   await evaluate(`document.querySelector('.ty-task').click()`)
+   await wait(`!!document.querySelector('.ty-inspector')&&[...document.querySelectorAll('.ty-inspector button')].some(b=>b.textContent.trim()==='取消固定')`)
+   await evaluate(`fixture.control.errors['relationship/action']='产品样本：取消固定失败';[...document.querySelectorAll('.ty-inspector button')].find(b=>b.textContent.trim()==='取消固定').click()`)
+   await wait(`document.querySelector('.ty-notice [role=alert]')?.innerText.includes('取消固定失败')||document.querySelector('.ty-notice')?.innerText.includes('取消固定失败')`)
+   await check('direct unpin failure keeps the acknowledged relationship and offers a retry control',`fixture.settings.pinnedCollaborations.length===1&&[...document.querySelectorAll('.ty-inspector button')].some(b=>b.textContent.trim()==='取消固定')`)
+   await evaluate(`delete fixture.control.errors['relationship/action'];[...document.querySelectorAll('.ty-inspector button')].find(b=>b.textContent.trim()==='取消固定').click()`)
+   await wait(`fixture.settings.pinnedCollaborations.length===0&&document.querySelector('.ty-layout')?.dataset.area==='pinned'&&document.querySelectorAll('.ty-task').length===0`)
+   await check('direct unpin from an observing session saves through the relationship action receipt',`(()=>{const call=fixture.calls.filter(c=>c.endpoint==='relationship/action').at(-1);return call.payload.action==='unpin'&&call.payload.sourceSessionId==='sample-other-session'})()`)
    await check('reopened fixed entry reflects the persisted removal and remains recoverable when empty',`fixture.settings.pinnedCollaborations.length===0&&document.querySelector('.ty-main').innerText.includes('这里还没有固定协作')&&document.querySelector('.ty-main').innerText.includes('返回所有会话')&&document.documentElement.scrollWidth===390`)
    await capture('product-pins-cleared-390.png')
    await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)

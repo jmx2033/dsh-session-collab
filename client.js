@@ -905,7 +905,7 @@ window.__ModuleLoader__.load({
           h('dt', null, '最近更新'), h('dd', null, stamp(task.updatedAt, true)),
           h('dt', null, '任务编号'), h('dd', null, task.id))),
         h('section', null, h('h3', null, '协作与任务'),
-          onPin && sessionId && mine && h('div', { className: 'ty-actions' }, h(Button, { icon: 'pin', disabled: pinBusy, 'aria-pressed': Boolean(pinned), onClick: onPin }, pinBusy ? '正在保存固定…' : pinned ? '取消固定' : '固定协作')),
+          onPin && sessionId && (mine || pinned) && h('div', { className: 'ty-actions' }, h(Button, { icon: 'pin', disabled: pinBusy, 'aria-pressed': Boolean(pinned), onClick: onPin }, pinBusy ? '正在保存固定…' : pinned ? '取消固定' : '固定协作')),
           pinned && h('p', { className: 'ty-note' }, '长期固定；此协作不会自动归档。'),
           onRedelegate && h('div', { className: 'ty-actions' }, h(Button, { icon: 'plus', onClick: onRedelegate }, '再委派')),
           canAct && mine && task.status === 'queued' && h('div', { className: 'ty-actions' }, h(Button, { className: 'ty-button-danger', onClick: () => onAction('cancel') }, '取消排队')),
@@ -1350,11 +1350,12 @@ window.__ModuleLoader__.load({
       }
       async function togglePin() {
         if (!task || pinBusy) return
-        if (!observedSessionId || task.requesterId !== observedSessionId) { setNotice({ error: true, text: '请从发起会话管理这组固定协作。' }); return }
+        if (!observedSessionId) return
         const key = relationshipKey(task)
+        const wasPinned = pinned.includes(key)
+        if (!wasPinned && task.requesterId !== observedSessionId) { setNotice({ error: true, text: '仅任务发起会话可固定协作关系。' }); return }
         setPinBusy(true); setNotice(null)
         try {
-          const wasPinned = pinned.includes(key)
           const receipt = await api.relationshipAction({ taskId: task.id, sourceSessionId: observedSessionId, action: wasPinned ? 'unpin' : 'pin' })
           setSavedSettings({ ...settings, pinnedCollaborations: receipt.pinnedCollaborations })
           setNotice({ error: false, text: receipt.pinned ? '协作已固定；不会自动归档。' : '已取消固定。' })
@@ -1398,7 +1399,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
             h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
             tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false) }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
-            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId && task?.requesterId === observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreatingCollab(false); setCreating(true); setNotice(null) } : undefined })),
+            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreatingCollab(false); setCreating(true); setNotice(null) } : undefined })),
         creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
         creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, onClose: closeCollab, onCreated: received }),
         managingRoles && h(RoleManager, { api, onClose: closeRoles }),
@@ -1411,12 +1412,9 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [saved, setSaved] = useState(false)
       const [revision, setRevision] = useState(0)
-      const [pinSessions, setPinSessions] = useState([])
       const [presets, setPresets] = useState([])
-      const [pinNotice, setPinNotice] = useState('')
       useEffect(() => {
         let alive = true
-        api.getSessionCatalog().then(value => { if (alive) setPinSessions(value.sessions) }).catch(() => {})
         setError('')
         api.getSettings().then(value => {
           if (alive) {
@@ -1443,29 +1441,6 @@ window.__ModuleLoader__.load({
           setDraft(next); syncArchiveCollabVisibility(next.hideArchivedCollabSessions !== false); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); onSaved?.(value)
         } catch (err) { setError(err?.message || '设置未保存，请重试。') }
         finally { setBusy(false) }
-      }
-      async function unpin(key) {
-        if (busy) return
-        if (!ownPin(key)) { setError('请从发起会话的协作详情取消固定。'); return }
-        setBusy(true); setError(''); setPinNotice('')
-        try {
-          const snapshot = await loadSnapshot(api)
-          const task = snapshot.tasks.find(task => relationshipKey(task) === key)
-          if (!task || task.requesterId !== sessionId) throw new Error('未找到属于当前发起会话的任务，请返回协作详情核对。')
-          const receipt = await api.relationshipAction({ taskId: task.id, sourceSessionId: sessionId, action: 'unpin' })
-          setDraft(old => ({ ...old, pinnedCollaborations: receipt.pinnedCollaborations }))
-          setPinNotice('已取消固定。'); setSaved(false)
-        } catch (err) { setError(err?.message || '取消固定失败，请重试。') }
-        finally { setBusy(false) }
-      }
-      function ownPin(key) {
-        try { return Boolean(sessionId) && JSON.parse(key)[0] === sessionId } catch { return false }
-      }
-      function pinLabel(key) {
-        try {
-          const [source, target] = JSON.parse(key)
-          return sessionName(pinSessions, source) + ' → ' + sessionName(pinSessions, target)
-        } catch { return '固定协作' }
       }
       const provider = providers.find(row => row.id === draft?.reviewProvider)
       const models = Array.isArray(provider?.models) ? provider.models : []
@@ -1544,10 +1519,6 @@ window.__ModuleLoader__.load({
               h('label', null, '旧复用等待（小时，只读）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'reusedArchiveHours', value: draft.reusedArchiveHours, disabled: true, readOnly: true })), h('small', null, '已并入上方统一等待；此旧字段只读保留。')),
             h('p', { className: 'ty-note' }, '自动归档统一按“临时审查会话等待（分钟）”判断：最后任务完成、结果已消费且目标空闲后等待该分钟数；复用过的会话不再额外等小时数。0 表示零等待；长期固定或有待处理任务时仍保留。归档后的审查会话可在再委派时恢复。'),
             h('label', null, '历史默认展示天数', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'historyRetentionDays', value: draft.historyRetentionDays, disabled: busy, onChange: event => update('historyRetentionDays', event.target.value) }), h('small', null, '0 永久展示；仅影响默认范围，不删除会话上下文与报告。历史入口可搜索或查看更早。'))),
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '长期固定协作 · ' + draft.pinnedCollaborations.length),
-            h('p', { className: 'ty-note' }, '从发起会话的协作详情管理固定入口；移除会立即保存。'),
-            h('ul', { className: 'ty-pins' }, draft.pinnedCollaborations.map((key, index) => h('li', { key }, h('span', { className: 'ty-pin-name' }, pinLabel(key)), h(Button, { disabled: busy || !ownPin(key), title: ownPin(key) ? '立即取消固定' : '请从发起会话的协作详情管理', 'aria-label': '移除固定协作 ' + (index + 1), onClick: () => unpin(key) }, '移除固定'))))),
-          pinNotice && h('p', { role: 'status', className: 'ty-note' }, pinNotice),
           h('div', { className: 'ty-savebar' }, h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存设置'), saved && h('span', { role: 'status' }, '设置已保存。')))))
     }
     return {

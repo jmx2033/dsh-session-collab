@@ -846,7 +846,7 @@ test('only requester can cancel queued work and cancellation persists to disk', 
   assert.equal((await call('task/action', action)).error.code, 'conflict')
 })
 
-test('only the requester can persist a relationship pin or unpin', async t => {
+test('only the requester can pin, while any observing session can directly unpin', async t => {
   const { call, createTask, reviewStateFile } = await setup(t)
   const task = await createTask()
   const key = '["session-origin","session-review"]'
@@ -864,7 +864,7 @@ test('only the requester can persist a relationship pin or unpin', async t => {
   assert.equal(repeated.value.pinned, true)
   assert.deepEqual(repeated.value.pinnedCollaborations, [key])
 
-  const unpinned = await call('relationship/action', { ...action, action: 'unpin' })
+  const unpinned = await call('relationship/action', { ...action, sourceSessionId: target, action: 'unpin' })
   assert.deepEqual(unpinned.value, {
     taskId: task.id, relationshipKey: key, pinned: false, pinnedCollaborations: [],
   })
