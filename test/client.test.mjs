@@ -981,6 +981,24 @@ test('settings without the original source context cannot unpin by borrowing a t
   assert.equal(calls, 0)
 })
 
+test('history exposes a cleanup action for stale failed records', async () => {
+  const calls = []
+  const api = {
+    snapshot: async () => ({ tasks: [], sessions: [] }),
+    settings: async () => ({ settings: ui.DEFAULTS }),
+    styles: async () => '.ty-root{}',
+    cleanupStaleFailures: async payload => { calls.push(payload); return { removed: 2, ids: ['collab-a', 'collab-b'] } },
+  }
+  const view = component(ui.CollaborationView, { api, sessionId: 'session-author', navigate() {} }, [
+    'session-author', { data: { tasks: [], sessions: [], settings: ui.DEFAULTS, capabilities: { createReview: true, taskActions: true } }, error: '', loading: false, partial: false }, 0,
+    null, false, false, null, null, null, { filter: 'all', query: '', current: false }, 'history', null, false, null, false, false, false, false, false, false, false, false,
+  ])
+  const button = find(view, node => node.props?.['data-cleanup-stale'] === 'true')
+  assert.ok(button)
+  await button.props.onClick()
+  assert.deepEqual(plain(calls), [{ confirm: true }])
+})
+
 test('report search covers displayed file check and public timeline fields without indexing private payloads', () => {
   const row = { ...task, result: { summary: 'summary', changedFiles: ['changed-file-token'], checks: ['check-string-token', { command: 'check-command-token', status: 'check-status-token', output: 'check-output-token', reasoning: 'private-check-token' }] }, events: [{ type: 'review', title: 'event-title-token', text: 'event-text-token', changedFiles: ['event-file-token'], checks: [{ command: 'event-command-token', output: 'event-output-token' }], reasoning: 'private-event-token' }, { type: 'thinking', text: 'private-thinking-token' }], messages: ['private-chat-token'] }
   const match = query => ui.filterTasks([row], sessions, task.requesterId, { current: false, query, filter: 'all' }).length

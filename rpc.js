@@ -932,7 +932,13 @@ async function taskAction(service, payload, signal) {
   return service.tools.recover({ taskId, action, confirmedSafe }, exec)
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'relationship/action', 'styles']
+async function cleanupStaleTasks(service, payload) {
+  fields(payload, ['confirm', 'now'])
+  check(payload.confirm === true, '请确认清理超过 24 小时的旧异常记录。')
+  return service.cleanupStaleFailures({ now: Number.isFinite(payload.now) ? payload.now : undefined })
+}
+
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'styles']
 const INVALID_RPC_ID = 'invalid-request'
 
 function response(rpcId, result) {
@@ -1011,6 +1017,7 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
     case 'collab/roles/save': return rolesSave(scoped, service, reviews, payload, signal)
     case 'collab/roles/delete': return rolesDelete(scoped, service, reviews, payload, signal)
       case 'task/action': return taskAction(service, payload, signal)
+      case 'task/cleanup-stale': return cleanupStaleTasks(service, payload)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'styles':
         check(payload === null, '读取样式无需参数。')

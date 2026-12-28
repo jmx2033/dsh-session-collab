@@ -220,7 +220,7 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'relationship/action']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {
@@ -955,6 +955,33 @@ test('rejects malformed envelopes and non-JSON requests before review side effec
   }
   assert.equal((await post('review/create', base, { contentType: 'text/plain' })).status, 415)
   assert.deepEqual(calls, [])
+})
+
+test('task/cleanup-stale removes only stale unresolved tasks after confirmation', async t => {
+  const { call, service, root } = await setup(t)
+  const old = '2026-12-01T00:00:00.000Z'
+  const recent = new Date().toISOString()
+  const base = { requesterId: source, targetSessionId: target, repoPath: root, task: 'sample', acceptance: 'ok' }
+  for (const row of [
+    { id: 'collab-old-failed', status: 'failed', updatedAt: old, failureStage: 'target-unavailable' },
+    { id: 'collab-old-unknown', status: 'delivery-unknown', updatedAt: old },
+    { id: 'collab-recent-failed', status: 'failed', updatedAt: recent },
+    { id: 'collab-old-pending', status: 'failed', updatedAt: old, notificationStatus: 'pending' },
+    { id: 'collab-old-completed', status: 'completed', updatedAt: old },
+  ]) {
+    const created = await service.store.create({ ...base, requestId: row.id })
+    await service.store.update(created.task.id, row)
+  }
+  assert.equal((await call('task/cleanup-stale', {})).error.code, 'invalid-input')
+  const receipt = await call('task/cleanup-stale', { confirm: true, now: Date.parse('2026-12-28T00:00:00.000Z') })
+  assert.equal(receipt.ok, true)
+  assert.equal(receipt.value.removed, 2)
+  assert.deepEqual(receipt.value.ids.sort(), ['collab-old-failed', 'collab-old-unknown'])
+  const remaining = (await service.store.list()).map(row => row.id)
+  assert.ok(remaining.includes('collab-recent-failed'))
+  assert.ok(remaining.includes('collab-old-pending'))
+  assert.ok(remaining.includes('collab-old-completed'))
+  assert.equal(remaining.includes('collab-old-failed'), false)
 })
 
 test('aborted requests fail after readiness and before review side effects', async t => {

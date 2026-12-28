@@ -1119,6 +1119,25 @@ export function createCollaborationService(ctx, config = {}) {
     }
   }
 
+  function isStaleUnresolvedTask(task, now = Date.now()) {
+    if (!task || !['failed', 'delivery-unknown'].includes(task.status)) return false
+    if (['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)) return false
+    const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
+    return Number.isFinite(at) && now - at >= 24 * 60 * 60 * 1000
+  }
+
+  async function cleanupStaleFailures(options = {}) {
+    await initialize()
+    const now = Number.isFinite(options.now) ? options.now : Date.now()
+    const tasks = await store.list()
+    const removed = []
+    for (const task of tasks.filter(task => isStaleUnresolvedTask(task, now))) {
+      const result = await store.remove(task.id, [task.status])
+      if (result?.changed) removed.push(task.id)
+    }
+    return { removed: removed.length, ids: removed }
+  }
+
   async function cancel(args, exec) {
     const actor = callerId(exec)
     const taskId = text(args?.taskId, 'taskId', { max: 256 })
@@ -1282,6 +1301,7 @@ export function createCollaborationService(ctx, config = {}) {
     refreshReadOnlyRoots,
     setFallbackAttacher(value) { fallbackAttacher = value },
     notifyTask,
+    cleanupStaleFailures,
     tools: { delegate, status, progress, finish, cancel, recover },
     replayTaskEvents: options => store.replayTaskEvents(options),
     latestTaskEventSeq: () => store.latestTaskEventSeq(),

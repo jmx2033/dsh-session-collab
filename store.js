@@ -169,7 +169,7 @@ function applyChanges(task, changes, state) {
   const previous = task.status
   const previousNotice = task.notificationStatus
   const previousEventIds = new Set((task.events || []).map(event => event?.id).filter(Boolean))
-  Object.assign(task, changes, { updatedAt: new Date().toISOString() })
+  Object.assign(task, changes, { updatedAt: typeof changes?.updatedAt === 'string' ? changes.updatedAt : new Date().toISOString() })
   const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消' }
   const events = task.events || []
   if (task.status !== previous) events.push({ id: randomUUID(), at: task.updatedAt, type: task.status === 'completed' ? 'result' : 'status', title: labels[task.status], text: task.result?.summary || task.deliveryError || '', sessionId: task.status === 'completed' ? task.targetSessionId : task.requesterId })
@@ -409,6 +409,20 @@ export class TaskStore {
       if (!patch || typeof patch !== 'object') return { changed: false, value: task }
       applyChanges(task, patch, state)
       return { value: task }
+    })
+  }
+
+  async remove(id, expectedStatuses) {
+    return this.#commit((state) => {
+      const index = state.tasks.findIndex((row) => row.id === id)
+      if (index < 0) return { changed: false, value: { changed: false, task: undefined } }
+      const task = state.tasks[index]
+      if (Array.isArray(expectedStatuses) && !expectedStatuses.includes(task.status)) {
+        return { changed: false, value: { changed: false, task } }
+      }
+      state.tasks.splice(index, 1)
+      if (Array.isArray(state.taskEvents)) state.taskEvents = state.taskEvents.filter((event) => event?.taskId !== id)
+      return { value: { changed: true, task } }
     })
   }
 

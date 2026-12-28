@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.5.10] - 2026-12-28
+
+- 历史档案新增「清理旧异常记录」按钮：按确认后调用新 RPC `task/cleanup-stale`，永久清理超过 24 小时、状态为 `failed` / `delivery-unknown`、且没有待处理回执（`pending/sending/unknown/failed`）的旧任务记录及其任务事件；近期异常、待回执、已完成/已取消记录不受影响，不会删除会话上下文或报告。
+- `TaskStore.remove(id, expectedStatuses)` 原子删除任务与对应 `taskEvents`；`runtime.cleanupStaleFailures()` 统一判据；`applyChanges` 仅在显式提供 `updatedAt` 时保留它，便于恢复/测试旧记录。
+- 本机已先备份并清理 9 条历史旧异常任务（含 12 月 14 日 `collab-438d5bdc…` 及其旧审查请求），备份见 `~/.dsh/session-collab/tasks.json.bak-cleanup-stale-*` 与 `reviews.json.bak-cleanup-stale-*`。
+- 回归：`test/rpc.test.mjs` 覆盖确认要求、清理范围与保留项；`test/client.test.mjs` 覆盖按钮与回执；全量 `npm test` **430/430**（连续三次）、真实 React 19 UI 验收 **140/140**、0.3 参考宿主 RPC 合同通过。
+
 ## [1.5.9] - 2026-12-28
 
 - 修正高热情档写死“每任务自动协作上限 2 个”的问题：新增独立设置 `maxAutoCollabPerTask`，默认 `0` 表示**不限制**；设为正整数时，提示词才附加“每任务自动发起的协作不超过 N 个”。`manual` 档仍不自动发起协作，不附加自动次数提示。

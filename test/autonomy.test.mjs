@@ -56,7 +56,13 @@ async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0) {
     disposeRoot?.()
     await root.fiber.dispose()
     while (root.fiber.inertia) await root.fiber.inertia
-    await rm(temp, { recursive: true, force: true })
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try { await rm(temp, { recursive: true, force: true }); break }
+      catch (error) {
+        if (error?.code !== 'ENOTEMPTY' || attempt === 5) throw error
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
   })
   async function source(id = 'session-source') {
     const agent = { id }

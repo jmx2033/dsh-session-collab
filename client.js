@@ -635,6 +635,8 @@ window.__ModuleLoader__.load({
           if (!Array.isArray(value?.roles) || !value.roles.every(role => role && typeof role.id === 'string' && role.id && typeof role.label === 'string')) throw new Error('角色管理回执不完整，请重新读取。')
           if (endpoint === 'collab/roles/save' && (typeof value.role?.id !== 'string' || !value.role.id)) throw new Error('角色保存回执不完整，请重新读取。')
           if (endpoint === 'collab/roles/delete' && typeof value.id !== 'string') throw new Error('角色删除回执不完整，请重新读取。')
+        } else if (endpoint === 'task/cleanup-stale') {
+          if (!value || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string')) throw new Error('清理回执不完整，请重新读取。')
         } else if (endpoint !== 'snapshot') {
           if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
         }
@@ -651,6 +653,7 @@ window.__ModuleLoader__.load({
         saveCollabRole: input => request('collab/roles/save', input),
         deleteCollabRole: input => request('collab/roles/delete', input),
         taskAction: input => request('task/action', input),
+        cleanupStaleFailures: input => request('task/cleanup-stale', input),
         relationshipAction: input => request('relationship/action', input),
         styles: () => request('styles', null),
       }
@@ -1302,6 +1305,7 @@ window.__ModuleLoader__.load({
       const [editingSettings, setEditingSettings] = useState(false)
       const [creatingCollab, setCreatingCollab] = useState(false)
       const [managingRoles, setManagingRoles] = useState(false)
+      const [cleanupBusy, setCleanupBusy] = useState(false)
       const settings = normalizeSettings(savedSettings || data?.settings)
       const viewMode = viewOverride || settings.defaultView
       const sessions = data?.sessions || []
@@ -1358,6 +1362,20 @@ window.__ModuleLoader__.load({
         } catch (err) { setNotice({ error: true, text: err?.message || '固定设置未保存，请重试。' }) }
         finally { setPinBusy(false) }
       }
+      async function cleanupStaleFailures() {
+        if (cleanupBusy) return
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          const ok = window.confirm('确认永久清理超过 24 小时且无待处理回执的旧异常任务记录？此操作不会删除会话上下文或报告。')
+          if (!ok) return
+        }
+        setCleanupBusy(true); setNotice(null)
+        try {
+          const receipt = await api.cleanupStaleFailures({ confirm: true })
+          setNotice({ error: false, text: '已清理 ' + receipt.removed + ' 条旧异常记录。' })
+          refresh()
+        } catch (err) { setNotice({ error: true, text: err?.message || '清理旧异常记录失败，请重试。' }) }
+        finally { setCleanupBusy(false) }
+      }
       const canCreate = observedSessionId && !error && data?.capabilities?.createReview === true
       if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
       return h(Shell, null,
@@ -1371,7 +1389,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ty-viewbar' },
           h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
           h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
-        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早')),
+        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'), h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : '清理旧异常记录')),
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),

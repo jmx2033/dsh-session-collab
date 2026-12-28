@@ -117,6 +117,7 @@ async function call(channel,endpoint,payload){
    return {ok:true,value:{taskId:created.id,status:created.status,targetSessionId:created.targetSessionId,collabRoleId:created.collabRoleId,roleLabel:created.roleLabel,accessMode:created.accessMode,writeScopes:created.writeScopes,agentPresetId:created.agentPresetId}};
  }
  if(endpoint==='task/action')return {ok:true,value:{taskId:payload.taskId,status:'cancelled'}};
+ if(endpoint==='task/cleanup-stale')return {ok:true,value:{removed:0,ids:[]}};
  throw Error('Unexpected endpoint '+endpoint);
 }
 const slots=new Map();
