@@ -7,6 +7,34 @@ window.__ModuleLoader__.load({
     const PRESET = 'dsh-stack'
     const THEME_KEY = 'session-collab-theme'
     const THEMES = [{ id: 'night', label: '墨蓝书房' }, { id: 'paper', label: '宣纸青墨' }, { id: 'mist', label: '烟青磨砂' }]
+    const ARCHIVE_HIDE_KEY = 'session-collab-hide-archived-collab'
+    const COLLAB_ARCHIVE_TITLE = /^(?:同砚·|审查\s*[:：])/
+    function isCollabArchivedTitle(title) { return COLLAB_ARCHIVE_TITLE.test(String(title || '').trim()) }
+    function readArchiveCollabHidden() {
+      try { return window.localStorage.getItem(ARCHIVE_HIDE_KEY) !== '0' } catch { return true }
+    }
+    function syncArchiveCollabVisibility(hidden) {
+      try { window.localStorage.setItem(ARCHIVE_HIDE_KEY, hidden ? '1' : '0') } catch {}
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try { window.dispatchEvent(new window.CustomEvent('session-collab:archive-filter')) } catch {}
+      }
+    }
+    function applyArchiveCollabFilter(root = typeof document !== 'undefined' ? document : undefined, hidden = readArchiveCollabHidden()) {
+      if (!root || typeof root.querySelectorAll !== 'function') return
+      const rows = root.querySelectorAll('.dsham_settings .dsham_settingsRow')
+      for (const row of rows) {
+        const link = row.querySelector('.dsham_settingsTitleLink')
+        const title = link ? (link.getAttribute('title') || link.textContent || '') : ''
+        if (hidden && link && isCollabArchivedTitle(title)) row.setAttribute('data-session-collab-hidden', 'true')
+        else row.removeAttribute('data-session-collab-hidden')
+      }
+      const groups = root.querySelectorAll('.dsham_settings .dsham_settingsGroup')
+      for (const group of groups) {
+        const titled = [...group.querySelectorAll('.dsham_settingsRow')].filter(row => row.querySelector('.dsham_settingsTitleLink'))
+        if (hidden && titled.length > 0 && titled.every(row => row.getAttribute('data-session-collab-hidden') === 'true')) group.setAttribute('data-session-collab-group-hidden', 'true')
+        else group.removeAttribute('data-session-collab-group-hidden')
+      }
+    }
     function validTheme(value) { return THEMES.some(theme => theme.id === value) ? value : 'night' }
     function readTheme() {
       try { return validTheme(window.localStorage.getItem(THEME_KEY)) } catch { return 'night' }
@@ -28,7 +56,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -483,7 +511,7 @@ window.__ModuleLoader__.load({
       if (!defaultWorkspace) throw new Error('请填写默认审查工作区。')
       if (!['relationships', 'tasks'].includes(settings.defaultView)) throw new Error('请选择有效的默认视角。')
       const booleans = {}
-      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
+      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents']) {
         if (typeof settings[key] !== 'boolean') throw new Error('显示和归档开关须为布尔值。')
         booleans[key] = settings[key]
       }
@@ -1372,6 +1400,7 @@ window.__ModuleLoader__.load({
             const next = normalizeSettings(value)
             next.version = value.version || value.settings?.version || ''
             setDraft(next)
+            syncArchiveCollabVisibility(next.hideArchivedCollabSessions !== false)
             setProviders(value.providers || value.settings?.providers || [])
             setPresets(Array.isArray(value.presets) ? value.presets : [])
           }
@@ -1388,7 +1417,7 @@ window.__ModuleLoader__.load({
           const value = await api.updateSettings(patch)
           const next = normalizeSettings(value)
           next.version = value.version || draft?.version || ''
-          setDraft(next); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); onSaved?.(value)
+          setDraft(next); syncArchiveCollabVisibility(next.hideArchivedCollabSessions !== false); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); onSaved?.(value)
         } catch (err) { setError(err?.message || '设置未保存，请重试。') }
         finally { setBusy(false) }
       }
@@ -1475,6 +1504,8 @@ window.__ModuleLoader__.load({
             h('p', { className: 'ty-note' }, '近期异常、交接待核实和回传待处理会保留在当前列表；失败或交接待核实超过 24 小时且没有待处理回执的旧任务会自动转入历史档案（记录仍保留可查）。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '会话归档与历史'),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.autoArchiveEnabled, disabled: busy, onChange: event => update('autoArchiveEnabled', event.target.checked) }), '自动归档空闲审查会话'),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'hideArchivedCollabSessions', checked: draft.hideArchivedCollabSessions !== false, disabled: busy, onChange: event => { update('hideArchivedCollabSessions', event.target.checked); syncArchiveCollabVisibility(event.target.checked) } }), '归档会话中默认隐藏同砚对话'),
+            h('p', { className: 'ty-note' }, '默认隐藏归档列表里由同砚创建的审查/开发/调研/验证/文档会话，只影响显示，不删除也不取消归档；取消勾选后这些同砚对话会重新显示。'),
             h('div', { className: 'ty-form-row' },
               h('label', null, '临时审查会话等待（分钟）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'temporaryArchiveMinutes', value: draft.temporaryArchiveMinutes, disabled: busy, onChange: event => update('temporaryArchiveMinutes', event.target.value) })),
               h('label', null, '旧复用等待（小时，只读）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'reusedArchiveHours', value: draft.reusedArchiveHours, disabled: true, readOnly: true })), h('small', null, '已并入上方统一等待；此旧字段只读保留。')),
@@ -1493,6 +1524,41 @@ window.__ModuleLoader__.load({
         const workspace = ctx.get('uiWorkspace')
         const api = createApi((...args) => connection.rpc.call(...args))
         const navigate = id => workspace.openSession(id)
+        function installArchiveCollabFilter() {
+          if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return () => {}
+          const styleId = 'session-collab-archive-filter-style'
+          let style = document.getElementById(styleId)
+          if (!style) {
+            style = document.createElement('style')
+            style.id = styleId
+            ;(document.head || document.documentElement).appendChild(style)
+          }
+          style.textContent = '[data-session-collab-hidden="true"], [data-session-collab-group-hidden="true"] { display: none !important; }'
+          let scheduled = false
+          const schedule = () => {
+            if (scheduled) return
+            scheduled = true
+            const run = () => { scheduled = false; applyArchiveCollabFilter() }
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(run)
+            else setTimeout(run, 16)
+          }
+          const observer = new MutationObserver(schedule)
+          observer.observe(document.body || document.documentElement, { childList: true, subtree: true })
+          if (typeof window !== 'undefined') window.addEventListener('session-collab:archive-filter', schedule)
+          schedule()
+          return () => {
+            observer.disconnect()
+            if (typeof window !== 'undefined') window.removeEventListener('session-collab:archive-filter', schedule)
+            if (style.parentNode) style.parentNode.removeChild(style)
+            for (const element of document.querySelectorAll('[data-session-collab-hidden], [data-session-collab-group-hidden]')) {
+              element.removeAttribute('data-session-collab-hidden')
+              element.removeAttribute('data-session-collab-group-hidden')
+            }
+          }
+        }
+        const disposeArchiveFilter = installArchiveCollabFilter()
+        if (typeof ctx.effect === 'function') ctx.effect(() => disposeArchiveFilter)
+        api.getSettings().then(value => syncArchiveCollabVisibility(normalizeSettings(value).hideArchivedCollabSessions !== false)).catch(() => {})
         function Styled({ children }) {
           const [css, setCss] = useState('')
           const [error, setError] = useState('')
@@ -1511,7 +1577,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
     }
   },
 })

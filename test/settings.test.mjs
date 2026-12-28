@@ -41,6 +41,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(settings.moveCompletedToHistory, true)
   assert.equal(settings.moveCancelledToHistory, true)
   assert.equal(settings.autoArchiveEnabled, true)
+  assert.equal(settings.hideArchivedCollabSessions, true)
   assert.equal(settings.reviewFullAccess, true)
   assert.equal(settings.reviewSubagents, true)
   assert.equal(settings.temporaryArchiveMinutes, 30)
@@ -51,7 +52,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(settings.schedulingPolicy, 'target-session')
 
   const saved = await saveSettings(config, {
-    defaultView: 'tasks', showStats: false, temporaryArchiveMinutes: 0, archiveConcurrency: 3,
+    defaultView: 'tasks', showStats: false, hideArchivedCollabSessions: false, temporaryArchiveMinutes: 0, archiveConcurrency: 3,
     reviewFullAccess: false, reviewSubagents: false,
     routePool: [' openminds-me/gpt-6.1-sol ', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.1-sol', ''],
     pinnedCollaborations: ['["session-origin","session-review"]', '["session-origin","session-review"]'],
@@ -61,6 +62,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(saved.defaultView, 'tasks')
   assert.equal(saved.reviewFullAccess, false)
   assert.equal(saved.reviewSubagents, false)
+  assert.equal(saved.hideArchivedCollabSessions, false)
   assert.equal(saved.temporaryArchiveMinutes, 0)
   assert.equal(saved.archiveConcurrency, 3)
   assert.deepEqual(saved.routePool, ['openminds-me/gpt-6.1-sol', 'jarvisai/gpt-6.3-astra'])

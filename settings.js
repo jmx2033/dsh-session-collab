@@ -29,6 +29,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   moveCompletedToHistory: true,
   moveCancelledToHistory: true,
   autoArchiveEnabled: true,
+  hideArchivedCollabSessions: true,
   temporaryArchiveMinutes: 30,
   reusedArchiveHours: 24,
   pinnedCollaborations: [],
@@ -172,7 +173,7 @@ export function normalizeSettings(value = {}) {
     roleModelRoutes[roleId] = normalizeRoleModelRoute(routeValue)
   }
   settings.roleModelRoutes = roleModelRoutes
-  for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents']) {
+  for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }
   for (const key of ['maxConcurrent', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) {

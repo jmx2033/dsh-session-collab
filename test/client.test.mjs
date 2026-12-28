@@ -793,7 +793,9 @@ test('only settled completed or cancelled tasks move to history', () => {
 
 test('new flat settings preserve defaults and validate booleans, numbers and view before saving', () => {
   const normalized = ui.normalizeSettings({ settings: { defaultWorkspace: 'D:\\review' } })
-  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) assert.equal(normalized[key], true)
+  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions']) assert.equal(normalized[key], true)
+  assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, hideArchivedCollabSessions: false }).hideArchivedCollabSessions, false)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, hideArchivedCollabSessions: 'false' }), /布尔/)
   assert.equal(normalized.defaultView, 'relationships')
   assert.equal(normalized.temporaryArchiveMinutes, 30)
   assert.equal(normalized.reusedArchiveHours, 24)
@@ -801,7 +803,7 @@ test('new flat settings preserve defaults and validate booleans, numbers and vie
   assert.deepEqual(plain(normalized.pinnedCollaborations), [])
   assert.deepEqual(plain(normalized.routePool), [])
   assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, defaultView: 'unknown' }), /默认视角/)
-  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, [key]: 'false' }), /布尔/)
+  for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, [key]: 'false' }), /布尔/)
   for (const key of ['temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays']) for (const value of ['', ' ', null, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, [key]: value }), /安全整数/, key + ':' + value)
   for (const key of ['temporaryArchiveMinutes', 'reusedArchiveHours']) assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, [key]: 0 })[key], 0, 'zero means zero wait')
   for (const value of [null, 'not-a-route', ['bad'], ['a/b/c'], ['x'.repeat(161)], Array.from({ length: 65 }, (_, i) => `p/m${i}`)]) {
@@ -978,4 +980,49 @@ test('report search covers displayed file check and public timeline fields witho
   const match = query => ui.filterTasks([row], sessions, task.requesterId, { current: false, query, filter: 'all' }).length
   for (const token of ['changed-file-token', 'check-string-token', 'CHECK-COMMAND-TOKEN', 'check-status-token', 'check-output-token', 'event-title-token', 'event-text-token', 'event-file-token', 'event-command-token', 'event-output-token']) assert.equal(match(token), 1, token)
   for (const token of ['private-check-token', 'private-event-token', 'private-thinking-token', 'private-chat-token']) assert.equal(match(token), 0, token)
+})
+
+test('archive list hides collab sessions by default and restores them when configured off', () => {
+  assert.equal(ui.readArchiveCollabHidden(), true)
+  for (const title of ['同砚·审查：调查会话加载', '同砚·开发：修复', '审查：方案', '审查: 方案']) assert.equal(ui.isCollabArchivedTitle(title), true, title)
+  for (const title of ['我的开发对话', '修复登录', '审查员会议']) assert.equal(ui.isCollabArchivedTitle(title), false, title)
+  const row = title => {
+    const attrs = new Map()
+    const link = { getAttribute(name) { return name === 'title' ? title : null }, textContent: title }
+    return {
+      querySelector(selector) { return selector === '.dsham_settingsTitleLink' ? link : null },
+      getAttribute(name) { return attrs.get(name) ?? null },
+      setAttribute(name, value) { attrs.set(name, String(value)) },
+      removeAttribute(name) { attrs.delete(name) },
+    }
+  }
+  const collabRow = row('同砚·审查：调查会话加载')
+  const devRow = row('我的开发对话')
+  const group = rows => {
+    const attrs = new Map()
+    return {
+      rows,
+      querySelectorAll(selector) { return selector === '.dsham_settingsRow' ? this.rows : [] },
+      getAttribute(name) { return attrs.get(name) ?? null },
+      setAttribute(name, value) { attrs.set(name, String(value)) },
+      removeAttribute(name) { attrs.delete(name) },
+    }
+  }
+  const onlyCollab = group([collabRow])
+  const mixed = group([collabRow, devRow])
+  const root = { querySelectorAll(selector) {
+    if (selector === '.dsham_settings .dsham_settingsRow') return [collabRow, devRow]
+    if (selector === '.dsham_settings .dsham_settingsGroup') return [onlyCollab, mixed]
+    return []
+  } }
+  ui.applyArchiveCollabFilter(root, true)
+  assert.equal(collabRow.getAttribute('data-session-collab-hidden'), 'true')
+  assert.equal(devRow.getAttribute('data-session-collab-hidden'), null)
+  assert.equal(onlyCollab.getAttribute('data-session-collab-group-hidden'), 'true')
+  assert.equal(mixed.getAttribute('data-session-collab-group-hidden'), null)
+  ui.applyArchiveCollabFilter(root, false)
+  assert.equal(collabRow.getAttribute('data-session-collab-hidden'), null)
+  assert.equal(devRow.getAttribute('data-session-collab-hidden'), null)
+  assert.equal(onlyCollab.getAttribute('data-session-collab-group-hidden'), null)
+  assert.doesNotThrow(() => ui.syncArchiveCollabVisibility(false))
 })

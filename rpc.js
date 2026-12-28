@@ -31,7 +31,7 @@ function settingsPatch(patch) {
   fields(patch, [
     'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
-    'autoArchiveEnabled', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
+    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
   ])
   check(Object.keys(patch).length, '请提供需要更新的设置。')
@@ -39,7 +39,7 @@ function settingsPatch(patch) {
     if (key === 'reviewPreset') check(typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 64, '审查预设须为宿主预设 ID。')
     else if (key === 'schedulingPolicy') check(value === 'target-session', '调度策略固定为 target-session。')
     else if (key === 'defaultView') check(value === 'relationships' || value === 'tasks', '默认视图需为 relationships 或 tasks。')
-    else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'reviewFullAccess', 'reviewSubagents'].includes(key)) {
+    else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents'].includes(key)) {
       check(typeof value === 'boolean', `${key} 需要布尔值。`)
     } else if (['archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays'].includes(key)) {
       check(Number.isSafeInteger(value) && value >= 0, `${key} 应为非负安全整数。`)
