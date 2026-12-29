@@ -67,13 +67,26 @@ test('restart marks possibly delivered tasks unknown and preserves queued work',
   const file = path.join(await withTemp(t), 'tasks.json')
   const store = new TaskStore(file)
   await store.init()
-  const active = (await store.create(task())).task
+  const active = (await store.create(task({
+    deliveryMessageId: 'original-delivery-message',
+    restartContinuationAttempts: 2,
+    restartContinuationAt: '2026-12-29T01:00:00.000Z',
+  }))).task
   const queued = (await store.create(task({ task: 'queued task' }))).task
   await store.update(active.id, { status: 'dispatched' })
 
   const recovered = new TaskStore(file)
   const state = await recovered.init()
-  assert.equal(state.tasks.find((row) => row.id === active.id).status, 'delivery-unknown')
+  const recoveredTask = state.tasks.find((row) => row.id === active.id)
+  assert.equal(recoveredTask.status, 'delivery-unknown')
+  assert.equal(recoveredTask.deliveryMessageId, 'original-delivery-message')
+  assert.equal(recoveredTask.restartContinuationAttempts, 2)
+  assert.equal(recoveredTask.restartContinuationAt, '2026-12-29T01:00:00.000Z')
+  const lifecycle = (await recovered.replayTaskEvents({ taskId: active.id })).events.at(-1)
+  assert.deepEqual(await recovered.latestTaskEvent(active.id), lifecycle)
+  assert.equal(lifecycle.type, 'task.delivery-unknown')
+  assert.equal(lifecycle.data.fromStatus, 'dispatched')
+  assert.equal(lifecycle.data.reason, 'startup-recovery')
   assert.equal(state.tasks.find((row) => row.id === queued.id).status, 'queued')
 })
 

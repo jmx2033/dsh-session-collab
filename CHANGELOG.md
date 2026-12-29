@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.7.2] - 2026-12-29
+
+- **重启后未回传会话自动续接**：DSH 异常退出后，对 `store.init` 标记为 `startup-recovery` 的 `delivery-unknown` 任务（保留原 `deliveryMessageId`），若目标会话仍可安全访问且任务未被停止，自动向原目标发送“继续剩余工作并调用 `collab_finish`”的续跑消息；**不重发原任务 prompt**，不绕过权限/工作区策略/预算。
+- 续跑带证据校验与保护：只处理有 startup-recovery 生命周期证据、合法访问模式、无停止请求、无 pending 续跑消息的任务；写任务目标已归档、目标仍在运行、目标不可用或状态无法确认时保持 `delivery-unknown`；最多 **3 次**，持久化 `restartContinuationAttempts` / `restartContinuationAt`，每次写「重启后续跑」事件，投递失败/状态不明不伪造成功。
+- 保留旧任务（缺少启动恢复证据）的 legacy 只读自动重排逻辑，不与新续跑重复。
+- 回归：`npm test` **458/458**（0 失败/跳过），真实 React 19 UI 验收 **145/145**，0.3 宿主 RPC 合同通过。
+
 ## [1.7.1] - 2026-12-29
 
 - **按工作区策略**：新增 `workspacePolicies`（按 workspaceId 覆盖 `enabled` / `proactivity` / `maxAutoCollabPerTask`，字段缺省继承全局）。解析优先级：精确 workspaceId → 当前会话所属 workspace → cwd 匹配 → 全局继承；未知工作区不推断为启用。`enabled:false` 或 `manual` 只拦截隐式自动派发，`exec.explicit=true` 的宿主显式请求仍可用且不计入预算。系统提示与运行时预算共用同一解析结果，`autonomyBudget` / 错误 / 日志带 `workspaceId` 与 `policySource`。

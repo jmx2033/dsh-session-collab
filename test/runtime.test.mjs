@@ -543,7 +543,7 @@ test('legacy concurrency accessors stay callable under target-session scheduling
   assert.equal(await service.getTask('missing-task'), undefined)
 })
 
-test('request id remains idempotent after restart and write delivery-unknown blocks only its target', async t => {
+test('request id remains idempotent after write continuation and the active task blocks only its target', async t => {
   const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
   await service.ready
   const args = { ...delegateArgs(repo, 'same work', 'stable-key'), accessMode: 'write', writeScopes: ['src'] }
@@ -560,8 +560,9 @@ test('request id remains idempotent after restart and write delivery-unknown blo
   const retry = await restarted.tools.delegate(args, requesterExec)
   assert.equal(first.taskId, retry.taskId)
   assert.equal(retry.duplicateRequest, true)
-  assert.equal(retry.status, 'delivery-unknown')
-  assert.equal(messages.get('session-worker').length, 1)
+  assert.equal(retry.status, 'dispatched')
+  assert.equal(retry.duplicateRequest, true)
+  assert.equal(messages.get('session-worker').length, 2)
 
   const sameTarget = await restarted.tools.delegate(delegateArgs(repo, 'same target waits'), requesterExec)
   const otherTarget = await restarted.tools.delegate({
@@ -570,7 +571,7 @@ test('request id remains idempotent after restart and write delivery-unknown blo
   }, requesterExec)
   assert.equal(sameTarget.status, 'queued')
   assert.equal(otherTarget.status, 'dispatched')
-  assert.equal(messages.get('session-worker').length, 1)
+  assert.equal(messages.get('session-worker').length, 2)
   assert.equal(messages.get('session-independent-after-restart').length, 1)
 })
 
@@ -594,11 +595,44 @@ test('restart does not auto-requeue a spawn read-only delivery-unknown task', as
   assert.equal(messages.get('session-worker')?.length || 0, before)
 })
 
-test('restart auto-requeues a read-only delivery-unknown task and redelivers it once', async t => {
+test('restart continues a startup-recovered delivery without resending the original task prompt', async t => {
   const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
   await service.ready
   const first = await service.tools.delegate(delegateArgs(repo, 'read only interrupted work'), requesterExec)
   assert.equal(first.status, 'dispatched')
+  const originalMessage = messages.get('session-worker')[0]
+  await service.dispose()
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  await restarted.ready
+  const restartedRealInstaller = restarted.getWriteSafetyInstaller()
+  restarted.setWriteSafetyInstaller(Object.assign(async () => { await restartedRealInstaller?.() }, {
+    ensureAgent: writeSafetyInstaller.ensureAgent,
+  }))
+  t.after(() => restarted.dispose())
+  const task = await restarted.getTask(first.taskId)
+  const continuation = messages.get('session-worker')[1]
+  assert.equal(task.status, 'dispatched')
+  assert.equal(task.restartContinuationAttempts, 1)
+  assert.ok(task.restartContinuationAt)
+  assert.equal(task.deliveryError, undefined)
+  assert.ok(continuation)
+  assert.notEqual(continuation.id, originalMessage.id)
+  assert.equal(task.deliveryMessageId, continuation.id)
+  const continuationText = continuation.content[0].text
+  assert.match(continuationText, /上一轮未完成回传/)
+  assert.match(continuationText, /继续剩余工作并立即调用 collab_finish/)
+  assert.match(continuationText, /不要重复已完成步骤/)
+  assert.equal(continuationText.includes(originalMessage.content[0].text), false)
+  assert.equal(messages.get('session-worker').length, 2)
+  assert.ok(task.events.some(event => event.type === 'continuation' && /1\/3/.test(event.text)))
+})
+
+test('legacy read-only delivery-unknown without startup evidence still auto-requeues', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile, writeSafetyInstaller } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'legacy uncertain work'), requesterExec)
+  const originalMessage = messages.get('session-worker')[0]
+  await service.store.update(first.taskId, { status: 'delivery-unknown', deliveryError: 'manual uncertainty' })
   await service.dispose()
   const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
   await restarted.ready
@@ -615,8 +649,103 @@ test('restart auto-requeues a read-only delivery-unknown task and redelivers it 
   }
   assert.equal(task.status, 'dispatched')
   assert.ok(task.autoRecoveredAt)
-  assert.equal(task.deliveryError, undefined)
   assert.equal(messages.get('session-worker').length, 2)
+  assert.equal(messages.get('session-worker')[1].content[0].text, originalMessage.content[0].text)
+  assert.equal(task.restartContinuationAttempts, undefined)
+})
+
+test('restart continuation stops after three successful restart deliveries', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'continue only unfinished work'), requesterExec)
+  let current = service
+  t.after(async () => current?.dispose())
+
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    await current.dispose()
+    current = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+    await current.ready
+    const task = await current.getTask(first.taskId)
+    assert.equal(task.restartContinuationAttempts, Math.min(attempt, 3))
+    if (attempt <= 3) {
+      assert.equal(task.status, 'dispatched')
+      assert.equal(messages.get('session-worker').length, attempt + 1)
+    } else {
+      assert.equal(task.status, 'delivery-unknown')
+      assert.equal(messages.get('session-worker').length, 4)
+      assert.ok(task.events.some(event => event.type === 'continuation' && /最多 3 次/.test(event.text)))
+    }
+  }
+})
+
+test('failed restart continuation stays delivery-unknown and does not repeat an ambiguous message', async t => {
+  const { service, messages, repo, requesterExec, ctx, stateFile, live } = await setup(t, 1)
+  await service.ready
+  const first = await service.tools.delegate(delegateArgs(repo, 'retain work after uncertain continuation'), requesterExec)
+  const originalMessageId = messages.get('session-worker')[0].id
+  await service.dispose()
+  live.set('session-worker', {
+    id: 'session-worker', status: 'idle',
+    ctx: { tools: { guard() { return () => {} } } },
+    followup() { throw new Error('simulated continuation delivery failure') },
+  })
+  const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  t.after(() => restarted.dispose())
+  await restarted.ready
+  let task = await restarted.getTask(first.taskId)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.restartContinuationAttempts, 1)
+  assert.equal(task.deliveryMessageId, originalMessageId)
+  assert.ok(task.restartContinuationPendingMessageId)
+  assert.deepEqual(task.deliveryError, {
+    code: 'restart-continuation-delivery-unknown',
+    message: 'simulated continuation delivery failure',
+  })
+  assert.equal(messages.get('session-worker').length, 1)
+
+  await restarted.dispose()
+  const retried = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+  t.after(() => retried.dispose())
+  await retried.ready
+  task = await retried.getTask(first.taskId)
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.restartContinuationAttempts, 1)
+  assert.equal(messages.get('session-worker').length, 1)
+  assert.ok(task.events.some(event => event.title === '重启后续跑待核实'))
+})
+
+test('restart continuation skips archived, missing, running, and non-startup-recovered targets', async t => {
+  const scenarios = ['archived write target', 'missing target', 'running target', 'non-startup evidence']
+  for (const scenario of scenarios) {
+    await t.test(scenario, async t => {
+      const { service, messages, repo, requesterExec, ctx, stateFile, query, live, archivedSessionIds } = await setup(t, 1)
+      await service.ready
+      const first = await service.tools.delegate({
+        ...delegateArgs(repo, scenario),
+        accessMode: 'write', writeScopes: ['runtime.js'],
+      }, requesterExec)
+      assert.equal(first.status, 'dispatched')
+      if (scenario === 'archived write target') archivedSessionIds.push('session-worker')
+      if (scenario === 'missing target') query.readSession = async () => ({ session: { id: 'session-missing' }, events: [] })
+      if (scenario === 'non-startup evidence') {
+        await service.store.update(first.taskId, { status: 'delivery-unknown', deliveryError: 'manual uncertainty' })
+      }
+      await service.dispose()
+      if (scenario === 'running target') {
+        live.set('session-worker', {
+          id: 'session-worker', status: 'running',
+          followup(message) { messages.get('session-worker').push(message) },
+        })
+      }
+      const restarted = apply(ctx, { stateFile, reviewSettings: { maxConcurrent: 1 } })
+      t.after(() => restarted.dispose())
+      await restarted.ready
+      const task = await restarted.getTask(first.taskId)
+      assert.equal(task.status, 'delivery-unknown')
+      assert.equal(task.restartContinuationAttempts, undefined)
+      assert.equal(messages.get('session-worker').length, 1)
+    })
+  }
 })
 
 test('acquireAgent resumes through sessionController.resolveAgent so preset tools are composed', async t => {

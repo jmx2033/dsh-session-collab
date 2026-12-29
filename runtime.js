@@ -238,6 +238,7 @@ export function createCollaborationService(ctx, config = {}) {
   const autoFinishingIds = new Set()
   const autoContinuationCounts = new Map()
   const MAX_AUTO_CONTINUATIONS = 3
+  const MAX_RESTART_CONTINUATIONS = 3
   const DISPOSE_DRAIN_TIMEOUT_MS = Number.isSafeInteger(config.disposeDrainTimeoutMs)
     ? Math.min(30_000, Math.max(1, config.disposeDrainTimeoutMs))
     : 2000
@@ -636,9 +637,20 @@ export function createCollaborationService(ctx, config = {}) {
     if (!registry || !Array.isArray(registry.archivedSessionIds)) return false
     const archived = new Set(registry.archivedSessionIds)
     const tasks = await store.list()
+    let retryAfterWriteSafety = false
     for (const task of tasks) {
       if (disposed) return false
       if (!task || typeof task.id !== 'string') continue
+      const latestEvent = task.status === 'delivery-unknown' && typeof task.deliveryMessageId === 'string' && task.deliveryMessageId
+        ? await store.latestTaskEvent(task.id)
+        : undefined
+      const startupRecoveredDelivery = latestEvent?.type === 'task.delivery-unknown'
+        && latestEvent.data?.reason === 'startup-recovery'
+        && ['dispatched', 'dispatching'].includes(latestEvent.data?.fromStatus)
+      if (startupRecoveredDelivery) {
+        if (!await continueStartupRecoveredTask(task)) retryAfterWriteSafety = true
+        continue
+      }
       const completeReviewRoute = hasCompleteReviewRoute(task.review)
       const readOnlyUnknown = task.status === 'delivery-unknown' && task.autoRecoverable !== false
         && task.origin !== 'spawn'
@@ -689,10 +701,210 @@ export function createCollaborationService(ctx, config = {}) {
         ctx.logger?.warn?.(`session-collab: could not auto-requeue task ${task.id}: ${error?.message || error}`)
       }
     }
-    return true
+    return !retryAfterWriteSafety
   }
 
   let recoveryDone = false
+  async function recordRestartContinuationEvent(task, title, description, attempt, deliveryError) {
+    try {
+      return await store.update(task.id, current => {
+        if (disposed || current.status !== 'delivery-unknown') return undefined
+        const event = {
+          id: randomUUID(),
+          at: new Date().toISOString(),
+          type: 'continuation',
+          title,
+          text: description,
+          sessionId: task.targetSessionId,
+          ...(Number.isSafeInteger(attempt) ? { attempt } : {}),
+        }
+        return {
+          ...(deliveryError !== undefined ? { deliveryError } : {}),
+          events: [...(Array.isArray(current.events) ? current.events : []), event].slice(-200),
+        }
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: could not record restart continuation for ${task.id}: ${error?.message || error}`)
+      return undefined
+    }
+  }
+
+  async function continueStartupRecoveredTask(task) {
+    let deferred = false
+    try {
+      await withTargetSessionLease(task.targetSessionId, async () => {
+        if (disposed) return
+        const previousAttempts = Number.isSafeInteger(task.restartContinuationAttempts) && task.restartContinuationAttempts >= 0
+          ? task.restartContinuationAttempts
+          : 0
+        const note = (title, description, attempt = previousAttempts, deliveryError) =>
+          recordRestartContinuationEvent(task, title, description, attempt, deliveryError)
+        if (task.stopRequestedAt || task.autoResume === false || task.autoRecoverable === false || requiresManualAutoResume(task)) {
+          await note('重启后续跑跳过', '任务要求人工处理或已有停止请求；保持交接待核实状态。')
+          return
+        }
+        if (!['read', 'write'].includes(task.accessMode)) {
+          await note('重启后续跑跳过', '旧任务缺少明确访问模式；保持人工恢复策略。')
+          return
+        }
+        if (task.accessMode === 'write' && typeof writeSafetyInstaller?.ensureAgent !== 'function') {
+          deferred = true
+          ctx.logger?.info?.(`session-collab: restart continuation for write task ${task.id} waits for the write-safety installer`)
+          return
+        }
+        if (task.restartContinuationPendingMessageId) {
+          await note('重启后续跑待核实', '上一条续跑消息的投递状态无法确认；为避免重复投递，本次不再自动续跑。')
+          return
+        }
+        if (previousAttempts >= MAX_RESTART_CONTINUATIONS) {
+          await note('重启后续跑停止', `已达到最多 ${MAX_RESTART_CONTINUATIONS} 次重启后续跑，保持交接待核实状态。`)
+          return
+        }
+        const registry = getService('workspaceRegistry')
+        if (!Array.isArray(registry?.archivedSessionIds)) {
+          await note('重启后续跑跳过', '目标会话归档状态不可用；保持交接待核实状态。')
+          return
+        }
+        if (registry.archivedSessionIds.includes(task.targetSessionId)) {
+          await note('重启后续跑跳过', `目标会话已归档；${task.accessMode === 'write' ? '写任务不自动恢复或续跑' : '不自动恢复或重投原任务'}。`)
+          return
+        }
+        let activeAgent
+        try { activeAgent = getAgents()?.get?.(task.targetSessionId) } catch {}
+        if (activeAgent?.status === 'running') {
+          await note('重启后续跑跳过', '目标会话仍在运行；保持交接待核实状态以避免重复投递。')
+          return
+        }
+        const query = getQuery()
+        if (typeof query?.readSession !== 'function') {
+          await note('重启后续跑跳过', '无法通过单会话查询确认目标会话存在。')
+          return
+        }
+        let snapshot
+        try {
+          snapshot = await query.readSession(task.targetSessionId)
+        } catch (error) {
+          const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000)
+          await note('重启后续跑目标不可用', `无法确认目标会话：${message}`, previousAttempts, {
+            code: 'restart-continuation-target-unavailable', message,
+          })
+          return
+        }
+        if (snapshot?.session?.id !== task.targetSessionId) {
+          await note('重启后续跑目标不可用', '单会话查询未返回匹配的目标会话；保持交接待核实状态。', previousAttempts, {
+            code: 'restart-continuation-target-missing', message: 'target session header is missing or mismatched',
+          })
+          return
+        }
+        let target
+        try {
+          target = await acquireAgent(task.targetSessionId, task.requesterId)
+          let latestAgent
+          try { latestAgent = getAgents()?.get?.(task.targetSessionId) } catch {}
+          if (target?.status === 'running' || latestAgent?.status === 'running') {
+            await note('重启后续跑跳过', '目标会话已恢复为运行状态；保持交接待核实状态以避免重复投递。')
+            return
+          }
+          if (task.accessMode === 'write') {
+            if (typeof writeSafetyInstaller?.ensureAgent !== 'function') throw new Error('write safety guard installer is unavailable')
+            await writeSafetyInstaller.ensureAgent(target)
+          }
+        } catch (error) {
+          const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000)
+          await note('重启后续跑目标不可用', `目标会话无法安全获取：${message}`, previousAttempts, {
+            code: 'restart-continuation-target-unavailable', message,
+          })
+          return
+        }
+        const latestRegistry = getService('workspaceRegistry')
+        if (!Array.isArray(latestRegistry?.archivedSessionIds)) {
+          await note('重启后续跑跳过', '投递前无法重新确认目标会话归档状态；保持交接待核实状态。')
+          return
+        }
+        if (latestRegistry.archivedSessionIds.includes(task.targetSessionId)) {
+          await note('重启后续跑跳过', '目标会话在准备投递期间进入归档状态；保持交接待核实状态。')
+          return
+        }
+        const message = makeUserMessage(
+          `[DSH 协作任务续跑 ${task.id}]\n上一轮未完成回传，请保留进度继续剩余工作并立即调用 collab_finish；不要重复已完成步骤。`,
+          task.requesterId,
+        )
+        let attempt
+        let reserved
+        try {
+          reserved = await store.update(task.id, current => {
+            if (disposed || current.status !== 'delivery-unknown' || current.stopRequestedAt
+              || current.deliveryMessageId !== task.deliveryMessageId || current.restartContinuationPendingMessageId) return undefined
+            const count = Number.isSafeInteger(current.restartContinuationAttempts) && current.restartContinuationAttempts >= 0
+              ? current.restartContinuationAttempts
+              : 0
+            if (count >= MAX_RESTART_CONTINUATIONS) return undefined
+            attempt = count + 1
+            const at = new Date().toISOString()
+            const event = {
+              id: randomUUID(), at, type: 'continuation', title: '重启后续跑',
+              text: `正在投递第 ${attempt}/${MAX_RESTART_CONTINUATIONS} 次重启后续跑。`,
+              sessionId: task.targetSessionId, attempt,
+            }
+            return {
+              restartContinuationAttempts: attempt,
+              restartContinuationAt: at,
+              restartContinuationPendingMessageId: message.id,
+              events: [...(Array.isArray(current.events) ? current.events : []), event].slice(-200),
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`session-collab: could not reserve restart continuation for ${task.id}: ${error?.message || error}`)
+          return
+        }
+        if (reserved?.status !== 'delivery-unknown' || reserved.restartContinuationPendingMessageId !== message.id) {
+          if (reserved?.status === 'delivery-unknown' && reserved.restartContinuationAttempts >= MAX_RESTART_CONTINUATIONS) {
+            await note('重启后续跑停止', `已达到最多 ${MAX_RESTART_CONTINUATIONS} 次重启后续跑，保持交接待核实状态。`)
+          }
+          return
+        }
+        let delivered = false
+        try {
+          await target.followup(message)
+          delivered = true
+          const result = await store.transition(task.id, ['delivery-unknown'], current =>
+            disposed || current.stopRequestedAt || current.restartContinuationPendingMessageId !== message.id ? undefined : ({
+              status: 'dispatched',
+              dispatchedAt: new Date().toISOString(),
+              deliveryMessageId: message.id,
+              deliveryError: undefined,
+              failureStage: undefined,
+              restartContinuationPendingMessageId: undefined,
+              events: [...(Array.isArray(current.events) ? current.events : []), {
+                id: randomUUID(), at: new Date().toISOString(), type: 'continuation', title: '重启后续跑',
+                text: `第 ${attempt}/${MAX_RESTART_CONTINUATIONS} 次续跑消息已投递。`,
+                sessionId: task.targetSessionId, attempt,
+              }].slice(-200),
+            }))
+          if (result?.changed) ctx.logger?.info?.(`session-collab: restart continuation ${attempt}/${MAX_RESTART_CONTINUATIONS} delivered for ${task.id}`)
+          else if (!disposed) {
+            await note('重启后续跑状态待核实', `第 ${attempt}/${MAX_RESTART_CONTINUATIONS} 次续跑消息已发送，但任务状态未能确认。`, attempt, {
+              code: 'restart-continuation-state-unknown', message: 'continuation message was sent but task state did not transition',
+            })
+          }
+        } catch (error) {
+          const messageText = (error instanceof Error ? error.message : String(error)).slice(0, 2000)
+          await note(
+            delivered ? '重启后续跑状态待核实' : '重启后续跑投递失败',
+            `第 ${attempt}/${MAX_RESTART_CONTINUATIONS} 次续跑${delivered ? '消息已发送但状态未能确认' : '投递未能确认'}：${messageText}`,
+            attempt,
+            { code: 'restart-continuation-delivery-unknown', message: messageText },
+          )
+          ctx.logger?.warn?.(`session-collab: restart continuation failed for ${task.id}: ${messageText}`)
+        }
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: could not continue startup-recovered task ${task.id}: ${error?.message || error}`)
+      await recordRestartContinuationEvent(task, '重启后续跑失败', `无法取得目标会话租约：${error?.message || error}`, task.restartContinuationAttempts)
+    }
+    return !deferred
+  }
+
   async function refreshReadOnlyRoots() {
     if (typeof readOnlyRootsProvider !== 'function') return readOnlyRootsSnapshot
     try {
@@ -1782,6 +1994,13 @@ export function createCollaborationService(ctx, config = {}) {
         throw new TypeError('write safety installer must be a disposer with ensureAgent(agent)')
       }
       writeSafetyInstaller = value
+      if (value && !recoveryDone && !disposed) {
+        void startInFlight(async () => {
+          if (disposed || recoveryDone) return
+          recoveryDone = await recoverInterruptedTasks()
+          if (!disposed && recoveryDone) await pump()
+        }, 'startup recovery after write-safety installation')
+      }
     },
     setArchiveLifecycleListener(value = {}) {
       if (!value || typeof value !== 'object' || Array.isArray(value)

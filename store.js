@@ -333,6 +333,18 @@ export class TaskStore {
     })
   }
 
+  async latestTaskEvent(taskId) {
+    if (typeof taskId !== 'string' || !taskId.trim()) throw new TypeError('taskId must be non-empty text')
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      const events = Array.isArray(this.#state.taskEvents) ? this.#state.taskEvents : []
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (events[index].taskId === taskId) return clone(events[index])
+      }
+      return undefined
+    })
+  }
+
   async replayTaskEvents(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) {
       throw new TypeError('task event replay options must be an object')
