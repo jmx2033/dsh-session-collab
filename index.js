@@ -63,6 +63,7 @@ export function apply(ctx, config = {}) {
   const service = createCollaborationService(ctx, config)
   let collabProactivity = normalizeProactivity(config?.reviewSettings?.collabProactivity)
   let maxAutoCollabPerTask = normalizeAutoCollabLimit(config?.reviewSettings?.maxAutoCollabPerTask)
+  service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
   let injectedQuery
   let backfillTimer
   let disposed = false
@@ -105,12 +106,14 @@ export function apply(ctx, config = {}) {
   void loadSettings(config).then(settings => {
     collabProactivity = normalizeProactivity(settings.collabProactivity)
     maxAutoCollabPerTask = normalizeAutoCollabLimit(settings.maxAutoCollabPerTask)
+    service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
   }).catch(error => ctx.logger?.warn?.('session-collab proactivity settings load failed: ' + (error?.message || error)))
   const updateReviewSettings = reviews.updateSettings
   reviews.updateSettings = async (patch) => {
     const result = await updateReviewSettings(patch)
     collabProactivity = normalizeProactivity(result?.settings?.collabProactivity)
     maxAutoCollabPerTask = normalizeAutoCollabLimit(result?.settings?.maxAutoCollabPerTask)
+    service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
     await service.refreshReadOnlyRoots?.()
     try {
       await archiver.settingsChanged()
@@ -199,10 +202,11 @@ export function apply(ctx, config = {}) {
   service.dispose = async () => {
     disposed = true
     clearBackfillTimer()
+    const runtimeDisposal = disposeRuntime()
     await service.ready.catch(() => {})
     clearBackfillTimer()
     await archiver.stop().catch(error => ctx.logger?.warn?.('session-collab archive stop failed: ' + (error?.message || error)))
-    await disposeRuntime()
+    await runtimeDisposal
   }
   ctx.effect?.(() => () => {
     disposed = true
@@ -232,7 +236,7 @@ export function apply(ctx, config = {}) {
   register(ctx, service, {
     name: 'collab_delegate',
     description:
-      '把开发任务交给指定的另一个 DSH 会话。用户明确指定目标时优先交给该会话；否则可参考 collab_status 自主复用合适的原审查者或选择其他会话，无需询问用户。修复后的复审可继续委派同一审查者，但历史上存在审查者不代表必须复用。任务文字写清选择该目标的理由和验收标准；完成后自动回传摘要并尝试唤醒来源会话。调度固定 target-session：同一目标会话串行，不同目标会话并行（即使同仓库或目录/权限范围重叠）。可选 roleTag 仅作展示/对账标签（如 jingwei:architect），不改变权限、标题、预设、模型或目标提示词。',
+      '把开发任务交给指定的另一个 DSH 会话。用户明确指定目标时优先交给该会话；否则可参考 collab_status 自主复用合适的原审查者或选择其他会话，无需询问用户。修复后的复审可继续委派同一审查者，但历史上存在审查者不代表必须复用。任务文字写清选择该目标的理由和验收标准；完成后自动回传摘要并尝试唤醒来源会话。调度固定 target-session：同一目标会话串行，不同目标会话并行（即使同仓库或目录/权限范围重叠）。自动派发预算按来源会话+当前 turn/root request 强制执行；主人明确触发仅以宿主 exec.explicit=true 标记豁免，模型不得用 userRequested 自报绕过。可选 roleTag 仅作展示/对账标签（如 jingwei:architect），不改变权限、标题、预设、模型或目标提示词。',
     parameters: {
       type: 'object',
       properties: {
@@ -255,7 +259,7 @@ export function apply(ctx, config = {}) {
 
   register(ctx, service, {
     name: 'collab_status',
-    description: '查看本会话作为发起方或协作者参与的任务、审查者状态、按目标会话计算的队列位置、结果和投递错误；发起或安排复审前可先检查这些信息来选择复用既有审查者或新建审查。',
+    description: '查看本会话作为发起方或协作者参与的任务、审查者状态、按目标会话计算的队列位置、结果和投递错误，以及当前自动协作预算的 used/limit/blocked；发起或安排复审前可先检查这些信息来选择复用既有审查者或新建审查。',
     parameters: {
       type: 'object',
       properties: { taskId: { type: 'string', description: '可选，只查看一条任务。' } },
@@ -373,7 +377,7 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_spawn',
-    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法相对 writeScopes。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认（内置角色可在 roleModelRoutes 按角色分别配置 provider/model/effort/候选，自定义角色用自己的 modelRoute）> 同砚默认审查供应商/模型（若已配置）> 宿主默认；只在同角色候选内回退，全部不可用则报错。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法 writeScopes。自动派发预算按来源会话+当前 turn/root request 强制执行；主人明确触发仅以宿主 exec.explicit=true 标记豁免，模型不得用 userRequested 自报绕过。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认（内置角色可在 roleModelRoutes 按角色分别配置 provider/model/effort/候选，自定义角色用自己的 modelRoute）> 同砚默认审查供应商/模型（若已配置）> 宿主默认；只在同角色候选内回退，全部不可用则报错。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
     parameters: {
       type: 'object',
       properties: {
@@ -403,7 +407,7 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_review',
-    description: '是否主动使用由同砚热情度档位决定；新建独立审查会话（使用同砚设置的审查预设，默认 dsh-stack，宿主缺失时退化 standard），默认与被审来源会话使用同一实际工作区。先参考 collab_status 查看现有审查关系：用户明确指定已有目标时优先用 collab_delegate；否则可按任务和上下文选择复用原审查者或新建本审查。仅有历史审查不强制复用；在任务文字中说明新建理由、范围、自测证据和验收标准。任务交给审查者后即视为来源已授权；被分配的审查者应按 scope 和验收直接执行，不询问 TODO 板规划或开始许可。审查者以 collab_progress 记录实际发现和检查，再用 collab_finish 提交结论；结果自动回传并尝试唤醒来源会话。被分配的审查者不得再递归创建审查者。模型沿用同砚设置；maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务拒绝 write/edit，其余工具（read/read_image、grep/glob、shell/脚本/PTC、技能、MCP/Godot 等）全部放行；写任务按 writeScopes 校验 write/edit；shell/PTC 须自行保证不越权修改业务文件并控制输出规模；无法执行的验证如实列入未决项。',
+    description: '是否主动使用由同砚热情度档位决定；新建独立审查会话（使用同砚设置的审查预设，默认 dsh-stack，宿主缺失时退化 standard），默认与被审来源会话使用同一实际工作区。先参考 collab_status 查看现有审查关系：用户明确指定已有目标时优先用 collab_delegate；否则可按任务和上下文选择复用原审查者或新建本审查。自动派发预算按来源会话+当前 turn/root request 强制执行；主人明确触发仅以宿主 exec.explicit=true 标记豁免，模型不得用 userRequested 自报绕过。仅有历史审查不强制复用；在任务文字中说明新建理由、范围、自测证据和验收标准。任务交给审查者后即视为来源已授权；被分配的审查者应按 scope 和验收直接执行，不询问 TODO 板规划或开始许可。审查者以 collab_progress 记录实际发现和检查，再用 collab_finish 提交结论；结果自动回传并尝试唤醒来源会话。被分配的审查者不得再递归创建审查者。模型沿用同砚设置；maxConcurrent 仅为兼容保留；archiveConcurrency 控制自动归档worker 数量。活动任务的执行受主会话守卫限制：只读任务拒绝 write/edit，其余工具（read/read_image、grep/glob、shell/脚本/PTC、技能、MCP/Godot 等）全部放行；写任务按 writeScopes 校验 write/edit；shell/PTC 须自行保证不越权修改业务文件并控制输出规模；无法执行的验证如实列入未决项。',
     parameters: {
       type: 'object',
       properties: {

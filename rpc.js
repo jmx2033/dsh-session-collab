@@ -336,6 +336,8 @@ const SNAPSHOT_TASK_TEXT_LIMITS = {
   completedAt: 64,
   cancelledAt: 64,
   recoveredAt: 64,
+  stopRequestedAt: 64,
+  stoppedAt: 64,
   notificationMessageId: 256,
   notificationTarget: 256,
   notificationConsumedAt: 64,
@@ -462,7 +464,18 @@ function projectTask(task, state, settings = {}) {
   projected.accessMode = access.accessMode
   projected.writeScopes = projectedStrings(access.writeScopes, 1024, state, 50) ?? []
   const key = relationshipKey(task)
-  const classification = classifyTask(task, settings)
+  if (task.deliveryError && typeof task.deliveryError === 'object' && !Array.isArray(task.deliveryError)) {
+    const failure = {}
+    for (const key of ['code', 'reasonKind', 'message', 'deliveryMessageId']) {
+      const value = clippedText(task.deliveryError[key], key === 'message' ? 2048 : 256, state)
+      if (value !== undefined) failure[key] = value
+    }
+    if (Number.isSafeInteger(task.deliveryError.turn)) failure.turn = task.deliveryError.turn
+    if (Object.keys(failure).length) projected.deliveryError = failure
+  }
+  const classification = task.status === 'stopped'
+    ? { isHistory: settings.moveCancelledToHistory !== false, needsAttention: false }
+    : classifyTask(task, settings)
   projected.relationshipKey = key
   projected.isPinned = Array.isArray(settings.pinnedCollaborations) && settings.pinnedCollaborations.includes(key)
   projected.isHistory = classification.isHistory
@@ -544,9 +557,17 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     typeof reviews.getSnapshotSettings === 'function' ? reviews.getSnapshotSettings() : reviews.getSettings(),
   ])
   const settings = settingsPacket.settings
-  const result = { tasks: [], sessions: [], settings, stats: taskStats(candidates, settings), truncated: false, nextOffset: null, capabilities: {
+  const stats = taskStats(candidates, settings)
+  const stoppedCount = candidates.filter(task => task.status === 'stopped').length
+  if (stoppedCount) {
+    stats.current = Math.max(0, stats.current - stoppedCount)
+    stats.history += stoppedCount
+    stats.needsAttention = Math.max(0, stats.needsAttention - stoppedCount)
+  }
+  const result = { tasks: [], sessions: [], settings, stats, autonomyBudget: service.getAutonomyBudget?.({ sourceSessionId: payload.sessionId }), truncated: false, nextOffset: null, capabilities: {
     createReview: typeof reviews.create === 'function',
     taskActions: typeof service.tools.cancel === 'function' && typeof service.tools.recover === 'function',
+    stopTasks: typeof service.tools.stop === 'function',
     relationshipActions: true,
   } }
   const nextOffsetReserve = String(Number.MAX_SAFE_INTEGER).length - 'null'.length
@@ -680,7 +701,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
 }
 
 async function createSpawn(ctx, service, reviews, payload, signal) {
-  fields(payload, ['sourceSessionId', 'collabRoleId', 'task', 'acceptance', 'repoPath', 'writeScopes', 'accessMode', 'requestId', 'modelRoute'])
+  fields(payload, ['sourceSessionId', 'collabRoleId', 'task', 'acceptance', 'repoPath', 'writeScopes', 'accessMode', 'requestId', 'modelRoute', 'roleTag'])
   const id = sessionId(payload.sourceSessionId)
   check(typeof reviews?.spawn === 'function', '协作会话创建接口不可用。')
   if (payload.writeScopes !== undefined && !Array.isArray(payload.writeScopes)) throw new TypeError('writeScopes must be an array')
@@ -693,8 +714,12 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     ...(payload.writeScopes === undefined ? {} : { writeScopes: payload.writeScopes }),
     ...(payload.accessMode === undefined ? {} : { accessMode: text(payload.accessMode, 'accessMode', 16) }),
     ...(payload.requestId === undefined ? {} : { requestId: text(payload.requestId, 'requestId', 160) }),
+    ...(payload.roleTag === undefined ? {} : { roleTag: text(payload.roleTag, 'roleTag', 128) }),
   }
   try {
+    if (args.roleTag !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(args.roleTag)) {
+      throw new TypeError('roleTag must be an opaque system:id label')
+    }
     if (payload.modelRoute !== undefined) args.modelRoute = normalizeModelRoute(payload.modelRoute)
     if (['review', 'develop', 'research', 'verify', 'docs'].includes(args.collabRoleId)) {
       normalizeCollabRoleId(args.collabRoleId)
@@ -724,7 +749,7 @@ async function createSpawn(ctx, service, reviews, payload, signal) {
     && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
   signal?.throwIfAborted()
   try {
-    return await reviews.spawn(args, { agent, signal })
+    return await reviews.spawn(args, { agent, signal, explicit: true })
   } catch (error) {
     if (error?.message === 'requestId was already used for a different collaboration request') {
       throw Object.assign(new Error('此 requestId 已用于不同协作请求。'), { rpcCode: 'conflict' })
@@ -801,7 +826,7 @@ async function createReview(ctx, service, reviews, payload, signal) {
       }
       try {
         await reviews.restoreReviewTarget(targetId, async () => {
-          await service.tools.delegate(delegation, { agent, signal }, review, { deferDelivery: true })
+          await service.tools.delegate(delegation, { agent, signal, explicit: true }, review, { deferDelivery: true })
         })
       } catch (error) {
         if (error?.message === 'requestId was already used for a different task payload') {
@@ -811,7 +836,7 @@ async function createReview(ctx, service, reviews, payload, signal) {
       }
     }
     try {
-      return await service.tools.delegate(delegation, { agent, signal }, review)
+      return await service.tools.delegate(delegation, { agent, signal, explicit: true }, review)
     } catch (error) {
       if (error?.message === 'requestId was already used for a different task payload') {
         throw Object.assign(new Error('此 requestId 已用于不同任务内容。'), { rpcCode: 'conflict' })
@@ -827,7 +852,7 @@ async function createReview(ctx, service, reviews, payload, signal) {
   check(agent.id === id && header && (header.id ?? id) === id && (agent.session.id ?? id) === id
     && header.origin !== 'subagent' && !(header.delegationDepth > 0), '来源会话不匹配。', 'source-unavailable')
   signal?.throwIfAborted()
-  return reviews.create(args, { agent, signal })
+  return reviews.create(args, { agent, signal, explicit: true })
 }
 
 async function roleDefaultAccessOverrides(reviews) {
@@ -919,7 +944,7 @@ async function taskAction(service, payload, signal) {
   const taskId = text(payload.taskId, 'taskId', 256)
   const id = sessionId(payload.sourceSessionId)
   const { action, confirmedSafe } = payload
-  check(['cancel', 'retry', 'abandon'].includes(action), '不支持此任务操作。')
+  check(['cancel', 'stop', 'retry', 'abandon'].includes(action), '不支持此任务操作。')
   const task = (await service.store.list()).find(row => row.id === taskId)
   check(task && task.requesterId === id, '仅任务发起会话可操作。', 'forbidden')
   const exec = { agent: { id }, signal }
@@ -928,14 +953,29 @@ async function taskAction(service, payload, signal) {
     check(task.status === 'queued', '仅排队任务可以取消。', 'conflict')
     return service.tools.cancel({ taskId }, exec)
   }
+  if (action === 'stop') {
+    check(['queued', 'dispatched'].includes(task.status), '仅排队或进行中的任务可以停止。', 'conflict')
+    check(typeof service.tools.stop === 'function', '宿主未提供任务停止接口。', 'unsupported')
+    return service.tools.stop({ taskId }, exec)
+  }
   check(['delivery-unknown', 'failed'].includes(task.status), '任务不处于可恢复状态。', 'conflict')
   check(confirmedSafe === true, '请先核实协作者已停止处理。')
   return service.tools.recover({ taskId, action, confirmedSafe }, exec)
 }
 
 async function cleanupStaleTasks(service, payload) {
-  fields(payload, ['confirm'])
+  fields(payload, ['confirm', 'dryRun', 'candidateIds'])
+  if (payload.dryRun === true) {
+    check(payload.confirm === false, '预览清理无需确认。')
+    check(typeof service.previewStaleFailures === 'function', '清理预览接口不可用。')
+    return service.previewStaleFailures()
+  }
   check(payload.confirm === true, '请确认清理超过 24 小时的旧异常记录。')
+  if (payload.candidateIds !== undefined) {
+    check(Array.isArray(payload.candidateIds) && payload.candidateIds.every(id => typeof id === 'string' && id), 'candidateIds 格式不正确。')
+    check(typeof service.cleanupStaleFailureCandidates === 'function', '清理候选接口不可用。')
+    return service.cleanupStaleFailureCandidates(payload.candidateIds)
+  }
   return service.cleanupStaleFailures()
 }
 
@@ -986,7 +1026,10 @@ async function handleFetch(endpoint, dispatch, ready, request, logger) {
       ? String(error.stack).split('\n').slice(0, 6).map(line => line.trim()).join(' | ').slice(0, 1200)
       : ''
     if (stack) logger?.warn?.(`session-collab: RPC ${endpoint} stack ${stack}`)
-    return failure(body.rpcId, code, message, { endpoint })
+    return failure(body.rpcId, code, message, {
+      endpoint,
+      ...(error?.autonomy && typeof error.autonomy === 'object' ? { autonomy: error.autonomy } : {}),
+    })
   }
 }
 export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {

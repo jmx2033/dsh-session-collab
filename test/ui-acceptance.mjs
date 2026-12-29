@@ -117,7 +117,10 @@ async function call(channel,endpoint,payload){
    return {ok:true,value:{taskId:created.id,status:created.status,targetSessionId:created.targetSessionId,collabRoleId:created.collabRoleId,roleLabel:created.roleLabel,accessMode:created.accessMode,writeScopes:created.writeScopes,agentPresetId:created.agentPresetId}};
  }
  if(endpoint==='task/action')return {ok:true,value:{taskId:payload.taskId,status:'cancelled'}};
- if(endpoint==='task/cleanup-stale')return {ok:true,value:{removed:0,ids:[]}};
+  if(endpoint==='task/cleanup-stale'){
+    if(payload?.dryRun===true)return {ok:true,value:{dryRun:true,candidateCount:2,candidates:[{id:'sample-stale-a',status:'failed',ageMs:90000000},{id:'sample-stale-b',status:'delivery-unknown',ageMs:100000000}],skipped:{'notification:pending':1}}};
+    return {ok:true,value:{removed:2,ids:payload?.candidateIds||['sample-stale-a','sample-stale-b'],retained:0}};
+  }
  throw Error('Unexpected endpoint '+endpoint);
 }
 const slots=new Map();
@@ -430,6 +433,13 @@ try {
    await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
    await wait(`document.querySelectorAll('.ty-task').length===4`)
    await check('history contains completed cancelled and archived reports but no unfinished notification',`['product-done','product-older','product-cancelled','product-archived'].every(id=>document.querySelector('.ty-task[data-task-id="'+id+'"]'))&&!document.querySelector('.ty-task[data-task-id="product-pending"]')`)
+   await click('清理旧异常记录')
+   await wait(`document.querySelector('.ty-notice')?.innerText.includes('发现 2 条可清理记录')`)
+   await check('stale cleanup preview sends dryRun',`fixture.calls.filter(c=>c.endpoint==='task/cleanup-stale').at(-1).payload.dryRun===true`)
+   await check('stale cleanup first shows a candidate count and short IDs without deleting',`document.querySelector('.ty-notice')?.innerText.includes('sample-stale')===true`)
+   await click('确认清理预览记录')
+   await wait(`document.querySelector('.ty-notice')?.innerText.includes('已清理 2 条、保留 0 条')`)
+   await check('stale cleanup requires the second confirmation and reports removed and retained counts',`fixture.calls.filter(c=>c.endpoint==='task/cleanup-stale').at(-1).payload.confirm===true&&fixture.calls.filter(c=>c.endpoint==='task/cleanup-stale').at(-1).payload.candidateIds.length===2`)
    const fillProduct = async (selector,value) => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,${JSON.stringify(value)});el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
    await fillProduct('.ty-search','报告唯一检索')
    await wait(`document.querySelectorAll('.ty-task').length===1`)

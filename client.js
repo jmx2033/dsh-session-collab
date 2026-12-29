@@ -60,10 +60,11 @@ window.__ModuleLoader__.load({
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
+      'stop-requested': ['请求停止中', 'active'],
       'delivery-unknown': ['交接待核实', 'error'], completed: ['已完成', 'muted'],
-      cancelled: ['已取消', 'muted'], failed: ['遇到问题', 'error'],
+      cancelled: ['已取消', 'muted'], stopped: ['已停止', 'muted'], failed: ['遇到问题', 'error'],
     }
-    const ACTIVE = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'delivery-unknown'])
+    const ACTIVE = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'stop-requested', 'delivery-unknown'])
     const STALE_UNRESOLVED_MS = 24 * 60 * 60 * 1000
     const PATHS = {
       book: 'M4 5.5c4-1 7-.3 12 2.5 5-2.8 8-3.5 12-2.5v19c-4-1-7-.3-12 2.5-5-2.8-8-3.5-12-2.5z M16 8v19 M8 11l4 1.2 M20 12.2l4-1.2 M8 16l4 1.2 M20 17.2l4-1.2',
@@ -117,7 +118,7 @@ window.__ModuleLoader__.load({
       const rows = []
       if (task.createdAt) rows.push({ id: 'created', at: task.createdAt, title: '发起委托', text: task.task, sessionId: task.requesterId })
       if (task.dispatchedAt) rows.push({ id: 'dispatched', at: task.dispatchedAt, title: '已交给协作会话', sessionId: task.targetSessionId })
-      if (task.deliveryError) rows.push({ id: 'delivery-error', at: task.updatedAt, title: '交接需要核实', text: task.deliveryError })
+      if (task.deliveryError) rows.push({ id: 'delivery-error', at: task.updatedAt, title: '交接需要核实', text: typeof task.deliveryError === 'string' ? task.deliveryError : task.deliveryError.message || '' })
       if (task.recoveredAt) rows.push({ id: 'recovered', at: task.recoveredAt, title: '人工处理交接状态' })
       if (task.completedAt || task.result) rows.push({ id: 'completed', at: task.completedAt, title: '协作结果', text: task.result?.summary || '', sessionId: task.targetSessionId, changedFiles: task.result?.changedFiles, checks: task.result?.checks })
       if (task.cancelledAt) rows.push({ id: 'cancelled', at: task.cancelledAt, title: '已取消委托' })
@@ -558,7 +559,7 @@ window.__ModuleLoader__.load({
       if (staleUnresolved(task, now)) return true
       if (needsAttention(task, now)) return false
       if (typeof task.isHistory === 'boolean') return task.isHistory
-      return (task.status === 'completed' && settings.moveCompletedToHistory) || (task.status === 'cancelled' && settings.moveCancelledToHistory)
+      return (task.status === 'completed' && settings.moveCompletedToHistory) || (['cancelled', 'stopped'].includes(task.status) && settings.moveCancelledToHistory)
     }
     function relationshipsOf(tasks, allTasks = tasks) {
       const groups = new Map()
@@ -636,7 +637,13 @@ window.__ModuleLoader__.load({
           if (endpoint === 'collab/roles/save' && (typeof value.role?.id !== 'string' || !value.role.id)) throw new Error('角色保存回执不完整，请重新读取。')
           if (endpoint === 'collab/roles/delete' && typeof value.id !== 'string') throw new Error('角色删除回执不完整，请重新读取。')
         } else if (endpoint === 'task/cleanup-stale') {
-          if (!value || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string')) throw new Error('清理回执不完整，请重新读取。')
+          const preview = value?.dryRun === true
+          if (preview) {
+            if (!Number.isSafeInteger(value.candidateCount) || value.candidateCount < 0 || !Array.isArray(value.candidates)
+              || value.candidates.some(row => !row || typeof row.id !== 'string' || typeof row.status !== 'string' || !Number.isFinite(row.ageMs))
+              || !value.skipped || typeof value.skipped !== 'object' || Array.isArray(value.skipped)) throw new Error('清理预览回执不完整，请重新读取。')
+          } else if (!value || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string')
+            || (value.retained !== undefined && (!Number.isSafeInteger(value.retained) || value.retained < 0))) throw new Error('清理回执不完整，请重新读取。')
         } else if (endpoint !== 'snapshot') {
           if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
         }
@@ -781,7 +788,7 @@ window.__ModuleLoader__.load({
       const needle = query.trim().toLowerCase()
       return tasks.filter(task => {
         if (filter === 'active' && !ACTIVE.has(task.status)) return false
-        if (filter === 'finished' && !['completed', 'cancelled', 'failed'].includes(task.status)) return false
+        if (filter === 'finished' && !['completed', 'cancelled', 'stopped', 'failed'].includes(task.status)) return false
         if (filter === 'attention' && !needsAttention(task)) return false
         const participants = participantsOf(task)
         if (current && !participants.some(row => row.sessionId === sessionId)) return false
@@ -867,7 +874,7 @@ window.__ModuleLoader__.load({
       const participants = participantsOf(task)
       const mine = task.requesterId === sessionId
       const recoverable = ['delivery-unknown', 'failed'].includes(task.status)
-      const currentDeliveryError = ['delivery-unknown', 'failed'].includes(task.status) ? task.deliveryError : ''
+      const currentDeliveryError = ['delivery-unknown', 'failed'].includes(task.status) ? (typeof task.deliveryError === 'string' ? task.deliveryError : task.deliveryError?.message || '') : ''
       const notificationError = ['pending', 'unknown', 'failed'].includes(task.notificationStatus) ? task.notificationError : ''
       const hasNotificationTurn = (typeof task.notificationTurn === 'number' && Number.isFinite(task.notificationTurn)) || (typeof task.notificationTurn === 'string' && task.notificationTurn.trim())
       const notification = task.notificationStatus === 'sent' && task.notificationTarget === 'next-step' ? '已送入来源下一步队列（待来源处理）' : task.notificationStatus === 'sent' && task.notificationTarget === 'next-turn' ? '已送入来源下一轮队列（待来源处理）' : ({
@@ -910,7 +917,7 @@ window.__ModuleLoader__.load({
           onRedelegate && h('div', { className: 'ty-actions' }, h(Button, { icon: 'plus', onClick: onRedelegate }, '再委派')),
           canAct && mine && task.status === 'queued' && h('div', { className: 'ty-actions' }, h(Button, { className: 'ty-button-danger', onClick: () => onAction('cancel') }, '取消排队')),
           canAct && mine && recoverable && h('div', { className: 'ty-actions' }, h(Button, { onClick: () => onAction('retry') }, '核实后重新交接'), h(Button, { className: 'ty-button-danger', onClick: () => onAction('abandon') }, '核实后结束委托')),
-          h('p', { className: 'ty-note' }, !canAct ? '此连接尚未开放任务操作。' : !mine ? '任务操作由发起会话管理。' : recoverable ? '先检查协作会话和仓库，确认没有仍在执行的任务。' : task.status === 'queued' ? '取消将移出该审查对话的队列。' : ACTIVE.has(task.status) ? '当前任务状态见上方；完成后可查看回传记录。' : ['completed', 'cancelled', 'failed'].includes(task.status) ? '本次协作已结束。' : '任务状态未知，请刷新核对。')))
+          h('p', { className: 'ty-note' }, !canAct ? '此连接尚未开放任务操作。' : !mine ? '任务操作由发起会话管理。' : recoverable ? '先检查协作会话和仓库，确认没有仍在执行的任务。' : task.status === 'queued' ? '取消将移出该审查对话的队列。' : ACTIVE.has(task.status) ? '当前任务状态见上方；完成后可查看回传记录。' : ['completed', 'cancelled', 'stopped', 'failed'].includes(task.status) ? '本次协作已结束。' : '任务状态未知，请刷新核对。')))
     }
     function workspaceLabel(workspace) {
       if (!workspace) return '工作区元数据未记录'
@@ -930,20 +937,24 @@ window.__ModuleLoader__.load({
       if (target && !['idle', 'inactive'].includes(session.status)) return '目标状态未知，请刷新核对'
       return ''
     }
-    function CreateCollaboration({ api, sessionId, onClose, onCreated }) {
+    function CreateCollaboration({ api, sessionId, onClose, onCreated, initialTask }) {
       const pendingState = readPendingCollab()
       const restored = pendingState.state === 'pending' ? pendingState.payload : null
       const pendingError = pendingState.state === 'error' ? pendingState.error : ''
+      const seed = initialTask?.origin === 'spawn' ? initialTask : null
+      const source = restored || seed
       const [pendingRequest, setPendingRequest] = useState(restored)
       const pendingRequestRef = useRef(restored)
-      const [form, setForm] = useState(() => restored ? {
-        collabRoleId: restored.collabRoleId,
-        task: restored.task,
-        acceptance: restored.acceptance,
-        repoPath: restored.repoPath || '',
-        accessMode: restored.accessMode || collabRoleOption(restored.collabRoleId).defaultAccessMode,
-        writeScopes: (restored.writeScopes || []).join('\n'),
-      } : { collabRoleId: 'review', task: '', acceptance: '', repoPath: '', accessMode: 'read', writeScopes: '' })
+      const [form, setForm] = useState(() => source ? {
+        collabRoleId: source.collabRoleId || 'review',
+        task: source.task || source.title || '',
+        acceptance: source.acceptance || '',
+        repoPath: source.repoPath || '',
+        accessMode: source.accessMode || collabRoleOption(source.collabRoleId).defaultAccessMode,
+        writeScopes: (source.writeScopes || []).join('\n'),
+        roleTag: source.roleTag || source.delegateRoleTag || '',
+        modelRoute: source.modelRoute,
+      } : { collabRoleId: 'review', task: '', acceptance: '', repoPath: '', accessMode: 'read', writeScopes: '', roleTag: '', modelRoute: undefined })
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [confirming, setConfirming] = useState(Boolean(restored))
@@ -991,6 +1002,7 @@ window.__ModuleLoader__.load({
             collabRoleId: payload.collabRoleId, task: payload.task, acceptance: payload.acceptance,
             repoPath: payload.repoPath || '', accessMode: payload.accessMode || role.defaultAccessMode,
             writeScopes: (payload.writeScopes || []).join('\n'),
+            roleTag: payload.roleTag || payload.delegateRoleTag || '', modelRoute: payload.modelRoute,
           })
           setConfirming(true)
           setError('')
@@ -1046,6 +1058,8 @@ window.__ModuleLoader__.load({
               ...(repoPath ? { repoPath } : {}),
               accessMode: form.accessMode,
               ...(write ? { writeScopes: scopes } : {}),
+              ...(form.roleTag ? { roleTag: form.roleTag } : {}),
+              ...(form.modelRoute ? { modelRoute: form.modelRoute } : {}),
               requestId: requestId.current,
             }
             if (!savePendingCollab(payload)) throw new Error('浏览器无法保存本次请求核查信息，因此未发送协作请求。')
@@ -1069,6 +1083,8 @@ window.__ModuleLoader__.load({
               requesterId: payload.sourceSessionId, targetSessionId: result.targetSessionId || result.sessionId || '',
               repoPath: payload.repoPath, status: result.status, origin: 'spawn', collabRoleId: payload.collabRoleId,
               roleLabel: role.label, accessMode: payload.accessMode, writeScopes: payload.writeScopes || [],
+              ...(payload.roleTag ? { roleTag: payload.roleTag } : {}),
+              ...(payload.modelRoute ? { modelRoute: payload.modelRoute } : {}),
               createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
             },
           })
@@ -1091,7 +1107,7 @@ window.__ModuleLoader__.load({
         h('p', null, pendingError ? '为避免重复发送，本次已停止协作请求。' : locked ? '上次没有收到明确 taskId。原请求已保存在当前标签页，字段已锁定。' : '选择协作角色并创建新的独立协作会话；旧“发起审查”入口仍然保留。'),
         h('form', { className: 'ty-form', onSubmit: submit },
           pendingError && h('div', { role: 'alert', className: 'ty-form-error' }, pendingError, h(Button, { disabled: busy, onClick: rereadPending }, '重读待核查请求')),
-          confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '协作任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), h('p', { className: 'ty-prose' }, `角色：${roleOption.label}（${form.collabRoleId}）；访问模式：${write ? '可写' : '只读'}${write ? `；写入范围：${scopes.join('、')}` : ''}${form.repoPath.trim() ? `；仓库：${form.repoPath.trim()}` : ''}`)) : h(React.Fragment, null,
+          confirming ? h('section', { className: 'ty-review-summary' }, h('h4', null, '协作任务'), h('p', { className: 'ty-prose' }, form.task.trim()), h('h4', null, '验收标准'), h('p', { className: 'ty-prose' }, form.acceptance.trim()), h('p', { className: 'ty-prose' }, `角色：${roleOption.label}（${form.collabRoleId}）；访问模式：${write ? '可写' : '只读'}${write ? `；写入范围：${scopes.join('、')}` : ''}${form.repoPath.trim() ? `；仓库：${form.repoPath.trim()}` : ''}${form.roleTag ? `；角色标签：${form.roleTag}` : ''}${form.modelRoute ? `；模型：${form.modelRoute.provider || '?'}/${form.modelRoute.model || '?'}${form.modelRoute.reasoningEffort ? `（${form.modelRoute.reasoningEffort}）` : ''}` : ''}`)) : h(React.Fragment, null,
             h('label', null, '协作角色', h('select', { id: 'ty-collab-role', value: form.collabRoleId, disabled: busy || locked, onChange: event => chooseRole(event.target.value) }, roleOptions.map(row => h('option', { key: row.id, value: row.id }, `${row.label}（${row.id}）`)))),
             roleListError && h('p', { className: 'ty-form-error', role: 'alert' }, `${roleListError} 当前仅显示内置角色，自定义角色可能未加载。`, h(Button, { disabled: busy || locked, onClick: loadRoleOptions }, '重试加载角色')),
             h('p', { className: 'ty-note' }, roleOption.hint),
@@ -1306,6 +1322,7 @@ window.__ModuleLoader__.load({
       const [creatingCollab, setCreatingCollab] = useState(false)
       const [managingRoles, setManagingRoles] = useState(false)
       const [cleanupBusy, setCleanupBusy] = useState(false)
+      const [cleanupPreview, setCleanupPreview] = useState(null)
       const settings = normalizeSettings(savedSettings || data?.settings)
       const viewMode = viewOverride || settings.defaultView
       const sessions = data?.sessions || []
@@ -1365,15 +1382,20 @@ window.__ModuleLoader__.load({
       }
       async function cleanupStaleFailures() {
         if (cleanupBusy) return
-        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-          const ok = window.confirm('确认永久清理超过 24 小时且无待处理回执的旧异常任务记录？此操作不会删除会话上下文或报告。')
-          if (!ok) return
-        }
+        if (cleanupPreview?.candidateCount === 0) return
         setCleanupBusy(true); setNotice(null)
         try {
-          const receipt = await api.cleanupStaleFailures({ confirm: true })
-          setNotice({ error: false, text: '已清理 ' + receipt.removed + ' 条旧异常记录。' })
-          refresh()
+          if (!cleanupPreview) {
+            const preview = await api.cleanupStaleFailures({ confirm: false, dryRun: true })
+            setCleanupPreview(preview)
+            const ids = preview.candidates.slice(0, 5).map(row => row.id.slice(0, 12)).join('、')
+            setNotice({ error: false, text: preview.candidateCount ? `发现 ${preview.candidateCount} 条可清理记录：${ids}${preview.candidateCount > 5 ? '…' : ''}。再次点击确认清理。` : '没有可清理的旧异常记录；清理按钮已禁用。' })
+          } else {
+            const receipt = await api.cleanupStaleFailures({ confirm: true, candidateIds: cleanupPreview.candidates.map(row => row.id) })
+            setCleanupPreview(null)
+            setNotice({ error: false, text: `已清理 ${receipt.removed} 条、保留 ${receipt.retained ?? Math.max(0, cleanupPreview.candidateCount - receipt.removed)} 条。` })
+            refresh()
+          }
         } catch (err) { setNotice({ error: true, text: err?.message || '清理旧异常记录失败，请重试。' }) }
         finally { setCleanupBusy(false) }
       }
@@ -1390,7 +1412,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ty-viewbar' },
           h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
           h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
-        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'), h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : '清理旧异常记录')),
+        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), cleanupPreview && h('p', { className: 'ty-note', 'data-cleanup-preview': true }, cleanupPreview.candidateCount ? `待清理 ${cleanupPreview.candidateCount} 条：${cleanupPreview.candidates.slice(0, 5).map(row => `${row.id.slice(0, 12)}（${row.status}）`).join('、')}${cleanupPreview.candidateCount > 5 ? '…' : ''}` : '预览结果：没有可清理记录。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'), h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions || cleanupPreview?.candidateCount === 0, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : cleanupPreview ? '确认清理预览记录' : '清理旧异常记录')),
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),
@@ -1399,9 +1421,12 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
             h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
             tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false) }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
-            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => { setCreateSeed(task); setCreatingCollab(false); setCreating(true); setNotice(null) } : undefined })),
+            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => {
+              setCreateSeed(task); setNotice(null)
+              if (task.origin === 'spawn') { setCreating(false); setCreatingCollab(true) } else { setCreatingCollab(false); setCreating(true) }
+            } : undefined })),
         creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
-        creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, onClose: closeCollab, onCreated: received }),
+        creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCollab, onCreated: received }),
         managingRoles && h(RoleManager, { api, onClose: closeRoles }),
         action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
     }

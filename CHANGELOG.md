@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.7.0] - 2026-12-29
+
+- **任务终态与停止闭环**：匹配当前 `deliveryMessageId` 的 `blocked` turn 转 `delivery-unknown`，写入结构化 `deliveryError`（`turn-ended-unconfirmed`）与事件，不自动重发、不伪造结果；`task/action stop` 支持 queued 取消与 dispatched 请求停止（requester-only、需 host steer），`stop-requested → stopped` 终态并抑制自动续跑；`stopped` 纳入任务状态、历史/统计/客户端显示；`dispose` 先启动 runtime 清理并等待在途自动收尾/通知工作。
+- **自动协作预算硬护栏**：按来源会话 + root request / 当前 Agent phase.turn 维护自动派发预算，成功创建才递增；`maxAutoCollabPerTask=0` 不限制，`manual` 档自动调用被拦截，宿主显式请求可豁免且不计入；超限返回结构化 `autonomy-limit`（used/limit/blocked），`collab_status` / RPC snapshot 暴露 `autonomyBudget`；创建串行原子。
+- **再委派保真 + roleTag 端到端**：spawn 任务「再委派」按 `origin` 分流，复制 `collabRoleId / accessMode / writeScopes / repoPath / roleTag / modelRoute`，生成新 requestId；legacy review 保持 CreateReview；`roleTag` 从 `collab/spawn` RPC → review 请求记录/指纹 → runtime delegate args/任务 → snapshot 端到端保留，同 requestId 改标签冲突，无标签旧指纹兼容。
+- **清理前预览**：`task/cleanup-stale` 支持 `dryRun` 预览候选数量/ID/跳过原因，确认时按候选 ID 重检资格并用 `expectedUpdatedAt` 删除；UI 显示候选数量与短 ID、二次确认并反馈已清理/保留数；保留 `sent` 回执保护、服务器时钟与竞态保护。
+- 回归：`npm test` **446/446**（0 失败/跳过），真实 React 19 UI 验收 **143/143**；覆盖 blocked 终态、stop 权限/steer/stopped、dispose、预算硬护栏与宿主显式豁免、再委派保真与 roleTag、清理预览。
+
 ## [1.6.1] - 2026-12-28
 
 - 同砚协作会话新增**回传前自动续跑**：已派发且尚未 `collab_finish` / 自动捕获回传的任务，若目标 turn 因 `max-tokens` 或 `interrupted` 结束，同砚自动向该协作会话发送续跑消息，要求保留已完成进度并立即调用 `collab_finish`；最多 3 次，每次写入「自动续跑」任务事件，超限或续跑投递失败则按既有自动捕获收尾并标注未调用 `collab_finish`。只作用于同砚派发的任务，不改变用户普通对话的全局续跑设置。

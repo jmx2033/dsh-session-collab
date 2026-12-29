@@ -893,6 +893,51 @@ test('redelegation prefills original principals and report scope but never super
   sessionStore.clear()
 })
 
+test('spawn redelegation retains role access model and provenance with a fresh request key', async () => {
+  for (const collabRoleId of ['develop', 'docs']) {
+    sessionStore.clear()
+    const initialTask = { ...task, origin: 'spawn', collabRoleId, accessMode: 'write', writeScopes: ['src', 'docs'], requestId: 'old-request', delegateRoleTag: 'jingwei:architect', modelRoute: { provider: 'sample', model: 'model', reasoningEffort: 'high' } }
+    const calls = []
+    const props = { api: { spawn: async payload => { calls.push(plain(payload)); return { taskId: 'new-task', status: 'queued' } } }, initialTask, sessionId: task.requesterId, onClose() {}, onCreated() {} }
+    let dialog = component(ui.CreateCollaboration, props)
+    assert.equal(find(dialog, node => node.props?.id === 'ty-collab-role').props.value, collabRoleId)
+    assert.equal(find(dialog, node => node.props?.id === 'ty-collab-access').props.value, 'write')
+    assert.equal(find(dialog, node => node.props?.id === 'ty-collab-scopes').props.value, 'src\ndocs')
+    await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    dialog = component(ui.CreateCollaboration, props, stateValues)
+    assert.match(text(dialog), /sample\/model.*high/)
+    assert.match(text(dialog), /jingwei:architect/)
+    await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    assert.equal(calls.length, 1)
+    assert.notEqual(calls[0].requestId, initialTask.requestId)
+    for (const key of ['collabRoleId', 'accessMode', 'writeScopes', 'repoPath', 'modelRoute']) assert.deepEqual(calls[0][key], initialTask[key])
+    assert.equal(calls[0].roleTag, initialTask.delegateRoleTag)
+  }
+  sessionStore.clear()
+})
+
+test('redelegation chooses the spawn dialog only for spawn-origin tasks', () => {
+  for (const origin of ['spawn', undefined]) {
+    const row = { ...task, origin }
+    const data = { tasks: [row], sessions, settings: ui.DEFAULTS, capabilities: { createReview: true } }
+    const props = { api: {}, sessionId: task.requesterId }
+    let view = component(ui.CollaborationView, props, [task.requesterId, null, { data, loading: false, error: '' }, 0])
+    find(view, node => node.type === ui.Inspector).props.onRedelegate()
+    view = component(ui.CollaborationView, props, stateValues)
+    assert.equal(find(view, node => node.type === (origin === 'spawn' ? ui.CreateCollaboration : ui.CreateReview)).props.initialTask.id, row.id)
+    assert.equal(find(view, node => node.type === (origin === 'spawn' ? ui.CreateReview : ui.CreateCollaboration)), undefined)
+  }
+})
+
+test('a pending spawn request takes priority over a redelegation snapshot', () => {
+  const original = { origin: 'spawn', requestId: 'pending-spawn', sourceSessionId: task.requesterId, collabRoleId: 'research', task: 'pending task', acceptance: 'pending acceptance', accessMode: 'read', modelRoute: { provider: 'pending', model: 'model' } }
+  sessionStore.set('session-collab-pending-collaboration', JSON.stringify(original))
+  const dialog = component(ui.CreateCollaboration, { api: {}, sessionId: task.requesterId, initialTask: { ...task, origin: 'spawn', collabRoleId: 'develop' }, onClose() {}, onCreated() {} })
+  assert.equal(stateValues[1].collabRoleId, 'research')
+  assert.match(text(dialog), /pending\/model/)
+  sessionStore.clear()
+})
+
 
 test('relationship current task favors actual running work over a newer queued task and reports latest status separately', () => {
   const running = { ...task, id: 'running', status: 'reviewing', updatedAt: '2026-12-14T00:00:00Z' }
@@ -979,7 +1024,10 @@ test('history exposes a cleanup action for stale failed records', async () => {
     snapshot: async () => ({ tasks: [], sessions: [] }),
     settings: async () => ({ settings: ui.DEFAULTS }),
     styles: async () => '.ty-root{}',
-    cleanupStaleFailures: async payload => { calls.push(payload); return { removed: 2, ids: ['collab-a', 'collab-b'] } },
+    cleanupStaleFailures: async payload => {
+      calls.push(payload)
+      return payload.dryRun ? { dryRun: true, candidateCount: 2, candidates: [{ id: 'collab-a', status: 'failed', ageMs: 90000000 }, { id: 'collab-b', status: 'delivery-unknown', ageMs: 100000000 }], skipped: { 'younger-than-24-hours': 1 } } : { removed: 2, ids: ['collab-a', 'collab-b'], retained: 0 }
+    },
   }
   const view = component(ui.CollaborationView, { api, sessionId: 'session-author', navigate() {} }, [
     'session-author', { data: { tasks: [], sessions: [], settings: ui.DEFAULTS, capabilities: { createReview: true, taskActions: true } }, error: '', loading: false, partial: false }, 0,
@@ -988,7 +1036,12 @@ test('history exposes a cleanup action for stale failed records', async () => {
   const button = find(view, node => node.props?.['data-cleanup-stale'] === 'true')
   assert.ok(button)
   await button.props.onClick()
-  assert.deepEqual(plain(calls), [{ confirm: true }])
+  assert.deepEqual(plain(calls), [{ confirm: false, dryRun: true }])
+  const confirmedView = component(ui.CollaborationView, { api, sessionId: 'session-author', navigate() {} }, stateValues)
+  const confirm = find(confirmedView, node => node.props?.['data-cleanup-stale'] === 'true')
+  assert.match(text(confirmedView), /待清理 2 条/)
+  await confirm.props.onClick()
+  assert.deepEqual(plain(calls), [{ confirm: false, dryRun: true }, { confirm: true, candidateIds: ['collab-a', 'collab-b'] }])
 })
 
 test('report search covers displayed file check and public timeline fields without indexing private payloads', () => {

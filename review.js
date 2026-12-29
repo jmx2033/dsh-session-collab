@@ -49,6 +49,15 @@ function inputText(value, name, max = 24000) {
   return normalized
 }
 
+function inputRoleTag(value) {
+  if (value === undefined) return undefined
+  const roleTag = inputText(value, 'roleTag', 128)
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(roleTag)) {
+    throw new TypeError('roleTag must be an opaque system:id label')
+  }
+  return roleTag
+}
+
 function requestLock(key, operation) {
   const previous = requestLocks.get(key) || Promise.resolve()
   const current = previous.then(operation, operation)
@@ -551,7 +560,7 @@ function explicitModelRouteMatchesSnapshot(route, snapshot) {
 }
 
 function spawnRequestFingerprint(args, sourceSessionId, access) {
-  if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0 && !args.modelRoute) {
+  if (args.collabRoleId === 'review' && access.accessMode === 'read' && access.writeScopes.length === 0 && !args.modelRoute && args.roleTag === undefined) {
     return requestFingerprint({ task: args.task, acceptance: args.acceptance, repoPath: args.repoPath }, sourceSessionId)
   }
   return createHash('sha256').update(JSON.stringify({
@@ -559,6 +568,7 @@ function spawnRequestFingerprint(args, sourceSessionId, access) {
     sourceSessionId,
     collabRoleId: args.collabRoleId,
     ...(args.modelRoute ? { modelRoute: args.modelRoute } : {}),
+    ...(args.roleTag !== undefined ? { roleTag: args.roleTag } : {}),
     task: args.task,
     acceptance: args.acceptance,
     repoPath: typeof args.repoPath === 'string' ? args.repoPath.trim() : '',
@@ -609,15 +619,18 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         ctx.logger?.warn?.(`session-collab: updateSettings ${label} failed: ${failureText(result.reason)}`)
       }
     }
-    return {
+    const result = {
       settings: settingsResult.value,
       providers: providersResult.status === 'fulfilled' ? providersResult.value : [],
       presets: presetsResult.status === 'fulfilled' ? presetsResult.value : [],
       version: currentPluginVersion(),
     }
+    service?.setAutonomyPolicy?.(result.settings)
+    return result
   }
 
-  async function continueSpawn(record, { task, acceptance, requestId }, exec) {
+  async function continueSpawn(record, { task, acceptance, requestId, roleTag }, exec) {
+    const effectiveRoleTag = inputRoleTag(roleTag === undefined ? record.roleTag : roleTag)
     const role = { id: record.collabRoleId, label: record.roleLabel || record.collabRoleId, titlePrefix: record.titlePrefix || '同砚·协作：', defaultAgentPreset: record.preset || 'standard', policy: record.rolePolicy }
     const requesterId = record.requesterId
     const controller = hostService(ctx, 'sessionController')
@@ -716,6 +729,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       accessMode: record.accessMode,
       writeScopes: record.writeScopes,
       requestId,
+      ...(effectiveRoleTag !== undefined ? { roleTag: effectiveRoleTag } : {}),
     }, exec, undefined, {
       metadata: {
         origin: 'spawn',
@@ -741,6 +755,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       accessMode: record.accessMode,
       writeScopes: record.writeScopes,
       agentPresetId: effectivePreset,
+      ...(effectiveRoleTag !== undefined ? { roleTag: effectiveRoleTag } : {}),
       ...(record.modelRoute ? { modelRoute: record.modelRoute } : {}),
       duplicateRequest: Boolean(receipt.duplicateRequest),
     }
@@ -768,6 +783,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     const lockKey = `${requesterId}\u0000${requestId}`
 
     return requestLock(lockKey, async () => {
+      await service?.assertAutonomyBudget?.({ requestId }, exec)
       let state = await loadReviewState(config)
       let record = requestRecord(state, requesterId, requestId)
       if (record && record.fingerprint !== fingerprint) {
@@ -947,12 +963,14 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
     const task = inputText(args?.task, 'task')
     const acceptance = inputText(args?.acceptance, 'acceptance')
+    const roleTag = inputRoleTag(args?.roleTag)
     const suppliedRequestId = typeof args?.requestId === 'string' ? args.requestId.trim() : ''
     if (suppliedRequestId.length > 160) throw new RangeError('requestId exceeds 160 characters')
     const requestId = suppliedRequestId || randomUUID()
     const lockKey = `${requesterId}\u0000${requestId}`
     let resumeLegacy = false
     const outcome = await requestLock(lockKey, async () => {
+      await service?.assertAutonomyBudget?.({ requestId }, exec)
       let state = await loadReviewState(config)
       let record = requestRecord(state, requesterId, requestId)
       if (record) {
@@ -975,9 +993,9 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         } catch (error) {
           throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
         }
-        const recordFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: recordExplicitRoute, task, acceptance }, sourceSessionId, recordAccess)
+        const recordFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: recordExplicitRoute, task, acceptance, roleTag }, sourceSessionId, recordAccess)
         if (record.fingerprint !== recordFingerprint) {
-          const legacyFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: undefined, task, acceptance }, sourceSessionId, recordAccess)
+          const legacyFingerprint = spawnRequestFingerprint({ ...args, collabRoleId: recordRoleId, modelRoute: undefined, task, acceptance, roleTag }, sourceSessionId, recordAccess)
           const legacyCompatible = recordRoleId === 'review' && recordAccess.accessMode === 'read' && recordAccess.writeScopes.length === 0
             && recordExplicitRoute && record.modelRoute && record.fingerprint === legacyFingerprint
             && explicitModelRouteMatchesSnapshot(recordExplicitRoute, record.modelRoute)
@@ -988,13 +1006,13 @@ export function createReviewService(ctx, config = {}, service, archiver) {
             if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
             await archiver.restore(record.sessionId)
           }
-          return { ...record.receipt, duplicateRequest: true }
+          return { ...record.receipt, ...(record.roleTag !== undefined ? { roleTag: record.roleTag } : {}), duplicateRequest: true }
         }
         if (record.origin !== 'spawn') {
           resumeLegacy = true
           return null
         }
-        return continueSpawn(record, { task, acceptance, requestId }, exec)
+        return continueSpawn(record, { task, acceptance, requestId, roleTag }, exec)
       }
 
       let role
@@ -1026,7 +1044,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           throw Object.assign(error instanceof Error ? error : new Error(String(error)), { rpcCode: 'invalid-input' })
         })
       }
-      fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance }, sourceSessionId, access)
+      fingerprint = spawnRequestFingerprint({ ...args, collabRoleId: role.id, modelRoute: explicitModelRoute, task, acceptance, roleTag }, sourceSessionId, access)
 
       if (!record) {
         const settings = spawnSettings
@@ -1044,6 +1062,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           fingerprint,
           origin: 'spawn',
           collabRoleId: role.id,
+          ...(roleTag !== undefined ? { roleTag } : {}),
           roleLabel: role.label,
           titlePrefix: role.titlePrefix,
           rolePolicy: collabRolePolicyForDefinition(role, access.accessMode),
@@ -1070,7 +1089,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         })
       }
 
-      return continueSpawn(record, { task, acceptance, requestId }, exec)
+      return continueSpawn(record, { task, acceptance, requestId, roleTag }, exec)
     })
     return resumeLegacy ? create(args, exec) : outcome
   }

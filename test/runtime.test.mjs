@@ -186,6 +186,87 @@ test('same-target tasks are dispatched one at a time and completion wakes the re
   assert.equal(messages.get('session-worker').length, 2)
 })
 
+test('autonomy budget counts successful creations per source turn and blocks at the configured limit', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 1 })
+  const turn = { ...requesterExec, turnId: 'turn-1' }
+  const first = await service.tools.delegate(delegateArgs(repo, 'budget first'), turn)
+  assert.equal(first.status, 'dispatched')
+  await assert.rejects(
+    () => service.tools.delegate({ ...delegateArgs(repo, 'budget second'), targetSessionId: 'session-budget-2' }, turn),
+    error => error?.code === 'autonomy-limit' && error?.rpcCode === 'autonomy-limit'
+      && error?.autonomy?.used === 1 && error?.autonomy?.limit === 1 && error?.autonomy?.blocked === true,
+  )
+  const blocked = await service.tools.status({}, turn)
+  assert.deepEqual(
+    { used: blocked.autonomyBudget.used, limit: blocked.autonomyBudget.limit, blocked: blocked.autonomyBudget.blocked },
+    { used: 1, limit: 1, blocked: true },
+  )
+  const nextTurn = await service.tools.delegate({ ...delegateArgs(repo, 'budget next turn'), targetSessionId: 'session-budget-3' }, { ...requesterExec, turnId: 'turn-2' })
+  assert.equal(nextTurn.status, 'dispatched')
+})
+
+test('autonomy budget uses the host agent phase turn as the request scope', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 1 })
+  const turnOne = { ...requesterExec, agent: { ...requesterExec.agent, phase: { kind: 'running', turn: 1, step: 1 } } }
+  await service.tools.delegate(delegateArgs(repo, 'host turn one'), turnOne)
+  await assert.rejects(
+    () => service.tools.delegate({ ...delegateArgs(repo, 'host turn one second'), targetSessionId: 'session-host-turn-2' }, { ...turnOne, agent: { ...turnOne.agent, phase: { kind: 'running', turn: 1, step: 2 } } }),
+    error => error?.code === 'autonomy-limit' && error?.autonomy?.scope.endsWith('+1'),
+  )
+  const turnTwo = await service.tools.delegate(
+    { ...delegateArgs(repo, 'host turn two'), targetSessionId: 'session-host-turn-3' },
+    { ...requesterExec, agent: { ...requesterExec.agent, phase: { kind: 'running', turn: 2, step: 1 } } },
+  )
+  assert.equal(turnTwo.status, 'dispatched')
+})
+
+test('autonomy limit zero is unlimited and failed task creation does not consume budget', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 0 })
+  const turn = { ...requesterExec, turnId: 'unlimited-turn' }
+  for (const targetSessionId of ['session-unlimited-1', 'session-unlimited-2']) {
+    const receipt = await service.tools.delegate({ ...delegateArgs(repo, targetSessionId), targetSessionId }, turn)
+    assert.equal(receipt.status, 'dispatched')
+  }
+  assert.equal((await service.tools.status({}, turn)).autonomyBudget.used, 2)
+
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 1 })
+  const originalCreate = service.store.create.bind(service.store)
+  service.store.create = async () => { throw new Error('simulated task create failure') }
+  await assert.rejects(() => service.tools.delegate(delegateArgs(repo, 'failed before count'), { ...requesterExec, turnId: 'failed-turn' }), /simulated task create failure/)
+  service.store.create = originalCreate
+  const retry = await service.tools.delegate(delegateArgs(repo, 'retry after failed create'), { ...requesterExec, turnId: 'failed-turn' })
+  assert.equal(retry.status, 'dispatched')
+})
+
+test('manual autonomy blocks unmarked calls while host-explicit calls bypass and do not count', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  service.setAutonomyPolicy({ collabProactivity: 'manual', maxAutoCollabPerTask: 1 })
+  await assert.rejects(
+    () => service.tools.delegate(delegateArgs(repo, 'manual unmarked'), { ...requesterExec, turnId: 'manual-turn' }),
+    error => error?.code === 'autonomy-limit' && error?.autonomy?.blocked === true,
+  )
+  const explicit = await service.tools.delegate(delegateArgs(repo, 'manual explicit'), { ...requesterExec, turnId: 'manual-turn', explicit: true })
+  assert.equal(explicit.status, 'dispatched')
+  const status = await service.tools.status({}, { ...requesterExec, turnId: 'manual-turn' })
+  assert.equal(status.autonomyBudget.used, 0)
+  assert.equal(status.autonomyBudget.blocked, true)
+})
+
+test('changing autonomy policy takes effect immediately for the current scope', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  const turn = { ...requesterExec, turnId: 'live-policy-turn' }
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 1 })
+  await service.tools.delegate(delegateArgs(repo, 'live policy first'), turn)
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 0 })
+  const unlimited = await service.tools.delegate({ ...delegateArgs(repo, 'live policy unlimited'), targetSessionId: 'session-live-2' }, turn)
+  assert.equal(unlimited.status, 'dispatched')
+  service.setAutonomyPolicy({ collabProactivity: 'manual', maxAutoCollabPerTask: 0 })
+  await assert.rejects(() => service.tools.delegate({ ...delegateArgs(repo, 'live policy manual'), targetSessionId: 'session-live-3' }, turn), error => error?.code === 'autonomy-limit')
+})
+
 test('delegate delivery preserves the requested repository subdirectory in storage and prompt', async t => {
   const { service, messages, repo, requesterExec } = await setup(t)
   const source = path.join(repo, 'src')
@@ -722,6 +803,89 @@ test('a completed turn without collab_finish auto-captures the final reply', asy
   assert.match(task.result.openIssues[0], /未调用 collab_finish/)
 })
 
+test('a blocked dispatched turn becomes delivery-unknown without redelivery or a fabricated result', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'blocked before the target turn'), requesterExec)
+  const queued = await service.tools.delegate(delegateArgs(repo, 'start after the unknown delivery'), requesterExec)
+  assert.equal(queued.status, 'queued')
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'blocked', message: 'ArchivedSessionGate rejected the turn' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'delivery-unknown') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'delivery-unknown')
+  assert.deepEqual(task.deliveryError, {
+    code: 'turn-ended-unconfirmed',
+    reasonKind: 'blocked',
+    turn: 1,
+    deliveryMessageId: delivered.id,
+    message: '目标会话在任务消息送达后以 blocked 结束回合；交付结果未知，系统不会自动重发。',
+  })
+  assert.equal(task.autoRecoverable, false)
+  assert.equal(task.result, undefined)
+  assert.equal((await service.getTask(queued.taskId)).status, 'queued', 'uncertain delivery keeps the target locked until manual recovery')
+  assert.equal(messages.get('session-worker').length, 1)
+  assert.ok(task.events.some(event => event.type === 'status' && event.title === '交接待核实'))
+  assert.ok((await service.replayTaskEvents({ taskId: task.id })).events.some(event => event.type === 'task.delivery-unknown'))
+})
+
+test('a fallback listener for another target cannot suppress delivery closure', async t => {
+  const { service, repo, requesterExec, messages, live, emit } = await setup(t)
+  service.setFallbackAttacher(() => () => {})
+  const fallbackTask = await service.tools.delegate(delegateArgs(repo, 'keep fallback on a different target'), requesterExec)
+  service.setFallbackAttacher(undefined)
+  const failedTask = await service.tools.delegate({
+    ...delegateArgs(repo, 'close an unrelated failed turn'),
+    targetSessionId: 'session-worker-2',
+  }, requesterExec)
+  const target = live.get('session-worker-2')
+  target.ctx.on = () => () => {}
+  const delivery = messages.get('session-worker-2')[0]
+  const session = { header: { id: 'session-worker-2' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivery.id } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', message: 'target failed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(failedTask.taskId)
+    if (task?.status === 'delivery-unknown') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.deliveryError.reasonKind, 'error')
+  assert.equal((await service.getTask(fallbackTask.taskId)).status, 'dispatched')
+})
+
+test('a stop request suppresses continuation and closes as stopped when the target turn ends', async t => {
+  const { service, repo, requesterExec, messages, live, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'stop a running task'), requesterExec)
+  const target = live.get('session-worker')
+  target.status = 'running'
+  const original = messages.get('session-worker')[0]
+  emit('session/event', { header: { id: 'session-worker' } }, { type: 'user/message', data: { message: { id: original.id } } })
+  let steered
+  target.steer = message => { steered = message; messages.get('session-worker').push(message) }
+  const stopped = await service.tools.stop({ taskId: receipt.taskId }, requesterExec)
+  assert.equal(stopped.status, 'stop-requested')
+  assert.match(steered.content[0].text, /请求停止/)
+  emit('session/event', { header: { id: 'session-worker' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'stopped') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'stopped')
+  assert.ok(task.stoppedAt)
+  assert.equal((await service.tools.status({ taskId: receipt.taskId }, requesterExec)).tasks[0].stoppedAt, task.stoppedAt)
+  assert.equal(task.result, undefined)
+  assert.equal(messages.get('session-worker').length, 2)
+})
+
 test('auto-continues a dispatched collaboration after max-tokens before finishing', async t => {
   const { service, repo, requesterExec, messages, emit } = await setup(t)
   const receipt = await service.tools.delegate(delegateArgs(repo, 'continue after token limit'), requesterExec)
@@ -1166,8 +1330,12 @@ test('a requester resume that finishes after disposal is released without sendin
   }
   const finishing = service.tools.finish({ taskId, summary: 'result survives disposal' }, targetExec)
   await entered.promise
-  await service.dispose()
+  let disposeResolved = false
+  const disposing = service.dispose().then(() => { disposeResolved = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(disposeResolved, false, 'dispose should drain the active notification resume')
   release.resolve()
+  await disposing
   await finishing
   const saved = (await service.store.list()).find(row => row.id === taskId)
   assert.equal(sends, 0)

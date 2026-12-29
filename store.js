@@ -17,6 +17,7 @@ const TASK_STATES = new Set([
   'delivery-unknown',
   'completed',
   'cancelled',
+  'stopped',
   'failed',
 ])
 
@@ -96,6 +97,13 @@ function recordLifecycleEvents(state, task, info, at) {
   if (!state) return
   const previous = info.previousStatus
   const next = task.status
+  if (!info.previousStopRequestedAt && task.stopRequestedAt) {
+    appendTaskEvent(state, task.id, 'task.stop-requested', {
+      status: next,
+      stopRequestedAt: task.stopRequestedAt,
+      ...(task.deliveryMessageId ? { deliveryMessageId: task.deliveryMessageId } : {}),
+    }, at)
+  }
   if (previous !== next) {
     const recovered = (previous === 'delivery-unknown' || previous === 'failed') && (next === 'queued' || next === 'cancelled')
     if (recovered) {
@@ -143,6 +151,14 @@ function recordLifecycleEvents(state, task, info, at) {
         ...(task.recoveryNote ? { note: task.recoveryNote } : {}),
       }, at)
     }
+    if (next === 'stopped') {
+      appendTaskEvent(state, task.id, 'task.stopped', {
+        fromStatus: previous,
+        status: 'stopped',
+        ...(task.stoppedAt ? { stoppedAt: task.stoppedAt } : {}),
+        ...(task.recoveryNote ? { note: task.recoveryNote } : {}),
+      }, at)
+    }
   }
   for (const added of info.addedEvents) {
     const phase = added?.type
@@ -168,15 +184,17 @@ function recordLifecycleEvents(state, task, info, at) {
 function applyChanges(task, changes, state) {
   const previous = task.status
   const previousNotice = task.notificationStatus
+  const previousStopRequestedAt = task.stopRequestedAt
   const previousEventIds = new Set((task.events || []).map(event => event?.id).filter(Boolean))
   Object.assign(task, changes, { updatedAt: typeof changes?.updatedAt === 'string' ? changes.updatedAt : new Date().toISOString() })
-  const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消' }
+  const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消', stopped: '任务已停止' }
   const events = task.events || []
-  if (task.status !== previous) events.push({ id: randomUUID(), at: task.updatedAt, type: task.status === 'completed' ? 'result' : 'status', title: labels[task.status], text: task.result?.summary || task.deliveryError || '', sessionId: task.status === 'completed' ? task.targetSessionId : task.requesterId })
+  const deliveryError = typeof task.deliveryError === 'string' ? task.deliveryError : task.deliveryError?.message || ''
+  if (task.status !== previous) events.push({ id: randomUUID(), at: task.updatedAt, type: task.status === 'completed' ? 'result' : 'status', title: labels[task.status], text: task.result?.summary || deliveryError, sessionId: task.status === 'completed' ? task.targetSessionId : task.requesterId })
   if (task.notificationStatus !== previousNotice && ['sent','unknown'].includes(task.notificationStatus)) events.push({ id: randomUUID(), at: task.updatedAt, type: 'notification', title: task.notificationStatus === 'sent' ? '已通知发起会话' : '回传投递待核实', text: task.notificationError || '', sessionId: task.requesterId })
   task.events = events.slice(-200)
   const addedEvents = task.events.filter(event => event?.id && !previousEventIds.has(event.id))
-  recordLifecycleEvents(state, task, { previousStatus: previous, previousNotice, addedEvents }, task.updatedAt)
+  recordLifecycleEvents(state, task, { previousStatus: previous, previousNotice, previousStopRequestedAt, addedEvents }, task.updatedAt)
 }
 
 export class TaskStore {
@@ -256,10 +274,22 @@ export class TaskStore {
           }, now)
           changed = true
         }
-        if (task.status === 'completed' && task.notificationStatus === 'sending') {
+        if (['completed', 'failed'].includes(task.status) && task.notificationStatus === 'sending') {
+          const now = new Date().toISOString()
           task.notificationStatus = 'unknown'
           task.notificationError = 'DSH restarted before notification delivery was confirmed.'
-          task.updatedAt = new Date().toISOString()
+          task.updatedAt = now
+          task.events = [...(task.events || []), {
+            id: randomUUID(), at: now, type: 'notification', title: '回传状态待核实',
+            text: task.notificationError, sessionId: task.requesterId,
+          }].slice(-200)
+          appendTaskEvent(recovered, task.id, 'task.notification-recovered', {
+            taskStatus: task.status,
+            fromNotificationStatus: 'sending',
+            toNotificationStatus: 'unknown',
+            reason: 'startup-recovery',
+            notificationError: task.notificationError,
+          }, now)
           changed = true
         }
       }

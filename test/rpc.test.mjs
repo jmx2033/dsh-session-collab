@@ -181,6 +181,28 @@ test('collab/spawn validates source agent identity and calls spawn with a verifi
   assert.deepEqual(spawned.spawnArgs.writeScopes, ['src'])
   assert.equal(spawned.spawnExec.agent.id, 'session-origin')
   assert.deepEqual(spawned.spawnExec.agent.session.header, { id: 'session-origin', cwd: root })
+  assert.equal(spawned.spawnExec.explicit, true)
+})
+
+test('collab/spawn forwards roleTag and snapshot exposes task roleTag', async t => {
+  const { call, calls, createTask, root } = await setup(t)
+  const payload = {
+    sourceSessionId: source, collabRoleId: 'develop', task: '带角色标签', acceptance: '标签保留',
+    repoPath: root, accessMode: 'write', writeScopes: ['src'], requestId: 'spawn-role-tag', roleTag: 'jingwei:develop',
+  }
+  const accepted = await call('collab/spawn', payload)
+  assert.equal(accepted.ok, true)
+  const spawned = calls.find(row => row.spawnArgs?.requestId === payload.requestId)
+  assert.equal(spawned.spawnArgs.roleTag, payload.roleTag)
+
+  const rejected = await call('collab/spawn', { ...payload, requestId: 'spawn-role-tag-invalid', roleTag: 'bad role' })
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.error.code, 'invalid-input')
+  assert.equal(calls.filter(row => row.spawnArgs).length, 1)
+
+  const task = await createTask({ roleTag: payload.roleTag, requestId: 'snapshot-role-tag' })
+  const snapshot = await call('snapshot', { sessionId: source })
+  assert.equal(snapshot.value.tasks.find(row => row.id === task.id).roleTag, payload.roleTag)
 })
 
 test('role default access settings drive role list and spawn prevalidation', async t => {
@@ -310,6 +332,33 @@ test('snapshot uses the fast settings path and never waits for the full model ca
   assert.equal(calls.includes('get'), false)
 })
 
+test('snapshot exposes the current automatic collaboration budget without changing task pagination', async t => {
+  const { call, service } = await setup(t)
+  service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 2 })
+  service.getAutonomyBudget({ agent: { id: source }, turnId: 'ui-turn-7' })
+  const { ok, value } = await call('snapshot', { sessionId: source })
+  assert.equal(ok, true)
+  assert.deepEqual(
+    { used: value.autonomyBudget.used, limit: value.autonomyBudget.limit, blocked: value.autonomyBudget.blocked },
+    { used: 0, limit: 2, blocked: false },
+  )
+  assert.equal(value.autonomyBudget.scope, `${source}+ui-turn-7`)
+  assert.equal(value.nextOffset, null)
+})
+
+test('RPC autonomy-limit keeps the structured budget evidence', async t => {
+  const { call, reviews, root } = await setup(t)
+  const autonomy = { used: 2, limit: 2, blocked: true, scope: 'session-origin+turn-7' }
+  reviews.spawn = async () => { throw Object.assign(new Error('budget blocked'), { rpcCode: 'autonomy-limit', autonomy }) }
+  const result = await call('collab/spawn', {
+    sourceSessionId: source, collabRoleId: 'develop', task: '预算测试', acceptance: '返回结构化错误',
+    repoPath: root, accessMode: 'write', writeScopes: ['src'], requestId: 'autonomy-limit-rpc',
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'autonomy-limit')
+  assert.deepEqual(result.error.details.autonomy, autonomy)
+})
+
 test('snapshot queries participant sessions via projections and never enumerates the full session list', async t => {
   const { call, createTask, sessionController, root } = await setup(t)
   await createTask({ participants: [{ sessionId: source, role: 'requester' }] })
@@ -371,7 +420,7 @@ test('snapshot retains the task timeline and only projects associated session su
     { id: source, title: '发起方', workspace: root, status: 'running' },
     { id: target, title: target, status: 'inactive' },
   ])
-  assert.deepEqual(value.capabilities, { createReview: true, taskActions: true, relationshipActions: true })
+  assert.deepEqual(value.capabilities, { createReview: true, taskActions: true, stopTasks: true, relationshipActions: true })
   assert.equal(value.settings.maxConcurrent, 2)
   assert.equal(value.settings.schedulingPolicy, 'target-session')
   assert.equal(value.stats.total, 1)
@@ -392,6 +441,15 @@ test('snapshot projects canonical write access scopes without internal fingerpri
   assert.equal(Object.hasOwn(projected, 'requestFingerprint'), false)
 })
 
+test('snapshot exposes the terminal stopped timestamp', async t => {
+  const { call, createTask, service } = await setup(t)
+  const task = await createTask()
+  const stoppedAt = '2026-12-29T01:02:03.000Z'
+  await service.store.update(task.id, { status: 'stopped', stoppedAt })
+  const { value } = await call('snapshot', { sessionId: source })
+  assert.equal(value.tasks.find(row => row.id === task.id).stoppedAt, stoppedAt)
+})
+
 test('snapshot projects history, attention, relationship and global statistics without hiding participants', async t => {
   const { call, createTask, service, items } = await setup(t)
   const completedAt = new Date().toISOString()
@@ -404,6 +462,7 @@ test('snapshot projects history, attention, relationship and global statistics w
     ['done', 'completed', 'consumed'],
     ['failed', 'failed', 'none'],
     ['delivery-unknown', 'delivery-unknown', 'none'],
+    ['stopped', 'stopped', 'none'],
   ]
   for (const [requestId, status, notificationStatus] of cases) {
     const created = await createTask({ requestId })
@@ -425,10 +484,12 @@ test('snapshot projects history, attention, relationship and global statistics w
   assert.equal(rows.get('done').isHistory, true)
   assert.equal(rows.get('failed').needsAttention, true)
   assert.equal(rows.get('delivery-unknown').isHistory, false)
+  assert.equal(rows.get('stopped').needsAttention, false)
+  assert.equal(rows.get('stopped').isHistory, true)
   assert.equal(rows.get('done').relationshipKey, '["session-origin","session-review"]')
   assert.equal(rows.get('done').isPinned, false)
   assert.deepEqual(value.stats, {
-    total: 8, relationships: 1, pinned: 0, current: 7, history: 1, needsAttention: 5,
+    total: 9, relationships: 1, pinned: 0, current: 7, history: 2, needsAttention: 5,
     completed: 4, completedToday: 4, cancelled: 0, failed: 1,
   })
   assert.deepEqual(new Set(value.sessions.map(row => row.id)), new Set([source, target]))
@@ -846,6 +907,40 @@ test('only requester can cancel queued work and cancellation persists to disk', 
   assert.equal((await call('task/action', action)).error.code, 'conflict')
 })
 
+test('stop cancels queued work but dispatched work needs requester authority and host steer support', async t => {
+  const { call, createTask, service, agents, stateFile } = await setup(t)
+  const queued = await createTask({ requestId: 'stop-queued' })
+  const stoppedQueued = await call('task/action', { taskId: queued.id, sourceSessionId: source, action: 'stop' })
+  assert.deepEqual(stoppedQueued.value, { taskId: queued.id, status: 'cancelled' })
+
+  const active = await createTask({ requestId: 'stop-active' })
+  await service.store.update(active.id, { status: 'dispatched', deliveryMessageId: 'delivery-stop-active' })
+  const action = { taskId: active.id, sourceSessionId: source, action: 'stop' }
+  assert.equal((await call('task/action', { ...action, sourceSessionId: target })).error.code, 'forbidden')
+  assert.equal((await call('task/action', action)).error.code, 'unsupported')
+  const messages = []
+  agents.set(target, { id: target, status: 'running', steer(message) { messages.push(message) } })
+  assert.deepEqual((await call('task/action', action)).value, { taskId: active.id, status: 'stop-requested' })
+  assert.deepEqual((await call('task/action', action)).value, { taskId: active.id, status: 'stop-requested' })
+  const saved = (await service.store.list()).find(row => row.id === active.id)
+  assert.equal(saved.status, 'dispatched')
+  assert.ok(saved.stopRequestedAt)
+  assert.equal(messages.length, 1)
+  assert.match(messages[0].content[0].text, /请求停止/)
+  assert.ok((await service.replayTaskEvents({ taskId: active.id })).events.some(event => event.type === 'task.stop-requested'))
+  assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).tasks.find(row => row.id === active.id).status, 'dispatched')
+
+  const uncertain = await createTask({ requestId: 'stop-uncertain' })
+  await service.store.update(uncertain.id, { status: 'dispatched', deliveryMessageId: 'delivery-stop-uncertain' })
+  agents.set(target, { id: target, status: 'running', steer() { throw new Error('steer failed after acceptance') } })
+  const uncertainStop = await call('task/action', { taskId: uncertain.id, sourceSessionId: source, action: 'stop' })
+  assert.equal(uncertainStop.error.code, 'delivery-unknown')
+  const uncertainSaved = (await service.store.list()).find(row => row.id === uncertain.id)
+  assert.equal(uncertainSaved.status, 'dispatched')
+  assert.ok(uncertainSaved.stopRequestedAt)
+  assert.ok((await service.replayTaskEvents({ taskId: uncertain.id })).events.some(event => event.type === 'task.stop-requested'))
+})
+
 test('only the requester can pin, while any observing session can directly unpin', async t => {
   const { call, createTask, reviewStateFile } = await setup(t)
   const task = await createTask()
@@ -974,9 +1069,15 @@ test('task/cleanup-stale removes only stale unresolved tasks after confirmation'
     await service.store.update(created.task.id, row)
   }
   assert.equal((await call('task/cleanup-stale', {})).error.code, 'invalid-input')
-  const receipt = await call('task/cleanup-stale', { confirm: true })
+  const preview = await call('task/cleanup-stale', { confirm: false, dryRun: true })
+  assert.equal(preview.ok, true)
+  assert.equal(preview.value.dryRun, true)
+  assert.deepEqual(preview.value.candidates.map(row => row.id).sort(), ['collab-old-failed', 'collab-old-unknown'])
+  assert.equal(preview.value.skipped['notification:pending'], 1)
+  const receipt = await call('task/cleanup-stale', { confirm: true, candidateIds: preview.value.candidates.map(row => row.id) })
   assert.equal(receipt.ok, true)
   assert.equal(receipt.value.removed, 2)
+  assert.equal(receipt.value.retained, 0)
   assert.deepEqual(receipt.value.ids.sort(), ['collab-old-failed', 'collab-old-unknown'])
   const remaining = (await service.store.list()).map(row => row.id)
   assert.ok(remaining.includes('collab-recent-failed'))

@@ -90,11 +90,19 @@ test('a crash after starting a notification must not automatically replay it', a
   const file = path.join(await withTemp(t), 'tasks.json')
   const store = new TaskStore(file)
   await store.init()
-  const { task: row } = await store.create(task())
-  await store.update(row.id, { status: 'completed', notificationStatus: 'sending', result: { summary: 'saved' } })
-  const recovered = (await new TaskStore(file).init()).tasks[0]
-  assert.equal(recovered.notificationStatus, 'unknown')
-  assert.equal(recovered.result.summary, 'saved')
+  const completed = (await store.create(task())).task
+  const failed = (await store.create(task({ task: 'failed notification' }))).task
+  await store.update(completed.id, { status: 'completed', notificationStatus: 'sending', result: { summary: 'saved' } })
+  await store.update(failed.id, { status: 'failed', notificationStatus: 'sending' })
+  const recovered = new TaskStore(file)
+  const state = await recovered.init()
+  for (const row of [state.tasks.find(item => item.id === completed.id), state.tasks.find(item => item.id === failed.id)]) {
+    assert.equal(row.notificationStatus, 'unknown')
+    assert.match(row.notificationError, /restarted before notification delivery was confirmed/)
+    assert.ok((await recovered.replayTaskEvents({ taskId: row.id })).events.some(event => event.type === 'task.notification-recovered'
+      && event.data.fromNotificationStatus === 'sending' && event.data.toNotificationStatus === 'unknown'))
+  }
+  assert.equal(state.tasks.find(item => item.id === completed.id).result.summary, 'saved')
 })
 
 test('invalid persisted state fails closed', async (t) => {

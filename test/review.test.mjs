@@ -180,15 +180,17 @@ test('collab_spawn develop creates a scoped write task with role metadata and id
   t.after(f.dispose)
   const reviews = f.createService()
   const args = {
-    collabRoleId: 'develop', task: '实现新入口', acceptance: '测试通过', repoPath: f.repository, writeScopes: ['src'], requestId: 'spawn-develop-1',
+    collabRoleId: 'develop', task: '实现新入口', acceptance: '测试通过', repoPath: f.repository, writeScopes: ['src'], requestId: 'spawn-develop-1', roleTag: 'jingwei:develop',
   }
   const first = await reviews.spawn(args, f.exec)
   assert.equal(first.collabRoleId, 'develop')
+  assert.equal(first.roleTag, args.roleTag)
   assert.equal(first.roleLabel, '开发')
   assert.equal(first.accessMode, 'write')
   assert.deepEqual(first.writeScopes, ['src'])
   assert.equal(f.delegateCalls.length, 1)
   assert.equal(f.delegateCalls[0].args.accessMode, 'write')
+  assert.equal(f.delegateCalls[0].args.roleTag, args.roleTag)
   assert.deepEqual(f.delegateCalls[0].args.writeScopes, ['src'])
   assert.equal(f.delegateCalls[0].review, undefined)
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
@@ -198,8 +200,14 @@ test('collab_spawn develop creates a scoped write task with role metadata and id
 
   const duplicate = await reviews.spawn(args, f.exec)
   assert.equal(duplicate.duplicateRequest, true)
+  assert.equal(duplicate.roleTag, args.roleTag)
   assert.equal(f.delegateCalls.length, 1)
+  const record = (await loadReviewState(f.config)).requests.find(row => row.requestId === args.requestId)
+  assert.equal(record.roleTag, args.roleTag)
+  assert.equal(record.receipt.roleTag, args.roleTag)
   await assert.rejects(reviews.spawn({ ...args, collabRoleId: 'review', accessMode: 'read', writeScopes: [] }, f.exec), /different collaboration request/)
+  await assert.rejects(reviews.spawn({ ...args, roleTag: 'jingwei:verify' }, f.exec), /different collaboration request/)
+  await assert.rejects(reviews.spawn({ ...args, requestId: 'spawn-role-tag-invalid', roleTag: 'bad role' }, f.exec), /roleTag/)
 })
 
 test('collab_spawn review uses new defaults and never applies legacy review permission modes', async t => {

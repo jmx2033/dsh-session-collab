@@ -19,6 +19,61 @@ function currentPluginVersion() {
 
 const MAX_TEXT = 24_000
 const PRIMARY_SESSION_PREFIX = 'session-'
+const AUTONOMY_PROACTIVITY_LEVELS = new Set(['manual', 'low', 'normal', 'high'])
+
+function normalizeAutonomyProactivity(value) {
+  return AUTONOMY_PROACTIVITY_LEVELS.has(value) ? value : 'normal'
+}
+
+function normalizeAutonomyLimit(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function autonomyRequestKey(exec) {
+  const candidates = [
+    exec?.rootRequestId,
+    exec?.rootRequest?.id,
+    exec?.rootRequest?.requestId,
+    exec?.agent?.phase?.turn,
+    exec?.log?.turn,
+    exec?.turnId,
+    typeof exec?.turn === 'object' ? exec.turn?.id : exec?.turn,
+    exec?.agent?.rootRequestId,
+    exec?.agent?.session?.rootRequestId,
+    exec?.agent?.session?.header?.rootRequestId,
+    exec?.requestId,
+  ]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 256)
+    if (Number.isSafeInteger(value)) return String(value)
+  }
+  return 'session'
+}
+
+function autonomyScope(exec, sourceSessionId) {
+  const requestKey = autonomyRequestKey(exec)
+  return {
+    sourceSessionId,
+    requestKey,
+    key: `${sourceSessionId}\u0000${requestKey}`,
+    label: `${sourceSessionId}+${requestKey}`,
+  }
+}
+
+function autonomyLimitError(snapshot) {
+  const error = new Error(`automatic collaboration budget blocked for ${snapshot.scope}`)
+  error.name = 'AutonomyLimitError'
+  error.code = 'autonomy-limit'
+  error.rpcCode = 'autonomy-limit'
+  error.autonomy = {
+    used: snapshot.used,
+    limit: snapshot.limit,
+    blocked: true,
+    scope: snapshot.scope,
+    proactivity: snapshot.proactivity,
+  }
+  return error
+}
 
 function text(value, name, { required = true, max = MAX_TEXT } = {}) {
   if (typeof value !== 'string') throw new TypeError(`${name} must be text`)
@@ -154,6 +209,7 @@ export function createCollaborationService(ctx, config = {}) {
   const ownedAgents = new Map()
   let injectedQuery
   let disposed = false
+  let drainExpired = false
   let pumpPromise
   let pumpRequested = false
   let initPromise
@@ -166,15 +222,131 @@ export function createCollaborationService(ctx, config = {}) {
   let writeSafetyInstaller
   const fallbackHandles = new Map()
   const dispatchingTargets = new Map()
+  const inFlight = new Map()
   const notificationRuns = new Map()
   const activeNotificationSends = new Map()
   const notificationReceipts = new Map()
   const notificationConsumptionTimers = new Map()
   const deliveredTaskMessages = new Set()
   const lastAssistantByTurn = new Map()
+  const lastUserMessageBySession = new Map()
+  const continuationMessageIds = new Map()
   const autoFinishingIds = new Set()
   const autoContinuationCounts = new Map()
   const MAX_AUTO_CONTINUATIONS = 3
+  const DISPOSE_DRAIN_TIMEOUT_MS = Number.isSafeInteger(config.disposeDrainTimeoutMs)
+    ? Math.min(30_000, Math.max(1, config.disposeDrainTimeoutMs))
+    : 2000
+  let autonomyPolicy = { collabProactivity: 'normal', maxAutoCollabPerTask: 0 }
+  const autonomyLedger = new Map()
+  const autonomyLocks = new Map()
+
+  function trackInFlight(promise, label) {
+    let tracked
+    tracked = Promise.resolve(promise).catch(error => {
+      ctx.logger?.warn?.(`session-collab: ${label} failed: ${error?.message || error}`)
+    }).finally(() => inFlight.delete(tracked))
+    inFlight.set(tracked, label)
+    return tracked
+  }
+
+  function startInFlight(operation, label) {
+    if (disposed) return Promise.resolve()
+    return trackInFlight(Promise.resolve().then(operation), label)
+  }
+
+  async function waitWithinDeadline(promise, deadline) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    let timer
+    const completed = await Promise.race([
+      Promise.resolve(promise).then(() => true, () => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), remaining) }),
+    ])
+    clearTimeout(timer)
+    return completed
+  }
+  const autonomyObservedScopes = new Map()
+
+  function autonomySnapshot(execOrOptions = {}) {
+    const isExec = Boolean(execOrOptions?.agent && typeof execOrOptions.agent.id === 'string')
+    const sourceSessionId = isExec
+      ? execOrOptions.agent.id
+      : (typeof execOrOptions?.sourceSessionId === 'string' && execOrOptions.sourceSessionId.trim() ? execOrOptions.sourceSessionId.trim() : 'unscoped')
+    const exec = isExec ? execOrOptions : undefined
+    const scope = isExec
+      ? autonomyScope(exec, sourceSessionId)
+      : (autonomyObservedScopes.get(sourceSessionId) || autonomyScope(undefined, sourceSessionId))
+    if (isExec) autonomyObservedScopes.set(sourceSessionId, scope)
+    const used = autonomyLedger.get(scope.key)?.used || 0
+    const limit = autonomyPolicy.maxAutoCollabPerTask
+    const explicit = exec?.explicit === true
+    const blocked = !explicit && (autonomyPolicy.collabProactivity === 'manual' || (limit > 0 && used >= limit))
+    return {
+      used,
+      limit,
+      blocked,
+      scope: scope.label,
+      proactivity: autonomyPolicy.collabProactivity,
+      explicit,
+    }
+  }
+
+  function rejectAutonomy(snapshot) {
+    const error = autonomyLimitError(snapshot)
+    ctx.logger?.warn?.(`session-collab: autonomy-limit scope=${snapshot.scope} used=${snapshot.used} limit=${snapshot.limit} proactivity=${snapshot.proactivity}`)
+    throw error
+  }
+
+  function setAutonomyPolicy(policy = {}) {
+    autonomyPolicy = {
+      collabProactivity: normalizeAutonomyProactivity(policy.collabProactivity),
+      maxAutoCollabPerTask: normalizeAutonomyLimit(policy.maxAutoCollabPerTask),
+    }
+    return { ...autonomyPolicy }
+  }
+
+  async function assertAutonomyBudget(args = {}, exec) {
+    const requester = callerId(exec)
+    await initialize()
+    const requestId = typeof args?.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : undefined
+    if (requestId && (await store.list()).some(row => row.requesterId === requester && row.requestId === requestId)) {
+      return autonomySnapshot(exec)
+    }
+    const snapshot = autonomySnapshot(exec)
+    if (snapshot.blocked) rejectAutonomy(snapshot)
+    return snapshot
+  }
+
+  async function withAutonomyLock(scopeKey, operation) {
+    const previous = autonomyLocks.get(scopeKey) || Promise.resolve()
+    const current = previous.then(operation, operation)
+    const tail = current.then(() => undefined, () => undefined)
+    autonomyLocks.set(scopeKey, tail)
+    return current.finally(() => {
+      if (autonomyLocks.get(scopeKey) === tail) autonomyLocks.delete(scopeKey)
+    })
+  }
+
+  async function createTaskWithAutonomy(task, exec) {
+    const requester = callerId(exec)
+    const scope = autonomyScope(exec, requester)
+    return withAutonomyLock(scope.key, async () => {
+      await initialize()
+      const requestId = typeof task?.requestId === 'string' && task.requestId.trim() ? task.requestId.trim() : undefined
+      const existing = requestId && (await store.list()).some(row => row.requesterId === requester && row.requestId === requestId)
+      const snapshot = autonomySnapshot(exec)
+      if (!existing && snapshot.blocked) rejectAutonomy(snapshot)
+      const created = await store.create(task)
+      if (!created.duplicate && !snapshot.explicit) {
+        const current = autonomyLedger.get(scope.key) || { used: 0 }
+        current.used += 1
+        autonomyLedger.set(scope.key, current)
+      }
+      return created
+    })
+  }
+
   let stopTurnGuard
   let archiveLifecycle = {}
   async function notifyArchive(event, sessionId, taskId) {
@@ -189,7 +361,7 @@ export function createCollaborationService(ctx, config = {}) {
     if (notificationReceipts.get(messageId) !== receipt) return true
     try {
       const result = await store.transition(receipt.taskId, ['completed', 'failed'], task => (
-        task.notificationMessageId === messageId && task.notificationStatus !== 'consumed' ? {
+        (!disposed || manual) && !drainExpired && task.notificationMessageId === messageId && task.notificationStatus !== 'consumed' ? {
           notificationStatus: 'consumed',
           notificationConsumedAt: new Date().toISOString(),
           notificationTurn: turn,
@@ -197,6 +369,8 @@ export function createCollaborationService(ctx, config = {}) {
         } : undefined
       ))
       if (result?.changed) await notifyArchive('onTaskNotificationConsumed', result.task.targetSessionId, receipt.taskId)
+      if (!result?.changed && !manual && disposed && !drainExpired
+        && result?.task?.notificationMessageId === messageId && result.task.notificationStatus !== 'consumed') return false
       if (notificationReceipts.get(messageId) === receipt) notificationReceipts.delete(messageId)
       const timer = notificationConsumptionTimers.get(messageId)
       if (timer !== undefined) {
@@ -210,7 +384,7 @@ export function createCollaborationService(ctx, config = {}) {
         const delay = attempt === 0 ? 10 : Math.min(1000 * 2 ** Math.min(attempt - 1, 6), 60_000)
         const timer = setTimeout(() => {
           notificationConsumptionTimers.delete(messageId)
-          if (!disposed) void persistNotificationConsumption(messageId, receipt, turn, attempt + 1)
+          if (!disposed) void startInFlight(() => persistNotificationConsumption(messageId, receipt, turn, attempt + 1), 'notification consumption retry')
         }, delay)
         timer.unref?.()
         notificationConsumptionTimers.set(messageId, timer)
@@ -240,16 +414,75 @@ export function createCollaborationService(ctx, config = {}) {
     const receipt = notificationReceipts.get(message?.id)
     if (!receipt || agent?.id !== receipt.sourceId) return
     if (!Number.isInteger(receipt.claimedTurn)) receipt.claimedTurn = turn
-    void persistNotificationConsumption(message.id, receipt, receipt.claimedTurn)
+    void startInFlight(() => persistNotificationConsumption(message.id, receipt, receipt.claimedTurn), 'notification consumption')
   })
 
+  function taskMessageIds(task) {
+    return new Set([
+      task.deliveryMessageId,
+      ...(continuationMessageIds.get(task.id) || []),
+      ...(Array.isArray(task.review?.fallbackRouteAttempts) ? task.review.fallbackRouteAttempts.map(attempt => attempt?.messageId) : []),
+    ].filter(value => typeof value === 'string'))
+  }
+
+  async function deliveredTaskForTurn(sessionId) {
+    const messageId = lastUserMessageBySession.get(sessionId)
+    if (typeof messageId !== 'string' || !deliveredTaskMessages.has(messageId)) return undefined
+    return (await store.list()).find(task => task.targetSessionId === sessionId && task.status === 'dispatched'
+      && taskMessageIds(task).has(messageId))
+  }
+
+  async function closeDeliveryUnknown(sessionId, turn, reason = {}) {
+    const task = await deliveredTaskForTurn(sessionId)
+    if (!task || task.stopRequestedAt) return false
+    const reasonKind = typeof reason.kind === 'string' ? reason.kind : 'unknown'
+    const message = `目标会话在任务消息送达后以 ${reasonKind} 结束回合；交付结果未知，系统不会自动重发。`
+    const failure = {
+      code: 'turn-ended-unconfirmed',
+      reasonKind,
+      turn,
+      deliveryMessageId: task.deliveryMessageId,
+      message,
+    }
+    const result = await store.transition(task.id, ['dispatched'], current => disposed || current.stopRequestedAt ? undefined : ({
+      status: 'delivery-unknown',
+      failureStage: 'delivery',
+      deliveryError: failure,
+      autoRecoverable: false,
+    }))
+    if (!result?.changed) return false
+    autoContinuationCounts.delete(task.id)
+    continuationMessageIds.delete(task.id)
+    fallbackHandles.get(task.id)?.()
+    fallbackHandles.delete(task.id)
+    return true
+  }
+
+  async function closeStopRequestedTask(sessionId) {
+    if (disposed) return false
+    const task = (await store.list()).find(row => row.targetSessionId === sessionId && row.status === 'dispatched' && row.stopRequestedAt)
+    if (!task) return false
+    const stopped = await store.transition(task.id, ['dispatched'], current => disposed || !current.stopRequestedAt ? undefined : ({
+      status: 'stopped',
+      stoppedAt: new Date().toISOString(),
+      recoveryNote: 'The requester asked the collaborator to stop; the target turn ended after the stop request.',
+    }))
+    if (!stopped?.changed) return false
+    autoContinuationCounts.delete(task.id)
+    continuationMessageIds.delete(task.id)
+    fallbackHandles.get(task.id)?.()
+    fallbackHandles.delete(task.id)
+    await notifyArchive('onTaskCancelled', task.targetSessionId, task.id)
+    await pumpNextForTarget(task.targetSessionId)
+    return true
+  }
+
   async function autoCompleteUnfinishedTurn(sessionId, turn) {
+    if (disposed) return
     const key = `${sessionId}\u0000${turn}`
     const summary = (lastAssistantByTurn.get(key) || '').slice(0, 16000)
     lastAssistantByTurn.delete(key)
-    const tasks = await store.list()
-    const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
-      && typeof row.deliveryMessageId === 'string' && deliveredTaskMessages.has(row.deliveryMessageId))
+    const task = await deliveredTaskForTurn(sessionId)
     if (!task || autoFinishingIds.has(task.id)) return
     autoFinishingIds.add(task.id)
     autoContinuationCounts.delete(task.id)
@@ -269,15 +502,14 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   async function autoContinueBeforeFinish(sessionId, turn, reason) {
+    if (disposed) return
     const kind = typeof reason?.kind === 'string' ? reason.kind : ''
     if (kind !== 'max-tokens' && kind !== 'interrupted') return
-    const tasks = await store.list()
-    const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
-      && typeof row.deliveryMessageId === 'string' && deliveredTaskMessages.has(row.deliveryMessageId))
+    const task = await deliveredTaskForTurn(sessionId)
     if (!task || autoFinishingIds.has(task.id)) return
     const count = autoContinuationCounts.get(task.id) || 0
     if (count >= MAX_AUTO_CONTINUATIONS) {
-      await autoCompleteUnfinishedTurn(sessionId, turn)
+      await closeDeliveryUnknown(sessionId, turn, { ...reason, message: '自动续跑次数已用尽' })
       return
     }
     autoContinuationCounts.set(task.id, count + 1)
@@ -289,7 +521,10 @@ export function createCollaborationService(ctx, config = {}) {
       const target = await acquireAgent(sessionId, task.requesterId)
       if (disposed) return
       await target.followup(message)
-      await store.update(task.id, current => current.status === 'dispatched' ? {
+      if (disposed) return
+      if (!continuationMessageIds.has(task.id)) continuationMessageIds.set(task.id, new Set())
+      continuationMessageIds.get(task.id).add(message.id)
+      await store.update(task.id, current => !disposed && current.status === 'dispatched' && !current.stopRequestedAt ? {
         events: [...(current.events || []), {
           id: randomUUID(), at: new Date().toISOString(), type: 'continuation',
           title: '自动续跑', text: `本轮因 ${kind} 结束，已自动续跑（${count + 1}/${MAX_AUTO_CONTINUATIONS}）。`, sessionId,
@@ -297,7 +532,7 @@ export function createCollaborationService(ctx, config = {}) {
       } : undefined)
     } catch (error) {
       ctx.logger?.warn?.(`session-collab: auto continuation failed for ${task.id}: ${error?.message || error}`)
-      await autoCompleteUnfinishedTurn(sessionId, turn)
+      await closeDeliveryUnknown(sessionId, turn, { kind: 'continuation-failed', message: error?.message || String(error) })
     }
   }
 
@@ -309,6 +544,7 @@ export function createCollaborationService(ctx, config = {}) {
       const incoming = data.message || data
       if (typeof incoming?.id === 'string') {
         deliveredTaskMessages.add(incoming.id)
+        lastUserMessageBySession.set(sessionId, incoming.id)
         if (deliveredTaskMessages.size > 5000) deliveredTaskMessages.delete(deliveredTaskMessages.values().next().value)
       }
       return
@@ -321,15 +557,17 @@ export function createCollaborationService(ctx, config = {}) {
       return
     }
     if (event.type === 'turn/end' && Number.isInteger(data.turn)) {
-      if (data.reason?.kind === 'completed') {
-        void autoCompleteUnfinishedTurn(sessionId, data.turn).catch(error => {
-          ctx.logger?.warn?.(`session-collab: auto-capture turn end failed for ${sessionId}: ${error?.message || error}`)
-        })
-      } else if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') {
-        void autoContinueBeforeFinish(sessionId, data.turn, data.reason).catch(error => {
-          ctx.logger?.warn?.(`session-collab: auto-continue turn end failed for ${sessionId}: ${error?.message || error}`)
-        })
-      }
+      void startInFlight(async () => {
+        if (await closeStopRequestedTask(sessionId)) return
+        if (data.reason?.kind === 'completed') return autoCompleteUnfinishedTurn(sessionId, data.turn)
+        if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') return autoContinueBeforeFinish(sessionId, data.turn, data.reason)
+        if (data.reason?.kind === 'error') {
+          const task = await deliveredTaskForTurn(sessionId)
+          const agent = getAgents()?.get?.(sessionId)
+          if (task && fallbackHandles.has(task.id) && typeof agent?.ctx?.on === 'function') return
+        }
+        return closeDeliveryUnknown(sessionId, data.turn, data.reason)
+      }, 'turn-end handling')
     }
   })
   let maxConcurrent = config.maxConcurrent ?? 0
@@ -346,11 +584,13 @@ export function createCollaborationService(ctx, config = {}) {
   const getQuery = () => injectedQuery || getService('sessionQuery')
 
   async function recoverInterruptedTasks() {
+    if (disposed) return false
     const registry = getService('workspaceRegistry')
     if (!registry || !Array.isArray(registry.archivedSessionIds)) return false
     const archived = new Set(registry.archivedSessionIds)
     const tasks = await store.list()
     for (const task of tasks) {
+      if (disposed) return false
       if (!task || typeof task.id !== 'string') continue
       const completeReviewRoute = hasCompleteReviewRoute(task.review)
       const readOnlyUnknown = task.status === 'delivery-unknown' && task.autoRecoverable !== false
@@ -367,7 +607,7 @@ export function createCollaborationService(ctx, config = {}) {
       if (archived.has(task.targetSessionId)) {
         const disableRecovery = async reason => {
           try {
-            await store.update(task.id, { autoRecoverable: false })
+            await store.update(task.id, current => disposed ? undefined : ({ autoRecoverable: false }))
           } catch (error) {
             ctx.logger?.warn?.(`session-collab: could not disable auto-recovery for task ${task.id}: ${error?.message || error}`)
           }
@@ -388,14 +628,15 @@ export function createCollaborationService(ctx, config = {}) {
           await disableRecovery(`archived target ${task.targetSessionId} could not be restored: ${error?.message || error}`)
           continue
         }
+        if (disposed) return false
       }
       try {
-        const recovered = await store.transition(task.id, [task.status], {
+        const recovered = await store.transition(task.id, [task.status], current => disposed ? undefined : ({
           status: 'queued',
           failureStage: undefined,
           deliveryError: undefined,
           autoRecoveredAt: new Date().toISOString(),
-        })
+        }))
         if (recovered?.changed) ctx.logger?.info?.(`session-collab: auto-requeued interrupted task ${task.id}`)
       } catch (error) {
         ctx.logger?.warn?.(`session-collab: could not auto-requeue task ${task.id}: ${error?.message || error}`)
@@ -409,17 +650,19 @@ export function createCollaborationService(ctx, config = {}) {
     if (typeof readOnlyRootsProvider !== 'function') return readOnlyRootsSnapshot
     try {
       const roots = await readOnlyRootsProvider()
-      if (Array.isArray(roots)) readOnlyRootsSnapshot = [...roots]
+      if (!disposed && Array.isArray(roots)) readOnlyRootsSnapshot = [...roots]
     } catch (error) {
       ctx.logger?.warn?.(`session-collab: read-only reference roots could not be loaded: ${error?.message || error}`)
     }
     return readOnlyRootsSnapshot
   }
   const initialize = () => {
+    if (disposed) return Promise.reject(new Error('session-collab is disposed'))
     if (!initPromise) {
       initPromise = (async () => {
         await refreshReadOnlyRoots()
         const state = await store.init()
+        if (disposed) return state
         for (const task of state.tasks) {
           if (['completed', 'failed'].includes(task.status) && task.notificationMessageId && ['sent', 'unknown', 'sending'].includes(task.notificationStatus)) {
             notificationReceipts.set(task.notificationMessageId, { taskId: task.id, sourceId: task.requesterId })
@@ -427,10 +670,11 @@ export function createCollaborationService(ctx, config = {}) {
           if (task.repositoryKey) continue
           try {
             const repository = await resolveRepository(task.repoPath)
-            await store.update(task.id, {
+            if (disposed) return state
+            await store.update(task.id, current => disposed ? undefined : ({
               repoPath: repository.repoPath,
               repositoryKey: repository.repositoryKey,
-            })
+            }))
           } catch {
             await store.update(task.id, { repositoryKey: repoKey(task.repoPath) })
           }
@@ -453,6 +697,7 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   async function acquireAgent(sessionId, fallbackSessionId) {
+    if (disposed) throw new Error('session-collab is disposed')
     const agents = getAgents()
     if (!agents || typeof agents.get !== 'function') throw new Error('DSH agents service is unavailable')
     let agent
@@ -547,7 +792,7 @@ export function createCollaborationService(ctx, config = {}) {
       '',
       `失败阶段：${task.failureStage || '未知'}`,
       '原因：',
-      task.deliveryError || task.review?.fallbackBlockReason || '未提供失败原因。',
+      (typeof task.deliveryError === 'string' ? task.deliveryError : task.deliveryError?.message) || task.review?.fallbackBlockReason || '未提供失败原因。',
       '',
       '任务已停止，不会继续自动重试。请检查原因，再决定重新发起或改派。',
     ].join('\n')
@@ -580,7 +825,9 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   async function markNotification(taskId, patch) {
-    await store.update(taskId, patch)
+    if (disposed) return false
+    await store.update(taskId, current => disposed ? undefined : (typeof patch === 'function' ? patch(current) : patch))
+    return !disposed
   }
 
   let notificationRetryTimer
@@ -601,15 +848,20 @@ export function createCollaborationService(ctx, config = {}) {
   async function notifyRequester(task) {
     if (disposed) return
     const claimed = await store.transition(task.id, ['completed', 'failed'], (current) => {
-      if (current.notificationStatus !== 'pending') return undefined
+      if (disposed || current.notificationStatus !== 'pending') return undefined
       return { notificationStatus: 'sending', notificationError: undefined }
     })
     if (!claimed.changed) return
     const current = claimed.task
+    if (disposed) {
+      await store.update(task.id, row => !drainExpired && row.notificationStatus === 'sending' ? { notificationStatus: 'pending' } : undefined)
+      return
+    }
     let requester
     try {
       requester = await acquireAgent(current.requesterId, current.targetSessionId)
     } catch (error) {
+      if (disposed) return
       await markNotification(task.id, {
         notificationStatus: 'pending',
         notificationError: error instanceof Error ? error.message : String(error),
@@ -618,10 +870,15 @@ export function createCollaborationService(ctx, config = {}) {
       retryPendingNotifications()
       return
     }
+    if (disposed) {
+      await store.update(task.id, row => !drainExpired && row.notificationStatus === 'sending' ? { notificationStatus: 'pending' } : undefined)
+      return
+    }
     let releaseSend
     const sendDone = new Promise(resolve => { releaseSend = resolve })
     activeNotificationSends.set(task.id, sendDone)
     try {
+      let sendStarted = false
       try {
         const message = makeUserMessage(
           current.status === 'failed' ? buildFailureNotice(current) : buildCompletionNotice(current),
@@ -630,13 +887,24 @@ export function createCollaborationService(ctx, config = {}) {
         const notificationTarget = requester.status === 'running' && typeof requester.steer === 'function' ? 'next-step' : 'next-turn'
         await markNotification(task.id, { notificationMessageId: message.id, notificationTarget })
         if (disposed) {
-          await markNotification(task.id, { notificationStatus: 'pending' })
+          notificationReceipts.delete(message.id)
+          await store.update(task.id, row => !drainExpired && row.notificationStatus === 'sending'
+            ? { notificationStatus: 'pending', notificationMessageId: undefined }
+            : undefined)
           return
         }
         notificationReceipts.set(message.id, { taskId: task.id, sourceId: current.requesterId })
+        sendStarted = true
         if (notificationTarget === 'next-step') await requester.steer(message)
         else await requester.followup(message)
       } catch (error) {
+        if (disposed && !sendStarted) {
+          await store.update(task.id, row => !drainExpired && row.notificationStatus === 'sending'
+            ? { notificationStatus: 'pending', notificationMessageId: undefined }
+            : undefined)
+          return
+        }
+        if (disposed) return
         await markNotification(task.id, task => task.notificationStatus === 'consumed' ? undefined : {
           notificationStatus: 'unknown',
           notificationError: error instanceof Error ? error.message : String(error),
@@ -644,6 +912,7 @@ export function createCollaborationService(ctx, config = {}) {
         ctx.logger?.warn?.(`session-collab: completion notification delivery is unknown for ${task.id}: ${error?.message || error}`)
         return
       }
+      if (disposed) return
       await markNotification(task.id, task => ({
         notificationStatus: task.notificationStatus === 'consumed' ? 'consumed' : 'sent',
         notificationSentAt: new Date().toISOString(),
@@ -657,10 +926,12 @@ export function createCollaborationService(ctx, config = {}) {
   }
 
   async function dispatch(taskId) {
+    if (disposed) return
     const before = (await store.list()).find((task) => task.id === taskId)
-    if (!before) return
+    if (!before || disposed) return
     return withTargetSessionLease(before.targetSessionId, async () => {
-      const claim = await store.transition(taskId, ['queued'], { status: 'dispatching', deliveryError: undefined })
+      if (disposed) return
+      const claim = await store.transition(taskId, ['queued'], current => disposed ? undefined : ({ status: 'dispatching', deliveryError: undefined }))
       if (!claim.changed) return
       const task = claim.task
       let target
@@ -671,9 +942,10 @@ export function createCollaborationService(ctx, config = {}) {
       if (refreshableReview && reviewRouteRefresher) {
         try {
           const refreshed = await reviewRouteRefresher(task.review)
+          if (disposed) return
           if (refreshed?.fallbackRoutes) {
             task.review = { ...task.review, ...refreshed }
-            await store.update(taskId, { review: task.review })
+            await store.update(taskId, current => disposed ? undefined : ({ review: task.review }))
           }
         } catch (error) {
           ctx.logger?.warn?.(`session-collab: review fallback routes could not be refreshed for ${taskId}: ${error?.message || error}`)
@@ -747,16 +1019,17 @@ export function createCollaborationService(ctx, config = {}) {
           target = await acquireAgent(task.targetSessionId, task.requesterId)
         }
       } catch (error) {
+        if (disposed) return
         const text = error instanceof Error ? error.message : String(error)
         const irreversible = isIrreversibleTargetError(error)
-        await store.update(taskId, {
+        await store.update(taskId, current => disposed ? undefined : ({
           status: 'failed',
           failureStage: irreversible ? 'target-unavailable' : 'resume',
           deliveryError: irreversible
             ? `${text}；目标会话已脱离宿主会话存储，无法在原会话恢复，请来源会话重新发起审查。`
             : text,
           autoRecoverable: !irreversible && error?.autoRecoverable !== false,
-        })
+        }))
         return
       }
       if (taskKind === 'delegate' && !task.review?.existingSession && reviewRouteRefresher) {
@@ -771,28 +1044,32 @@ export function createCollaborationService(ctx, config = {}) {
               task.review = { ...(task.review || {}), ...refreshed }
             }
           } catch (error) {
+            if (disposed) return
             ctx.logger?.warn?.(`session-collab: delegate fallback routes could not be refreshed for ${taskId}: ${error?.message || error}`)
           }
         }
       }
       if (task.review && JSON.stringify(task.review) !== reviewSnapshot) {
-        await store.update(taskId, { review: task.review })
+        if (disposed) return
+        await store.update(taskId, current => disposed ? undefined : ({ review: task.review }))
       }
       const existingRoots = Array.isArray(task.readOnlyReferenceRoots) ? task.readOnlyReferenceRoots : []
       if (JSON.stringify(existingRoots) !== JSON.stringify(readOnlyRootsSnapshot)) {
         task.readOnlyReferenceRoots = [...readOnlyRootsSnapshot]
-        await store.update(taskId, { readOnlyReferenceRoots: [...readOnlyRootsSnapshot] })
+        if (disposed) return
+        await store.update(taskId, current => disposed ? undefined : ({ readOnlyReferenceRoots: [...readOnlyRootsSnapshot] }))
       }
       const message = makeUserMessage(buildTaskPrompt(task), task.requesterId)
       try {
         if (typeof writeSafetyInstaller?.ensureAgent !== 'function') throw new Error('write safety guard installer is unavailable')
         await writeSafetyInstaller.ensureAgent(target)
       } catch (error) {
-        await store.update(taskId, {
+        if (disposed) return
+        await store.update(taskId, current => disposed ? undefined : ({
           status: 'failed',
           failureStage: 'write-safety',
           deliveryError: error instanceof Error ? error.message : String(error),
-        })
+        }))
         return
       }
       let stopFallback
@@ -801,41 +1078,51 @@ export function createCollaborationService(ctx, config = {}) {
           stopFallback = fallbackAttacher({ ctx, service, task, agent: target, message })
           fallbackHandles.set(taskId, stopFallback)
         }
+        if (disposed) {
+          stopFallback?.()
+          fallbackHandles.delete(taskId)
+          return
+        }
         await target.followup(message)
-        const delivery = await store.transition(taskId, ['dispatching'], {
+        if (disposed) {
+          stopFallback?.()
+          fallbackHandles.delete(taskId)
+          return
+        }
+        const delivery = await store.transition(taskId, ['dispatching'], current => disposed ? undefined : ({
           status: 'dispatched',
           dispatchedAt: new Date().toISOString(),
           deliveryMessageId: message.id,
-        })
+        }))
         if (delivery.changed) stopFallback?.dispatched?.()
         else { stopFallback?.(); fallbackHandles.delete(taskId) }
       } catch (error) {
         stopFallback?.()
         fallbackHandles.delete(taskId)
+        if (disposed) return
         const text = error instanceof Error ? error.message : String(error)
         if (isIrreversibleTargetError(error)) {
-          await store.transition(taskId, ['dispatching'], {
+          await store.transition(taskId, ['dispatching'], current => disposed ? undefined : ({
             status: 'failed',
             failureStage: 'target-unavailable',
             deliveryError: `${text}；目标会话已脱离宿主会话存储，无法在原会话恢复，请来源会话重新发起审查。`,
             autoRecoverable: false,
-          })
+          }))
           return
         }
-        await store.transition(taskId, ['dispatching'], {
+        await store.transition(taskId, ['dispatching'], current => disposed ? undefined : ({
           status: 'delivery-unknown',
           deliveryError: text,
-        })
+        }))
       }
     })
   }
 
   function trackNotification(task) {
+    if (disposed) return Promise.resolve()
     const existing = notificationRuns.get(task.id)
     if (existing) return existing
-    const run = notifyRequester(task).catch(error => {
-      ctx.logger?.warn?.(`session-collab: notification retry failed: ${error?.message || error}`)
-    }).finally(() => {
+    const run = trackInFlight(notifyRequester(task), `notification for ${task.id}`).finally(() => {
       if (notificationRuns.get(task.id) === run) notificationRuns.delete(task.id)
     })
     notificationRuns.set(task.id, run)
@@ -844,7 +1131,9 @@ export function createCollaborationService(ctx, config = {}) {
 
   async function runPumpPass() {
     await initialize()
+    if (disposed) return
     const tasks = (await store.list()).sort(taskSort)
+    if (disposed) return
     for (const task of tasks) {
       if (!['completed', 'failed'].includes(task.status) || task.notificationStatus !== 'pending' || notificationRuns.has(task.id)) continue
       trackNotification(task)
@@ -858,12 +1147,12 @@ export function createCollaborationService(ctx, config = {}) {
       if (task.status !== 'queued' || activeTargets.has(task.targetSessionId)) continue
       activeTargets.add(task.targetSessionId)
       const dispatching = { taskId: task.id, promise: undefined }
-      dispatching.promise = dispatch(task.id).catch(error => {
+      dispatching.promise = trackInFlight(dispatch(task.id).catch(error => {
         ctx.logger?.error?.(`session-collab: task dispatch failed: ${error?.stack || error}`)
       }).finally(() => {
         if (dispatchingTargets.get(task.targetSessionId) === dispatching) dispatchingTargets.delete(task.targetSessionId)
         void pump()
-      })
+      }), `dispatch ${task.id}`)
       dispatchingTargets.set(task.targetSessionId, dispatching)
     }
   }
@@ -880,9 +1169,9 @@ export function createCollaborationService(ctx, config = {}) {
     if (disposed) return Promise.resolve()
     pumpRequested = true
     if (!pumpPromise) {
-      pumpPromise = runPump().catch((error) => {
+      pumpPromise = trackInFlight(runPump().catch((error) => {
         ctx.logger?.error?.(`session-collab: queue pump failed: ${error?.stack || error}`)
-      }).finally(() => {
+      }), 'queue pump').finally(() => {
         pumpPromise = undefined
         if (pumpRequested && !disposed) void pump()
       })
@@ -987,24 +1276,21 @@ export function createCollaborationService(ctx, config = {}) {
       }
       if (route.provider && route.model) taskMetadata.modelRoute = route
     }
-    const created = await (async () => {
-      await initialize()
-      return store.create({
-        ...taskMetadata,
-        requesterId: requester,
-        targetSessionId,
-        repoPath,
-        repositoryKey,
-        accessMode: access.accessMode,
-        writeScopes: access.writeScopes,
-        taskKind: review ? 'review' : 'delegate',
-        ...(review && { review, participants: [{ sessionId: requester, role: 'requester' }, { sessionId: targetSessionId, role: 'reviewer' }] }),
-        ...(roleTag !== undefined && { roleTag }),
-        task,
-        acceptance,
-        requestId: requestId || undefined,
-      })
-    })()
+    const created = await createTaskWithAutonomy({
+      ...taskMetadata,
+      requesterId: requester,
+      targetSessionId,
+      repoPath,
+      repositoryKey,
+      accessMode: access.accessMode,
+      writeScopes: access.writeScopes,
+      taskKind: review ? 'review' : 'delegate',
+      ...(review && { review, participants: [{ sessionId: requester, role: 'requester' }, { sessionId: targetSessionId, role: 'reviewer' }] }),
+      ...(roleTag !== undefined && { roleTag }),
+      task,
+      acceptance,
+      requestId: requestId || undefined,
+    }, exec)
     if (options?.deferDelivery !== true) await waitForAbort(() => pumpTask(created.task.id), exec?.signal)
     const tasks = await store.list()
     const current = tasks.find((row) => row.id === created.task.id) || created.task
@@ -1068,6 +1354,8 @@ export function createCollaborationService(ctx, config = {}) {
         queuePosition: task.status === 'queued' ? index + 1 : 0,
         ...(task.result && { result: task.result }),
         ...(task.deliveryError && { deliveryError: task.deliveryError }),
+        ...(task.stopRequestedAt && { stopRequestedAt: task.stopRequestedAt }),
+        ...(task.stoppedAt && { stoppedAt: task.stoppedAt }),
         notificationStatus: task.notificationStatus,
         ...(task.notificationMessageId && { notificationMessageId: task.notificationMessageId }),
         ...(task.notificationTarget && { notificationTarget: task.notificationTarget }),
@@ -1075,7 +1363,12 @@ export function createCollaborationService(ctx, config = {}) {
         ...(task.notificationError && { notificationError: task.notificationError }),
       }
     })
-    return JSON.parse(JSON.stringify({ version: currentPluginVersion(), tasks: items, truncated: selected.length > items.length }))
+    return JSON.parse(JSON.stringify({
+      version: currentPluginVersion(),
+      tasks: items,
+      truncated: selected.length > items.length,
+      autonomyBudget: autonomySnapshot(exec),
+    }))
   }
 
   async function progress(args, exec) {
@@ -1109,14 +1402,16 @@ export function createCollaborationService(ctx, config = {}) {
       : []
     const artifacts = normalizeTaskArtifacts(args?.artifacts)
     const checks = normalizeTaskChecks(args?.checks)
+    if (disposed) throw new Error('session-collab was disposed')
     await initialize()
+    if (disposed) throw new Error('session-collab was disposed')
     const task = (await store.list()).find((row) => row.id === taskId)
     if (!task) throw new Error(`unknown collaboration task: ${taskId}`)
     if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator session can submit this task result')
     const result = { summary, changedFiles, openIssues }
     if (artifacts !== undefined) result.artifacts = artifacts
     if (checks !== undefined) result.checks = checks
-    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], {
+    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed || current.stopRequestedAt ? undefined : ({
       status: 'completed',
       completedAt: new Date().toISOString(),
       result,
@@ -1124,12 +1419,13 @@ export function createCollaborationService(ctx, config = {}) {
       deliveryError: undefined,
       notificationStatus: 'pending',
       notificationError: undefined,
-    })
+    }))
     if (completion.changed) {
       await notifyArchive('onTaskCompleted', task.targetSessionId, taskId)
       fallbackHandles.get(taskId)?.()
       fallbackHandles.delete(taskId)
       await trackNotification(completion.task)
+      if (disposed) return { taskId, status: 'completed', notificationStatus: completion.task.notificationStatus, message: '结果已保存；服务已停止，未继续唤醒或调度。' }
       await pumpNextForTarget(task.targetSessionId)
       return {
         taskId,
@@ -1180,6 +1476,40 @@ export function createCollaborationService(ctx, config = {}) {
     return { removed: removed.length, ids: removed }
   }
 
+  async function previewStaleFailures(options = {}) {
+    await initialize()
+    const now = Number.isFinite(options.now) ? options.now : Date.now()
+    const candidates = []
+    const skipped = {}
+    for (const task of await store.list()) {
+      const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
+      let reason = 'not-eligible'
+      if (isStaleUnresolvedTask(task, now)) {
+        candidates.push({ id: task.id, status: task.status, ageMs: Math.max(0, now - at), updatedAt: task.updatedAt })
+        continue
+      }
+      if (!['failed', 'delivery-unknown'].includes(task.status)) reason = 'status:' + (task.status || 'unknown')
+      else if (['pending', 'sending', 'sent', 'unknown', 'failed'].includes(task.notificationStatus)) reason = 'notification:' + task.notificationStatus
+      else if (!Number.isFinite(at)) reason = 'invalid-time'
+      else reason = 'younger-than-24-hours'
+      skipped[reason] = (skipped[reason] || 0) + 1
+    }
+    return { dryRun: true, candidateCount: candidates.length, candidates, skipped }
+  }
+
+  async function cleanupStaleFailureCandidates(candidateIds, options = {}) {
+    await initialize()
+    if (!Array.isArray(candidateIds)) throw new TypeError('candidateIds must be an array')
+    const now = Number.isFinite(options.now) ? options.now : Date.now()
+    const byId = new Set(candidateIds.filter(id => typeof id === 'string'))
+    const removed = []
+    for (const task of (await store.list()).filter(row => byId.has(row.id) && isStaleUnresolvedTask(row, now))) {
+      const result = await store.remove(task.id, [task.status], task.updatedAt)
+      if (result?.changed) removed.push(task.id)
+    }
+    return { removed: removed.length, ids: removed, retained: Math.max(0, byId.size - removed.length) }
+  }
+
   async function cancel(args, exec) {
     const actor = callerId(exec)
     const taskId = text(args?.taskId, 'taskId', { max: 256 })
@@ -1192,6 +1522,44 @@ export function createCollaborationService(ctx, config = {}) {
     await notifyArchive('onTaskCancelled', task.targetSessionId, taskId)
     await pumpNextForTarget(task.targetSessionId)
     return { taskId, status: 'cancelled' }
+  }
+
+  async function stop(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    await initialize()
+    const task = (await store.list()).find(row => row.id === taskId)
+    if (!task) throw Object.assign(new Error(`unknown collaboration task: ${taskId}`), { rpcCode: 'not-found' })
+    if (task.requesterId !== actor) throw Object.assign(new Error('only the requesting session can stop this task'), { rpcCode: 'forbidden' })
+    if (task.status === 'queued') return cancel({ taskId }, exec)
+    if (task.status !== 'dispatched') {
+      throw Object.assign(new Error(`task ${taskId} cannot be stopped from status ${task.status}`), { rpcCode: 'conflict' })
+    }
+    if (task.stopRequestedAt) return { taskId, status: 'stop-requested' }
+    const target = getAgents()?.get?.(task.targetSessionId)
+    if (target?.status !== 'running' || typeof target?.steer !== 'function') {
+      throw Object.assign(new Error('宿主未提供目标会话 steer 接口，无法安全停止正在运行的任务。'), { rpcCode: 'unsupported' })
+    }
+    const requestedAt = new Date().toISOString()
+    const claimed = await store.transition(taskId, ['dispatched'], current => !disposed && !current.stopRequestedAt ? {
+      stopRequestedAt: requestedAt,
+    } : undefined)
+    if (!claimed.changed) {
+      const current = claimed.task
+      if (current?.stopRequestedAt) return { taskId, status: 'stop-requested' }
+      throw Object.assign(new Error(`task ${taskId} changed before the stop request was saved`), { rpcCode: 'conflict' })
+    }
+    const message = makeUserMessage(
+      `任务 ${taskId} 的发起会话请求停止。请立即停止该任务的后续修改、命令和其他工作，不要继续自动续跑；安全地结束当前回合，并简短说明已完成部分与当前状态。`,
+      task.requesterId,
+    )
+    try {
+      await target.steer(message)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: stop request delivery is unknown for ${taskId}: ${error?.message || error}`)
+      throw Object.assign(new Error(`停止请求的投递结果未知；任务仍保持占用，等待目标回合结束后确认：${error?.message || error}`), { rpcCode: 'delivery-unknown' })
+    }
+    return { taskId, status: 'stop-requested' }
   }
 
   async function recover(args, exec) {
@@ -1246,12 +1614,12 @@ export function createCollaborationService(ctx, config = {}) {
     })
     ctx.inject(['workspaceRegistry'], () => {
       if (disposed) return
-      void initialize().then(async () => {
+      void startInFlight(() => initialize().then(async () => {
         if (disposed || recoveryDone) return
         recoveryDone = await recoverInterruptedTasks()
         if (disposed) return
         if (recoveryDone) await pump()
-      }).catch(error => ctx.logger?.warn?.(`session-collab: deferred recovery failed: ${error?.message || error}`))
+      }), 'deferred recovery')
     })
   }
 
@@ -1268,15 +1636,55 @@ export function createCollaborationService(ctx, config = {}) {
       stopTurnGuard = undefined
       deliveredTaskMessages.clear()
       lastAssistantByTurn.clear()
+      lastUserMessageBySession.clear()
+      continuationMessageIds.clear()
       autoContinuationCounts.clear()
       disposePromise = (async () => {
-        if (pumpPromise) await pumpPromise
-        await Promise.allSettled([...dispatchingTargets.values()].map(({ promise }) => promise))
-        await Promise.allSettled([...activeNotificationSends.values()])
-        await flushClaimedNotifications()
+        const deadline = Date.now() + DISPOSE_DRAIN_TIMEOUT_MS
+        const resetUnsent = (async () => {
+          for (const task of await store.list()) {
+            if (!['completed', 'failed'].includes(task.status) || task.notificationStatus !== 'sending' || task.notificationMessageId) continue
+            await store.update(task.id, current => !drainExpired && current.notificationStatus === 'sending' && !current.notificationMessageId
+              ? { notificationStatus: 'pending' }
+              : undefined)
+          }
+        })()
+        if (!await waitWithinDeadline(resetUnsent, deadline)) {
+          drainExpired = true
+          ctx.logger?.warn?.('session-collab: dispose drain timed out while restoring unsent notifications')
+        }
+        while (inFlight.size > 0) {
+          const pending = Promise.allSettled([...inFlight.keys()])
+          if (!await waitWithinDeadline(pending, deadline)) {
+            drainExpired = true
+            ctx.logger?.warn?.(`session-collab: dispose drain timed out with ${inFlight.size} in-flight operation(s): ${[...inFlight.values()].join(', ')}`)
+            break
+          }
+        }
+        if (!drainExpired && notificationReceipts.size > 0) {
+          await Promise.resolve()
+          const flushed = await waitWithinDeadline(flushClaimedNotifications().catch(error => {
+            ctx.logger?.warn?.(`session-collab: notification claims could not be flushed during disposal: ${error?.message || error}`)
+          }), deadline)
+          if (!flushed) {
+            drainExpired = true
+            ctx.logger?.warn?.('session-collab: dispose drain timed out while flushing notification claims')
+          }
+        }
         notificationReceipts.clear()
-        await writeSafetyInstaller?.()
-        await Promise.allSettled([...ownedAgents.values()].map(async (handle) => handle?.dispose?.()))
+        stopNotificationClaims?.()
+        const cleanup = Promise.resolve().then(() => writeSafetyInstaller?.()).catch(error => {
+          ctx.logger?.warn?.(`session-collab: write safety cleanup failed: ${error?.message || error}`)
+        })
+        if (!await waitWithinDeadline(cleanup, deadline)) {
+          drainExpired = true
+          ctx.logger?.warn?.('session-collab: dispose drain timed out while releasing write safety guards')
+        }
+        const agentCleanup = Promise.allSettled([...ownedAgents.values()].map(async handle => handle?.dispose?.()))
+        if (!await waitWithinDeadline(agentCleanup, deadline)) {
+          drainExpired = true
+          ctx.logger?.warn?.(`session-collab: dispose drain timed out while releasing ${ownedAgents.size} owned agent(s)`)
+        }
         ownedAgents.clear()
       })()
     }
@@ -1336,6 +1744,9 @@ export function createCollaborationService(ctx, config = {}) {
     },
     setReviewAcquirer(value) { reviewAcquirer = value },
     setReviewRouteRefresher(value) { reviewRouteRefresher = value },
+    setAutonomyPolicy,
+    getAutonomyBudget: autonomySnapshot,
+    assertAutonomyBudget,
     setReadOnlyRootsProvider(value) {
       if (value !== undefined && typeof value !== 'function') throw new TypeError('read-only roots provider must be a function')
       readOnlyRootsProvider = value
@@ -1345,7 +1756,9 @@ export function createCollaborationService(ctx, config = {}) {
     setFallbackAttacher(value) { fallbackAttacher = value },
     notifyTask,
     cleanupStaleFailures,
-    tools: { delegate, status, progress, finish, cancel, recover },
+    previewStaleFailures,
+    cleanupStaleFailureCandidates,
+    tools: { delegate, status, progress, finish, cancel, stop, recover },
     replayTaskEvents: options => store.replayTaskEvents(options),
     latestTaskEventSeq: () => store.latestTaskEventSeq(),
     pump,
