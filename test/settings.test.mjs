@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_REVIEW_SETTINGS, loadSettings, normalizeSettings, saveSettings, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
+import { DEFAULT_REVIEW_SETTINGS, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveWorkspacePolicy, saveSettings, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
 
 test('maxConcurrent defaults to unlimited and keeps historical finite values', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-settings-'))
@@ -44,6 +44,7 @@ test('new flat product settings persist while retaining the legacy concurrency v
   assert.equal(settings.hideArchivedCollabSessions, true)
   assert.equal(settings.collabProactivity, 'normal')
   assert.equal(settings.maxAutoCollabPerTask, 0)
+  assert.deepEqual(settings.workspacePolicies, {})
   assert.equal(settings.reviewFullAccess, true)
   assert.equal(settings.reviewSubagents, true)
   assert.equal(settings.temporaryArchiveMinutes, 30)
@@ -127,6 +128,34 @@ test('product settings strictly validate types, nonnegative safe durations, and 
   })
   for (const value of [null, [], { unknown: { provider: 'ziro-me', model: 'gpt-6-astra' } }, { review: {} }, { review: { provider: 'ziro-me' } }, { research: { provider: 'openminds-me', model: 'x', reasoningEffort: 'turbo' } }, { develop: { provider: 'p', model: 'm', unknown: true } }]) {
     assert.throws(() => normalizeSettings({ roleModelRoutes: value }), /roleModelRoutes|role model route/)
+  }
+})
+
+test('workspace policies normalize optional overrides and resolve by workspace id before cwd', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-workspace-policy-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const registry = { list() { return [{ id: 'workspace-off', path: root, sessionIds: ['session-off'] }] } }
+  const settings = normalizeSettings({ collabProactivity: 'normal', maxAutoCollabPerTask: 4, workspacePolicies: {
+    'workspace-off': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2 },
+    'workspace-partial': {},
+  } })
+  assert.deepEqual(settings.workspacePolicies, {
+    'workspace-off': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2 },
+    'workspace-partial': {},
+  })
+  assert.deepEqual(normalizeWorkspacePolicies({ ' workspace-off ': { enabled: true } }), { 'workspace-off': { enabled: true } })
+  assert.deepEqual(resolveWorkspacePolicy(settings, { workspaceId: 'workspace-off', cwd: path.join(root, 'repo'), workspaceRegistry: registry }), {
+    enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2, workspaceId: 'workspace-off', workspaceKnown: true, policySource: 'workspace',
+  })
+  assert.deepEqual(resolveWorkspacePolicy(settings, { sessionId: 'session-cwd', cwd: path.join(root, 'repo'), workspaceRegistry: registry }), {
+    enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2, workspaceId: 'workspace-off', workspaceKnown: true, policySource: 'workspace',
+  })
+  const unknown = resolveWorkspacePolicy(settings, { workspaceId: 'workspace-unknown', workspaceRegistry: registry })
+  assert.equal(unknown.policySource, 'global')
+  assert.equal(unknown.enabled, undefined)
+  assert.equal(unknown.workspaceId, 'workspace-unknown')
+  for (const value of [null, [], { 'workspace-off': [] }, { 'workspace-off': { enabled: 'false' } }, { 'workspace-off': { proactivity: 'turbo' } }, { 'workspace-off': { maxAutoCollabPerTask: -1 } }, { 'workspace-off': { unknown: true } }]) {
+    assert.throws(() => normalizeWorkspacePolicies(value), /workspacePolicies/)
   }
 })
 

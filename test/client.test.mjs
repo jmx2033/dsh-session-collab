@@ -802,6 +802,11 @@ test('new flat settings preserve defaults and validate booleans, numbers and vie
   assert.equal(ui.DEFAULTS.maxAutoCollabPerTask, 0)
   assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, maxAutoCollabPerTask: '3' }).maxAutoCollabPerTask, 3)
   for (const value of ['', ' ', null, -1, 1.5, 'abc']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, maxAutoCollabPerTask: value }), /自动协作上限/)
+  assert.deepEqual(plain(ui.DEFAULTS.workspacePolicies), {})
+  const policies = ui.settingsPatch({ ...ui.DEFAULTS, workspacePolicies: { 'workspace-off': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: '2' } } }).workspacePolicies
+  assert.deepEqual(plain(policies), { 'workspace-off': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2 } })
+  assert.deepEqual(plain(ui.resolveWorkspacePolicy({ ...ui.DEFAULTS, workspacePolicies: policies }, { workspaceId: 'workspace-off', cwd: 'D:\\workspace\\repo' }, [{ id: 'workspace-off', path: 'D:\\workspace' }])), { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2, workspaceId: 'workspace-off', policySource: 'workspace' })
+  for (const value of [null, [], { 'workspace-off': { enabled: 'false' } }, { 'workspace-off': { proactivity: 'turbo' } }, { 'workspace-off': { maxAutoCollabPerTask: -1 } }, { 'workspace-off': { unknown: true } }]) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, workspacePolicies: value }), /工作区策略/)
   assert.equal(normalized.defaultView, 'relationships')
   assert.equal(normalized.temporaryArchiveMinutes, 30)
   assert.equal(normalized.reusedArchiveHours, 24)

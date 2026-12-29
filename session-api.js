@@ -46,6 +46,8 @@ export const TASK_EVENT_TYPES = Object.freeze([
   'task.cancelled',
   'task.recovered',
   'task.delivery-unknown',
+  'task.stop-requested',
+  'task.stopped',
   'task.notification-consumed',
 ])
 export const TASK_EVENT_REPLAY_DEFAULT_LIMIT = 100

@@ -1004,6 +1004,27 @@ test('settings reject legacy dispatch-limit edits and invalid product values', a
   assert.deepEqual(calls, ['update', 'pump'])
 })
 
+test('settings update accepts workspace policy overrides and rejects malformed policies', async t => {
+  const { call, service } = await setup(t)
+  service.pump = async () => {}
+  const policy = { 'workspace-main': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 3 } }
+  const accepted = await call('settings/update', { patch: { workspacePolicies: policy } })
+  assert.equal(accepted.ok, true)
+  assert.deepEqual(accepted.value.settings.workspacePolicies, policy)
+  for (const bad of [
+    null,
+    [],
+    { 'workspace-main': { enabled: 'false' } },
+    { 'workspace-main': { proactivity: 'turbo' } },
+    { 'workspace-main': { maxAutoCollabPerTask: -1 } },
+    { 'workspace-main': { unknown: true } },
+  ]) {
+    const rejected = await call('settings/update', { patch: { workspacePolicies: bad } })
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.error.code, 'invalid-input')
+  }
+})
+
 test('archiveConcurrency accepts 0 and safe values without changing dispatch compatibility', async t => {
   const { call, calls, service } = await setup(t)
   service.pump = async () => { calls.push('pump') }

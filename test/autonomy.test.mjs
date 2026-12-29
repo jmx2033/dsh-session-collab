@@ -26,10 +26,11 @@ const contract = (name, fn) => test(name, { skip: !host && 'installed DSH prompt
 const policyName = 'session-collab:review-policy'
 const toolNames = ['collab_delegate', 'collab_status', 'collab_finish', 'collab_cancel', 'collab_recover', 'collab_progress', 'collab_spawn', 'collab_review']
 
-async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0) {
+async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0, workspacePolicies = {}) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'session-collab-autonomy-'))
   const root = new host.Context()
   root.provide('sessionProjections', { async register() { return () => {} } })
+  root.provide('workspaceRegistry', { list() { return [{ id: 'workspace-off', path: temp, sessionIds: ['session-workspace-off'] }] }, archivedSessionIds: [] })
   await root.plugin(host.SystemPrompt, {})
   await root.plugin(host.ToolsService, {})
   let disposeRoot
@@ -48,7 +49,7 @@ async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0) {
     root.tools.setExecutor({ describe: schemas => ({ schemas }) })
   }
   root.provide('connection', { fetch: { register() { return () => {} } } })
-  const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp, collabProactivity: proactivity, maxAutoCollabPerTask } })
+  const fiber = root.plugin(plugin, { stateFile: path.join(temp, 'tasks.json'), reviewSettings: { defaultWorkspace: temp, collabProactivity: proactivity, maxAutoCollabPerTask, workspacePolicies } })
   await fiber.await()
   await new Promise(resolve => setImmediate(resolve))
   await fiber.await()
@@ -64,8 +65,8 @@ async function fixture(t, proactivity = 'normal', maxAutoCollabPerTask = 0) {
       }
     }
   })
-  async function source(id = 'session-source') {
-    const agent = { id }
+  async function source(id = 'session-source', options = {}) {
+    const agent = { id, session: { id, header: { id, cwd: options.cwd || temp, ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}) } } }
     const scope = host.createScope(root, agent)
     t.after(() => scope.dispose())
     let scoped
@@ -135,6 +136,35 @@ contract('maxAutoCollabPerTask defaults unlimited and applies only when configur
   await service.reviews.updateSettings({ maxAutoCollabPerTask: 0 })
   const refreshed = policy(await limited.root.systemPrompt.assemble(limitedSource.context))
   assert.doesNotMatch(refreshed, /每任务自动发起的协作不超过 \d+ 个/)
+})
+
+contract('workspace policy overrides prompt and autonomy budget while explicit requests still bypass it', async t => {
+  const configured = await fixture(t, 'normal', 4, {
+    'workspace-off': { enabled: false, proactivity: 'high', maxAutoCollabPerTask: 2 },
+  })
+  const source = await configured.source('session-workspace-off', { workspaceId: 'workspace-off' })
+  const text = policy(await configured.root.systemPrompt.assemble(source.context))
+  assert.match(text, /本工作区覆盖策略/)
+  assert.match(text, /已静默同砚自动协作/)
+  assert.doesNotMatch(text, /保持积极.*避免重复派发/)
+
+  const service = configured.root.get('sessionCollab')
+  const budget = service.getAutonomyBudget({ sourceSessionId: 'session-workspace-off' })
+  assert.equal(budget.policySource, 'workspace')
+  assert.equal(budget.workspaceId, 'workspace-off')
+  assert.equal(budget.enabled, false)
+  assert.equal(budget.proactivity, 'high')
+  assert.equal(budget.limit, 2)
+  assert.equal(budget.blocked, true)
+  await assert.rejects(service.assertAutonomyBudget({}, { agent: source.agent }), error => error?.code === 'autonomy-limit')
+  const explicit = await service.assertAutonomyBudget({}, { agent: source.agent, explicit: true })
+  assert.equal(explicit.blocked, false)
+  assert.equal(explicit.explicit, true)
+
+  const cwdSource = await configured.source('session-cwd-off', { cwd: path.join(source.agent.session.header.cwd, 'repo') })
+  const cwdText = policy(await configured.root.systemPrompt.assemble(cwdSource.context))
+  assert.match(cwdText, /本工作区覆盖策略/)
+  assert.equal(configured.root.get('sessionCollab').getAutonomyBudget({ sourceSessionId: 'session-cwd-off' }).policySource, 'workspace')
 })
 
 contract('saving collabProactivity updates the live prompt policy', async t => {

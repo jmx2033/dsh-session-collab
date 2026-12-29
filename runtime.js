@@ -8,6 +8,7 @@ import { collabRolePolicy, getBuiltinCollabRole } from './collab-roles.js'
 import { withTargetSessionLease } from './archive.js'
 import { normalizeTaskArtifacts, normalizeTaskChecks } from './session-api.js'
 import { PLUGIN_VERSION } from './version.js'
+import { resolveWorkspacePolicy } from './settings.js'
 
 function currentPluginVersion() {
   try {
@@ -71,6 +72,9 @@ function autonomyLimitError(snapshot) {
     blocked: true,
     scope: snapshot.scope,
     proactivity: snapshot.proactivity,
+    enabled: snapshot.enabled,
+    workspaceId: snapshot.workspaceId,
+    policySource: snapshot.policySource,
   }
   return error
 }
@@ -237,7 +241,7 @@ export function createCollaborationService(ctx, config = {}) {
   const DISPOSE_DRAIN_TIMEOUT_MS = Number.isSafeInteger(config.disposeDrainTimeoutMs)
     ? Math.min(30_000, Math.max(1, config.disposeDrainTimeoutMs))
     : 2000
-  let autonomyPolicy = { collabProactivity: 'normal', maxAutoCollabPerTask: 0 }
+  let autonomyPolicy = { collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {} }
   const autonomyLedger = new Map()
   const autonomyLocks = new Map()
 
@@ -267,6 +271,39 @@ export function createCollaborationService(ctx, config = {}) {
     return completed
   }
   const autonomyObservedScopes = new Map()
+  const autonomyObservedContexts = new Map()
+
+  function autonomySourceContext(execOrOptions, sourceSessionId) {
+    const agent = execOrOptions?.agent
+    const session = agent?.session
+    const header = session?.header
+    return {
+      sessionId: sourceSessionId,
+      workspaceId: typeof execOrOptions?.workspaceId === 'string' && execOrOptions.workspaceId.trim()
+        ? execOrOptions.workspaceId.trim()
+        : typeof header?.workspaceId === 'string' && header.workspaceId.trim()
+          ? header.workspaceId.trim()
+          : typeof session?.workspaceId === 'string' && session.workspaceId.trim() ? session.workspaceId.trim() : undefined,
+      cwd: typeof execOrOptions?.cwd === 'string' && execOrOptions.cwd.trim()
+        ? execOrOptions.cwd.trim()
+        : typeof header?.cwd === 'string' && header.cwd.trim()
+          ? header.cwd.trim()
+          : typeof session?.cwd === 'string' && session.cwd.trim() ? session.cwd.trim() : undefined,
+      workspaceRegistry: getService?.('workspaceRegistry'),
+    }
+  }
+
+  function resolveAutonomyPolicy(execOrOptions = {}) {
+    const isExec = Boolean(execOrOptions?.agent && typeof execOrOptions.agent.id === 'string')
+    const sourceSessionId = isExec
+      ? execOrOptions.agent.id
+      : (typeof execOrOptions?.sourceSessionId === 'string' && execOrOptions.sourceSessionId.trim() ? execOrOptions.sourceSessionId.trim() : 'unscoped')
+    const context = isExec
+      ? autonomySourceContext(execOrOptions, sourceSessionId)
+      : { ...(autonomyObservedContexts.get(sourceSessionId) || { sessionId: sourceSessionId, workspaceRegistry: getService?.('workspaceRegistry') }), ...execOrOptions }
+    if (!isExec && sourceSessionId !== 'unscoped') autonomyObservedContexts.set(sourceSessionId, context)
+    return resolveWorkspacePolicy(autonomyPolicy, context)
+  }
 
   function autonomySnapshot(execOrOptions = {}) {
     const isExec = Boolean(execOrOptions?.agent && typeof execOrOptions.agent.id === 'string')
@@ -277,24 +314,31 @@ export function createCollaborationService(ctx, config = {}) {
     const scope = isExec
       ? autonomyScope(exec, sourceSessionId)
       : (autonomyObservedScopes.get(sourceSessionId) || autonomyScope(undefined, sourceSessionId))
-    if (isExec) autonomyObservedScopes.set(sourceSessionId, scope)
+    if (isExec) {
+      autonomyObservedScopes.set(sourceSessionId, scope)
+      autonomyObservedContexts.set(sourceSessionId, autonomySourceContext(execOrOptions, sourceSessionId))
+    }
+    const effective = resolveAutonomyPolicy(execOrOptions)
     const used = autonomyLedger.get(scope.key)?.used || 0
-    const limit = autonomyPolicy.maxAutoCollabPerTask
+    const limit = effective.maxAutoCollabPerTask
     const explicit = exec?.explicit === true
-    const blocked = !explicit && (autonomyPolicy.collabProactivity === 'manual' || (limit > 0 && used >= limit))
+    const blocked = !explicit && (effective.enabled === false || effective.proactivity === 'manual' || (limit > 0 && used >= limit))
     return {
       used,
       limit,
       blocked,
       scope: scope.label,
-      proactivity: autonomyPolicy.collabProactivity,
+      proactivity: effective.proactivity,
+      enabled: effective.enabled,
+      workspaceId: effective.workspaceId,
+      policySource: effective.policySource,
       explicit,
     }
   }
 
   function rejectAutonomy(snapshot) {
     const error = autonomyLimitError(snapshot)
-    ctx.logger?.warn?.(`session-collab: autonomy-limit scope=${snapshot.scope} used=${snapshot.used} limit=${snapshot.limit} proactivity=${snapshot.proactivity}`)
+    ctx.logger?.warn?.(`session-collab: autonomy-limit scope=${snapshot.scope} used=${snapshot.used} limit=${snapshot.limit} proactivity=${snapshot.proactivity} enabled=${snapshot.enabled} workspace=${snapshot.workspaceId || 'unknown'} policy=${snapshot.policySource}`)
     throw error
   }
 
@@ -302,6 +346,9 @@ export function createCollaborationService(ctx, config = {}) {
     autonomyPolicy = {
       collabProactivity: normalizeAutonomyProactivity(policy.collabProactivity),
       maxAutoCollabPerTask: normalizeAutonomyLimit(policy.maxAutoCollabPerTask),
+      workspacePolicies: policy.workspacePolicies && typeof policy.workspacePolicies === 'object' && !Array.isArray(policy.workspacePolicies)
+        ? policy.workspacePolicies
+        : {},
     }
     return { ...autonomyPolicy }
   }
@@ -1527,6 +1574,7 @@ export function createCollaborationService(ctx, config = {}) {
   async function stop(args, exec) {
     const actor = callerId(exec)
     const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    exec?.signal?.throwIfAborted()
     await initialize()
     const task = (await store.list()).find(row => row.id === taskId)
     if (!task) throw Object.assign(new Error(`unknown collaboration task: ${taskId}`), { rpcCode: 'not-found' })
@@ -1540,6 +1588,7 @@ export function createCollaborationService(ctx, config = {}) {
     if (target?.status !== 'running' || typeof target?.steer !== 'function') {
       throw Object.assign(new Error('宿主未提供目标会话 steer 接口，无法安全停止正在运行的任务。'), { rpcCode: 'unsupported' })
     }
+    exec?.signal?.throwIfAborted()
     const requestedAt = new Date().toISOString()
     const claimed = await store.transition(taskId, ['dispatched'], current => !disposed && !current.stopRequestedAt ? {
       stopRequestedAt: requestedAt,
@@ -1554,8 +1603,11 @@ export function createCollaborationService(ctx, config = {}) {
       task.requesterId,
     )
     try {
-      await target.steer(message)
+      const pending = Promise.resolve().then(() => target.steer(message))
+      trackInFlight(pending, `stop request ${taskId}`)
+      await waitForAbort(() => pending, exec?.signal)
     } catch (error) {
+      if (error?.name === 'AbortError') throw error
       ctx.logger?.warn?.(`session-collab: stop request delivery is unknown for ${taskId}: ${error?.message || error}`)
       throw Object.assign(new Error(`停止请求的投递结果未知；任务仍保持占用，等待目标回合结束后确认：${error?.message || error}`), { rpcCode: 'delivery-unknown' })
     }
@@ -1746,6 +1798,7 @@ export function createCollaborationService(ctx, config = {}) {
     setReviewRouteRefresher(value) { reviewRouteRefresher = value },
     setAutonomyPolicy,
     getAutonomyBudget: autonomySnapshot,
+    resolveAutonomyPolicy,
     assertAutonomyBudget,
     setReadOnlyRootsProvider(value) {
       if (value !== undefined && typeof value !== 'function') throw new TypeError('read-only roots provider must be a function')

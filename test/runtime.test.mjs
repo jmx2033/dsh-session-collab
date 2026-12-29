@@ -886,6 +886,32 @@ test('a stop request suppresses continuation and closes as stopped when the targ
   assert.equal(messages.get('session-worker').length, 2)
 })
 
+test('an aborted stop tool call returns immediately while steer remains in flight', async t => {
+  const { service, repo, requesterExec, live } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'abort a stop request'), requesterExec)
+  const target = live.get('session-worker')
+  target.status = 'running'
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const completed = Promise.withResolvers()
+  target.steer = async () => {
+    entered.resolve()
+    await release.promise
+    completed.resolve()
+  }
+  const abort = new AbortController()
+  const stopping = service.tools.stop({ taskId: receipt.taskId }, { ...requesterExec, signal: abort.signal })
+  await entered.promise
+  const rejected = assert.rejects(stopping, error => error?.name === 'AbortError')
+  abort.abort()
+  setImmediate(() => release.resolve())
+  await rejected
+  await completed.promise
+  const saved = await service.getTask(receipt.taskId)
+  assert.equal(saved.status, 'dispatched')
+  assert.ok(saved.stopRequestedAt)
+})
+
 test('auto-continues a dispatched collaboration after max-tokens before finishing', async t => {
   const { service, repo, requesterExec, messages, emit } = await setup(t)
   const receipt = await service.tools.delegate(delegateArgs(repo, 'continue after token limit'), requesterExec)

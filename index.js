@@ -42,10 +42,14 @@ function normalizeAutoCollabLimit(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
-function proactivityPolicy(level, maxAutoCollabPerTask) {
+function proactivityPolicy(level, maxAutoCollabPerTask, enabled = true, policySource = 'global', workspaceId) {
+  const source = policySource === 'workspace'
+    ? `当前来源会话工作区 ${workspaceId || '未命名'} 使用本工作区覆盖策略。`
+    : `当前来源会话工作区 ${workspaceId || '未确认'} 继承全局策略。`
+  if (enabled === false) return `${source} 当前工作区已静默同砚自动协作；除非主人明确要求，不要主动发起、建议或创建协作会话。`
   const base = PROACTIVITY_POLICIES[level] || PROACTIVITY_POLICIES.normal
-  if (level === 'manual' || !(maxAutoCollabPerTask > 0)) return base
-  return `${base} 每任务自动发起的协作不超过 ${maxAutoCollabPerTask} 个。`
+  const limit = level === 'manual' || !(maxAutoCollabPerTask > 0) ? '' : ` 每任务自动发起的协作不超过 ${maxAutoCollabPerTask} 个。`
+  return `${source} ${base}${limit}`
 }
 
 function register(ctx, service, definition) {
@@ -63,7 +67,16 @@ export function apply(ctx, config = {}) {
   const service = createCollaborationService(ctx, config)
   let collabProactivity = normalizeProactivity(config?.reviewSettings?.collabProactivity)
   let maxAutoCollabPerTask = normalizeAutoCollabLimit(config?.reviewSettings?.maxAutoCollabPerTask)
-  service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
+  let workspacePolicies = config?.reviewSettings?.workspacePolicies || {}
+  const applyAutonomySettings = settings => {
+    collabProactivity = normalizeProactivity(settings?.collabProactivity)
+    maxAutoCollabPerTask = normalizeAutoCollabLimit(settings?.maxAutoCollabPerTask)
+    workspacePolicies = settings?.workspacePolicies && typeof settings.workspacePolicies === 'object' && !Array.isArray(settings.workspacePolicies)
+      ? settings.workspacePolicies
+      : {}
+    service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask, workspacePolicies })
+  }
+  applyAutonomySettings(config?.reviewSettings)
   let injectedQuery
   let backfillTimer
   let disposed = false
@@ -104,16 +117,12 @@ export function apply(ctx, config = {}) {
   service.setReadOnlyRootsProvider?.(async () => (await loadSettings(config)).readOnlyReferenceRoots)
   const reviews = createReviewService(ctx, config, service, archiver)
   void loadSettings(config).then(settings => {
-    collabProactivity = normalizeProactivity(settings.collabProactivity)
-    maxAutoCollabPerTask = normalizeAutoCollabLimit(settings.maxAutoCollabPerTask)
-    service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
+    applyAutonomySettings(settings)
   }).catch(error => ctx.logger?.warn?.('session-collab proactivity settings load failed: ' + (error?.message || error)))
   const updateReviewSettings = reviews.updateSettings
   reviews.updateSettings = async (patch) => {
     const result = await updateReviewSettings(patch)
-    collabProactivity = normalizeProactivity(result?.settings?.collabProactivity)
-    maxAutoCollabPerTask = normalizeAutoCollabLimit(result?.settings?.maxAutoCollabPerTask)
-    service.setAutonomyPolicy?.({ collabProactivity, maxAutoCollabPerTask })
+    applyAutonomySettings(result?.settings)
     await service.refreshReadOnlyRoots?.()
     try {
       await archiver.settingsChanged()
@@ -223,8 +232,17 @@ export function apply(ctx, config = {}) {
         const hasReview = Boolean(scoped.tools.get('collab_review', scope, toolSet))
         const hasSpawn = Boolean(scoped.tools.get('collab_spawn', scope, toolSet))
         if (!hasReview && !hasSpawn) return ''
+        const agent = scope?.agent || scope
+        const session = agent?.session || scope?.session
+        const header = session?.header
+        const sourceSessionId = typeof agent?.id === 'string' ? agent.id : typeof scope?.id === 'string' ? scope.id : undefined
+        const effective = service.resolveAutonomyPolicy?.({
+          sourceSessionId,
+          workspaceId: header?.workspaceId || session?.workspaceId || scope?.workspaceId,
+          cwd: header?.cwd || session?.cwd || scope?.cwd,
+        }) || { collabProactivity, maxAutoCollabPerTask, enabled: true, policySource: 'global' }
         return [
-          proactivityPolicy(collabProactivity, maxAutoCollabPerTask),
+          proactivityPolicy(effective.proactivity, effective.maxAutoCollabPerTask, effective.enabled, effective.policySource, effective.workspaceId),
           hasReview ? REVIEW_POLICY : '',
           hasSpawn ? SPAWN_POLICY : '',
         ].filter(Boolean).join('\n\n')

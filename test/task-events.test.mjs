@@ -272,7 +272,7 @@ test('public adapter contract is versioned and lists lifecycle event types', () 
   assert.equal(described.name, 'session-collab-adapter')
   for (const type of [
     'task.created', 'task.queued', 'task.dispatched', 'task.progress', 'task.completed',
-    'task.failed', 'task.cancelled', 'task.recovered', 'task.notification-consumed',
+    'task.failed', 'task.cancelled', 'task.recovered', 'task.delivery-unknown', 'task.stop-requested', 'task.stopped', 'task.notification-consumed',
   ]) assert.ok(TASK_EVENT_TYPES.includes(type), `missing ${type}`)
   assert.ok(described.taskEvents.eventTypes.includes('task.created'))
   assert.equal(described.taskEvents.version, 1)

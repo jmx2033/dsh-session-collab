@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {}, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -473,6 +473,9 @@ window.__ModuleLoader__.load({
       const normalized = { ...DEFAULTS, ...settings }
       if (typeof normalized.routePool === 'string') normalized.routePool = normalized.routePool.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
       if (typeof normalized.readOnlyReferenceRoots === 'string') normalized.readOnlyReferenceRoots = normalized.readOnlyReferenceRoots.split(/\r?\n/).map(row => row.trim()).filter(Boolean)
+      if (normalized.workspacePolicies && typeof normalized.workspacePolicies === 'object' && !Array.isArray(normalized.workspacePolicies)) {
+        normalized.workspacePolicies = { ...normalized.workspacePolicies }
+      }
       return normalized
     }
     function routePoolPatch(value) {
@@ -500,6 +503,53 @@ window.__ModuleLoader__.load({
       }
       if (roots.length > 32) throw new Error('只读参考根最多 32 条。')
       return roots
+    }
+    function workspacePoliciesPatch(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('工作区策略须为对象。')
+      const policies = {}
+      const entries = Object.entries(value)
+      if (entries.length > 256) throw new Error('工作区策略最多 256 条。')
+      for (const [rawId, rawPolicy] of entries) {
+        const workspaceId = String(rawId || '').trim()
+        if (!workspaceId || workspaceId.length > 256 || /[\u0000-\u001f\u007f]/.test(workspaceId)) throw new Error('工作区策略 ID 无效。')
+        if (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) throw new Error('工作区策略内容无效。')
+        const policy = {}
+        for (const key of Object.keys(rawPolicy)) if (!['enabled', 'proactivity', 'maxAutoCollabPerTask'].includes(key)) throw new Error('工作区策略字段无效。')
+        if (rawPolicy.enabled !== undefined) {
+          if (typeof rawPolicy.enabled !== 'boolean') throw new Error('工作区策略启用开关须为布尔值。')
+          policy.enabled = rawPolicy.enabled
+        }
+        if (rawPolicy.proactivity !== undefined) {
+          if (!['manual', 'low', 'normal', 'high'].includes(rawPolicy.proactivity)) throw new Error('工作区策略热情度无效。')
+          policy.proactivity = rawPolicy.proactivity
+        }
+        if (rawPolicy.maxAutoCollabPerTask !== undefined) {
+          const limit = Number(rawPolicy.maxAutoCollabPerTask)
+          if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('工作区策略自动协作上限须为非负安全整数。')
+          policy.maxAutoCollabPerTask = limit
+        }
+        policies[workspaceId] = policy
+      }
+      return policies
+    }
+    function pathContains(root, target) {
+      const normalize = value => String(value || '').trim().replaceAll('\\', '/').replace(/\/+$/, '').toLocaleLowerCase()
+      const parent = normalize(root), child = normalize(target)
+      return Boolean(parent && child && (parent === child || child.startsWith(`${parent}/`)))
+    }
+    function resolveWorkspacePolicy(settings, session, workspaces = []) {
+      const global = {
+        proactivity: ['manual', 'low', 'normal', 'high'].includes(settings?.collabProactivity) ? settings.collabProactivity : 'normal',
+        maxAutoCollabPerTask: Number.isSafeInteger(settings?.maxAutoCollabPerTask) && settings.maxAutoCollabPerTask >= 0 ? settings.maxAutoCollabPerTask : 0,
+      }
+      const policies = workspacePoliciesPatch(settings?.workspacePolicies || {})
+      let workspaceId = typeof session?.workspaceId === 'string' && session.workspaceId.trim() ? session.workspaceId.trim() : ''
+      if (!workspaceId && typeof session?.cwd === 'string' && session.cwd.trim()) {
+        const row = workspaces.find(item => pathContains(item.path, session.cwd))
+        workspaceId = row?.id || row?.workspaceId || ''
+      }
+      const override = workspaceId && Object.hasOwn(policies, workspaceId) ? policies[workspaceId] : undefined
+      return { ...global, ...(override || {}), workspaceId: workspaceId || undefined, policySource: override ? 'workspace' : 'global' }
     }
     function settingsPatch(draft) {
       const settings = normalizeSettings(draft)
@@ -540,7 +590,8 @@ window.__ModuleLoader__.load({
       }
       const routePool = routePoolPatch(settings.routePool)
       const readOnlyReferenceRoots = readOnlyReferenceRootsPatch(settings.readOnlyReferenceRoots)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
+      const workspacePolicies = workspacePoliciesPatch(settings.workspacePolicies)
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, workspacePolicies, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -1438,6 +1489,8 @@ window.__ModuleLoader__.load({
       const [saved, setSaved] = useState(false)
       const [revision, setRevision] = useState(0)
       const [presets, setPresets] = useState([])
+      const [catalog, setCatalog] = useState({ workspaces: [], sessions: [] })
+      const [workspacePolicyEditor, setWorkspacePolicyEditor] = useState(null)
       useEffect(() => {
         let alive = true
         setError('')
@@ -1451,9 +1504,43 @@ window.__ModuleLoader__.load({
             setPresets(Array.isArray(value.presets) ? value.presets : [])
           }
         }).catch(err => { if (alive) setError(err?.message || '无法读取同砚设置。') })
+        if (typeof api.getSessionCatalog === 'function') api.getSessionCatalog().then(value => {
+          if (alive && value && Array.isArray(value.workspaces) && Array.isArray(value.sessions)) setCatalog(value)
+        }).catch(() => {})
         return () => { alive = false }
       }, [api, revision])
       function update(key, value) { setDraft(old => ({ ...old, [key]: value, ...(key === 'reviewProvider' ? { reviewModel: '' } : {}) })); setSaved(false); setError('') }
+      function beginWorkspacePolicyEdit(workspaceId = '') {
+        const policy = draft?.workspacePolicies?.[workspaceId] || {}
+        setWorkspacePolicyEditor({
+          workspaceId,
+          enabled: policy.enabled === undefined ? 'inherit' : String(policy.enabled),
+          proactivity: policy.proactivity || 'inherit',
+          maxAutoCollabPerTask: policy.maxAutoCollabPerTask === undefined ? '' : String(policy.maxAutoCollabPerTask),
+        })
+        setError('')
+      }
+      function commitWorkspacePolicy() {
+        if (!workspacePolicyEditor) return
+        const workspaceId = String(workspacePolicyEditor.workspaceId || '').trim()
+        if (!workspaceId) { setError('请填写工作区 ID。'); return }
+        const policy = {}
+        if (workspacePolicyEditor.enabled !== 'inherit') policy.enabled = workspacePolicyEditor.enabled === 'true'
+        if (workspacePolicyEditor.proactivity !== 'inherit') policy.proactivity = workspacePolicyEditor.proactivity
+        if (workspacePolicyEditor.maxAutoCollabPerTask !== '') {
+          const limit = Number(workspacePolicyEditor.maxAutoCollabPerTask)
+          if (!Number.isSafeInteger(limit) || limit < 0) { setError('工作区策略自动协作上限须为非负安全整数。'); return }
+          policy.maxAutoCollabPerTask = limit
+        }
+        update('workspacePolicies', { ...(draft.workspacePolicies || {}), [workspaceId]: policy })
+        setWorkspacePolicyEditor(null)
+      }
+      function removeWorkspacePolicy(workspaceId) {
+        const next = { ...(draft.workspacePolicies || {}) }
+        delete next[workspaceId]
+        update('workspacePolicies', next)
+        if (workspacePolicyEditor?.workspaceId === workspaceId) setWorkspacePolicyEditor(null)
+      }
       async function save(event) {
         event.preventDefault()
         if (busy) return
@@ -1469,6 +1556,10 @@ window.__ModuleLoader__.load({
       }
       const provider = providers.find(row => row.id === draft?.reviewProvider)
       const models = Array.isArray(provider?.models) ? provider.models : []
+      const workspaces = Array.isArray(catalog.workspaces) ? catalog.workspaces : []
+      const currentSession = Array.isArray(catalog.sessions) ? catalog.sessions.find(row => row.id === sessionId) : undefined
+      const currentWorkspacePolicy = draft ? resolveWorkspacePolicy(draft, currentSession, workspaces) : undefined
+      const workspacePolicyRows = draft ? Object.entries(draft.workspacePolicies || {}) : []
       return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, !draft && h(Button, { onClick: () => setRevision(value => value + 1) }, '重试')),
         !draft ? !error && h(Empty, { title: '正在读取设置', text: '连接同砚服务。', loading: true }) : h('div', { className: 'ty-settings-body' }, h('form', { className: 'ty-form', onSubmit: save },
@@ -1524,7 +1615,23 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'high' }, '高：积极（复杂任务先调研/验证，改动默认复核，次数按上限设置）'))),
             h('label', null, '每任务自动协作上限（0 = 不限制）',
               h('input', { type: 'number', min: 0, step: 1, name: 'maxAutoCollabPerTask', value: draft.maxAutoCollabPerTask ?? 0, disabled: busy, onChange: event => update('maxAutoCollabPerTask', event.target.value) })),
-            h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
+             h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
+          h('section', { className: 'ty-settings-section', 'data-workspace-policies': true }, h('h3', null, '按工作区覆盖策略'),
+            currentWorkspacePolicy && h('p', { className: 'ty-note', 'data-current-workspace-policy': true }, `当前工作区生效策略：${currentWorkspacePolicy.policySource === 'workspace' ? '本工作区覆盖' : '全局'} · workspaceId：${currentWorkspacePolicy.workspaceId || '未确认'} · ${currentWorkspacePolicy.enabled === false ? '静默' : '启用'} · 热情度：${currentWorkspacePolicy.proactivity} · 自动协作上限：${currentWorkspacePolicy.maxAutoCollabPerTask === 0 ? '不限制' : currentWorkspacePolicy.maxAutoCollabPerTask}`),
+            h('p', { className: 'ty-note' }, '字段留空或选择继承时沿用全局设置；未知工作区不会匹配其他工作区的覆盖策略。'),
+            workspacePolicyRows.length > 0 && h('div', { className: 'ty-workspace-policy-list' }, workspacePolicyRows.map(([workspaceId, policy]) => h('div', { key: workspaceId, className: 'ty-form-row', 'data-workspace-policy': workspaceId },
+              h('code', null, workspaceId), h('span', null, `${policy.enabled === undefined ? '继承启用' : policy.enabled ? '启用' : '静默'} · ${policy.proactivity || '继承热情度'} · ${policy.maxAutoCollabPerTask === undefined ? '继承上限' : policy.maxAutoCollabPerTask === 0 ? '不限制' : `上限 ${policy.maxAutoCollabPerTask}`}`),
+              h('button', { type: 'button', disabled: busy, onClick: () => beginWorkspacePolicyEdit(workspaceId) }, '编辑'),
+              h('button', { type: 'button', disabled: busy, onClick: () => removeWorkspacePolicy(workspaceId) }, '删除')))),
+            !workspacePolicyEditor && h('button', { type: 'button', disabled: busy, onClick: () => beginWorkspacePolicyEdit(currentWorkspacePolicy?.workspaceId || '') }, '新增工作区策略'),
+            workspacePolicyEditor && h('fieldset', { 'data-workspace-policy-editor': true },
+              h('legend', null, workspacePolicyEditor.workspaceId ? '编辑工作区策略' : '新增工作区策略'),
+              h('label', null, '工作区 ID', h('input', { name: 'workspacePolicyWorkspaceId', value: workspacePolicyEditor.workspaceId, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, workspaceId: event.target.value })) })),
+              h('label', null, '启用覆盖', h('select', { name: 'workspacePolicyEnabled', value: workspacePolicyEditor.enabled, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, enabled: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'true' }, '启用'), h('option', { value: 'false' }, '静默'))),
+              h('label', null, '热情度覆盖', h('select', { name: 'workspacePolicyProactivity', value: workspacePolicyEditor.proactivity, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, proactivity: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'manual' }, 'manual'), h('option', { value: 'low' }, 'low'), h('option', { value: 'normal' }, 'normal'), h('option', { value: 'high' }, 'high'))),
+              h('label', null, '自动协作上限覆盖（留空继承）', h('input', { type: 'number', min: 0, step: 1, name: 'workspacePolicyMaxAutoCollabPerTask', value: workspacePolicyEditor.maxAutoCollabPerTask, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, maxAutoCollabPerTask: event.target.value })) })),
+              h('button', { type: 'button', disabled: busy, onClick: commitWorkspacePolicy }, '保存工作区策略'),
+              h('button', { type: 'button', disabled: busy, onClick: () => setWorkspacePolicyEditor(null) }, '取消'))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),
@@ -1601,12 +1708,12 @@ window.__ModuleLoader__.load({
           return h(React.Fragment, null, h('style', null, css), children)
         }
         ctx.slots.inject('conversation.view', () => ctx.slots.register({ name: 'conversation.view', id: 'session-collab', order: 39, label: () => '同砚' }, ({ sessionId }) => h(Styled, null, h(CollaborationView, { key: sessionId, sessionId, navigate, api }))))
-        ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'session-collab', order: 48, label: () => '同砚' }, () => h(Styled, null, h(SettingsView, { api }))))
+        ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'session-collab', order: 48, label: () => '同砚' }, ({ sessionId } = {}) => h(Styled, null, h(SettingsView, { api, sessionId }))))
         ctx.slots.inject('settings.section.icon', () => ctx.slots.register({ name: 'settings.section.icon', id: 'session-collab' }, ({ size = 20 }) => h('svg', { width: size, height: size, viewBox: '0 0 64 64', fill: 'none', 'aria-hidden': true },
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, workspacePoliciesPatch, resolveWorkspacePolicy, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
     }
   },
 })

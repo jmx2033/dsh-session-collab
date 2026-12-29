@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.7.1] - 2026-12-29
+
+- **按工作区策略**：新增 `workspacePolicies`（按 workspaceId 覆盖 `enabled` / `proactivity` / `maxAutoCollabPerTask`，字段缺省继承全局）。解析优先级：精确 workspaceId → 当前会话所属 workspace → cwd 匹配 → 全局继承；未知工作区不推断为启用。`enabled:false` 或 `manual` 只拦截隐式自动派发，`exec.explicit=true` 的宿主显式请求仍可用且不计入预算。系统提示与运行时预算共用同一解析结果，`autonomyBudget` / 错误 / 日志带 `workspaceId` 与 `policySource`。
+- 设置页新增当前工作区识别与工作区策略列表（新增/编辑/删除），并显示当前工作区生效策略与来源（全局/本工作区覆盖）；严格校验非法字段/值。
+- 补齐 1.7.0 迟到修复：`stop` 在 `exec.signal` 中止时快速返回（含 `target.steer` 的 `waitForAbort`）；公开 `TASK_EVENT_TYPES` 增加 `task.stop-requested` / `task.stopped`。
+- 回归：`npm test` **450/450**（0 失败/跳过），真实 React 19 UI 验收 **145/145**，0.3 宿主 RPC 合同通过。
+
 ## [1.7.0] - 2026-12-29
 
 - **任务终态与停止闭环**：匹配当前 `deliveryMessageId` 的 `blocked` turn 转 `delivery-unknown`，写入结构化 `deliveryError`（`turn-ended-unconfirmed`）与事件，不自动重发、不伪造结果；`task/action stop` 支持 queued 取消与 dispatched 请求停止（requester-only、需 host steer），`stop-requested → stopped` 终态并抑制自动续跑；`stopped` 纳入任务状态、历史/统计/客户端显示；`dispose` 先启动 runtime 清理并等待在途自动收尾/通知工作。

@@ -9,6 +9,7 @@ export const REVIEW_PRESET = 'dsh-stack'
 export const FALLBACK_REVIEW_PRESET = 'standard'
 export const SCHEDULING_POLICY = 'target-session'
 export const COLLAB_PROACTIVITY_LEVELS = Object.freeze(['manual', 'low', 'normal', 'high'])
+const WORKSPACE_POLICY_FIELDS = new Set(['enabled', 'proactivity', 'maxAutoCollabPerTask'])
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   reviewProvider: '',
   reviewModel: '',
@@ -33,6 +34,7 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   hideArchivedCollabSessions: true,
   collabProactivity: 'normal',
   maxAutoCollabPerTask: 0,
+  workspacePolicies: {},
   temporaryArchiveMinutes: 30,
   reusedArchiveHours: 24,
   pinnedCollaborations: [],
@@ -44,6 +46,7 @@ const FORMAT_VERSION = 1
 const SETTING_KEYS = new Set(Object.keys(DEFAULT_REVIEW_SETTINGS))
 const MAX_PINNED_COLLABORATIONS = 256
 const MAX_RELATION_KEY_LENGTH = 600
+const MAX_WORKSPACE_POLICIES = 256
 const locks = new Map()
 
 function initialSettings(config) {
@@ -135,6 +138,93 @@ function normalizeRoleModelRoute(value) {
   }
 }
 
+function normalizeWorkspacePolicyId(value, name = 'workspacePolicies key') {
+  if (typeof value !== 'string' || [...value].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
+    throw new TypeError(`${name} must be plain text`)
+  }
+  const normalized = value.trim()
+  if (!normalized || normalized.length > 256) throw new TypeError(`${name} is empty or too long`)
+  return normalized
+}
+
+export function normalizeWorkspacePolicies(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new TypeError('workspacePolicies must be an object keyed by workspace id')
+  }
+  const entries = Object.entries(value)
+  if (entries.length > MAX_WORKSPACE_POLICIES) throw new TypeError(`workspacePolicies must contain at most ${MAX_WORKSPACE_POLICIES} workspaces`)
+  const policies = {}
+  for (const [rawWorkspaceId, policy] of entries) {
+    const workspaceId = normalizeWorkspacePolicyId(rawWorkspaceId)
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy) || Object.getPrototypeOf(policy) !== Object.prototype) {
+      throw new TypeError(`workspacePolicies.${workspaceId} must be an object`)
+    }
+    for (const key of Object.keys(policy)) {
+      if (!WORKSPACE_POLICY_FIELDS.has(key)) throw new TypeError(`workspacePolicies.${workspaceId} has an unknown field: ${key}`)
+    }
+    const normalized = {}
+    if (policy.enabled !== undefined) {
+      if (typeof policy.enabled !== 'boolean') throw new TypeError(`workspacePolicies.${workspaceId}.enabled must be a boolean`)
+      normalized.enabled = policy.enabled
+    }
+    if (policy.proactivity !== undefined) {
+      if (!COLLAB_PROACTIVITY_LEVELS.includes(policy.proactivity)) {
+        throw new TypeError(`workspacePolicies.${workspaceId}.proactivity must be one of manual, low, normal, high`)
+      }
+      normalized.proactivity = policy.proactivity
+    }
+    if (policy.maxAutoCollabPerTask !== undefined) {
+      if (!Number.isSafeInteger(policy.maxAutoCollabPerTask) || policy.maxAutoCollabPerTask < 0) {
+        throw new RangeError(`workspacePolicies.${workspaceId}.maxAutoCollabPerTask must be a non-negative safe integer`)
+      }
+      normalized.maxAutoCollabPerTask = policy.maxAutoCollabPerTask
+    }
+    policies[workspaceId] = normalized
+  }
+  return policies
+}
+
+function workspaceRegistryRows(registry) {
+  try {
+    const rows = registry?.list?.()
+    return Array.isArray(rows) ? rows : []
+  } catch {
+    return []
+  }
+}
+
+export function resolveWorkspacePolicy(settings = {}, context = {}) {
+  const global = {
+    proactivity: COLLAB_PROACTIVITY_LEVELS.includes(settings.collabProactivity) ? settings.collabProactivity : 'normal',
+    maxAutoCollabPerTask: Number.isSafeInteger(settings.maxAutoCollabPerTask) && settings.maxAutoCollabPerTask >= 0
+      ? settings.maxAutoCollabPerTask
+      : 0,
+  }
+  const policies = normalizeWorkspacePolicies(settings.workspacePolicies || {})
+  const rows = workspaceRegistryRows(context.workspaceRegistry)
+  let workspaceId = typeof context.workspaceId === 'string' && context.workspaceId.trim() ? context.workspaceId.trim() : ''
+  let workspaceKnown = Boolean(workspaceId && rows.some(row => (row?.id || row?.workspaceId) === workspaceId))
+  if (!workspaceId && typeof context.sessionId === 'string' && context.sessionId.trim()) {
+    const row = rows.find(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(context.sessionId))
+    workspaceId = typeof row?.id === 'string' && row.id ? row.id : typeof row?.workspaceId === 'string' ? row.workspaceId : ''
+    workspaceKnown = Boolean(workspaceId)
+  }
+  if (!workspaceId && typeof context.cwd === 'string' && context.cwd.trim()) {
+    const target = path.resolve(context.cwd.trim())
+    const row = rows.find(item => typeof item?.path === 'string' && item.path && containsFoldedPath(item.path, target))
+    workspaceId = typeof row?.id === 'string' && row.id ? row.id : typeof row?.workspaceId === 'string' ? row.workspaceId : ''
+    workspaceKnown = Boolean(workspaceId)
+  }
+  const override = workspaceId && Object.hasOwn(policies, workspaceId) ? policies[workspaceId] : undefined
+  return {
+    ...global,
+    ...(override || {}),
+    workspaceId: workspaceId || undefined,
+    workspaceKnown,
+    policySource: override ? 'workspace' : 'global',
+  }
+}
+
 export function normalizeSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('settings must be an object')
   const merged = { ...DEFAULT_REVIEW_SETTINGS, ...value, schedulingPolicy: SCHEDULING_POLICY }
@@ -179,6 +269,7 @@ export function normalizeSettings(value = {}) {
     roleModelRoutes[roleId] = normalizeRoleModelRoute(routeValue)
   }
   settings.roleModelRoutes = roleModelRoutes
+  settings.workspacePolicies = normalizeWorkspacePolicies(settings.workspacePolicies)
   for (const key of ['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents']) {
     if (typeof settings[key] !== 'boolean') throw new TypeError(`${key} must be a boolean`)
   }

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
-import { COLLAB_PROACTIVITY_LEVELS } from './settings.js'
+import { COLLAB_PROACTIVITY_LEVELS, normalizeWorkspacePolicies } from './settings.js'
 import { normalizeModelRoute } from './collab-role-config.js'
 
 function check(condition, message, code = 'invalid-input') {
@@ -32,7 +32,7 @@ function settingsPatch(patch) {
   fields(patch, [
     'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
-    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
+    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'workspacePolicies', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
   ])
   check(Object.keys(patch).length, '请提供需要更新的设置。')
@@ -57,6 +57,9 @@ function settingsPatch(patch) {
       }
     }
     else if (key === 'collabProactivity') check(COLLAB_PROACTIVITY_LEVELS.includes(value), 'collabProactivity 须为 manual、low、normal 或 high。')
+    else if (key === 'workspacePolicies') {
+      try { normalizeWorkspacePolicies(value) } catch (error) { check(false, error?.message || 'workspacePolicies 格式不正确。') }
+    }
     else if (key === 'routePool') check(Array.isArray(value) && value.length <= 64 && value.every(entry => typeof entry === 'string' && entry.length <= 160), 'routePool 须为 provider/model 字符串数组。')
     else if (key === 'roleModelRoutes') {
       check(value && typeof value === 'object' && !Array.isArray(value), 'roleModelRoutes 须为对象。')
