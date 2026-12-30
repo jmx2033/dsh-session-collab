@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { apply, inject } from '../index.js'
+import { describeSessionApi } from '../session-api.js'
 
 async function setup(t, maxConcurrent = 2, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-runtime-'))
@@ -2239,4 +2240,17 @@ test('delegate dispatch snapshots read-only reference roots and configured fallb
   assert.deepEqual(seenRoute, { provider: 'test-provider', model: 'model-session-worker', reasoningEffort: 'xhigh' })
   assert.deepEqual(row.review.fallbackRoutes, refresh)
   assert.equal(row.review.provider, undefined, 'delegate route fallback must not turn the task into a legacy review')
+})
+
+test('sessionApi exposes actual delegateRoleTag and roleSessions.displayMetadata capabilities', async (t) => {
+  const { service } = await setup(t)
+  const described = describeSessionApi()
+  assert.deepEqual(service.sessionApi.delegateRoleTag, described.delegateRoleTag)
+  assert.equal(service.sessionApi.delegateRoleTag.version, 1)
+  assert.equal(service.sessionApi.delegateRoleTag.optional, true)
+  assert.equal(service.sessionApi.delegateRoleTag.field, 'roleTag')
+  assert.deepEqual(service.sessionApi.roleSessions.displayMetadata, described.roleSessions.displayMetadata)
+  assert.equal(service.sessionApi.roleSessions.displayMetadata.version, 1)
+  assert.equal(service.sessionApi.roleSessions.displayMetadata.optional, true)
+  assert.deepEqual(service.sessionApi.roleSessions.displayMetadata.fields, ['roleLabel', 'titlePrefix'])
 })

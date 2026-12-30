@@ -163,6 +163,7 @@ export function apply(ctx, config = {}) {
   service.sessionApi = {
     version: SESSION_API_VERSION,
     describe: () => describeSessionApi(),
+    delegateRoleTag: describeSessionApi().delegateRoleTag,
     roleSessions,
     taskEvents,
     tasks,

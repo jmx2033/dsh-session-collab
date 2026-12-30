@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.7.5] - 2026-12-30
+
+- 修复经纬等编排器能力探测失败：实际 `service.sessionApi` 对象现在暴露 `delegateRoleTag`（与 `describeSessionApi()` 一致，version 1 / optional true / field `roleTag`）；实际 `roleSessions` 对象现在暴露 `displayMetadata`（version 1 / optional true / fields `roleLabel`、`titlePrefix`）。此前只在 `describe()` 元数据中存在，经纬读取实际对象得到 false，导致 roleTag/display 未发送。
+- 回归：`npm test` **460/460**（0 失败/跳过），React 19 UI 验收 **167/167**，0.3 宿主 RPC 合同通过。
+
 ## [1.7.4] - 2026-12-30
 
 - **路由池改为下拉可选**：设置页「自动重跑兜底路由池」支持从宿主目录按供应商 → 模型选择加入；已选条目显示可读名称，支持上移/下移/删除，目录外历史条目标记“当前目录不可用”并保留可删；保留折叠的「高级：手工编辑 provider/model 文本」入口并与列表双向同步；保存仍为 `provider/model` 字符串数组。

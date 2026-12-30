@@ -568,5 +568,8 @@ export function createRoleSessionService(ctx, config = {}, deps = {}) {
     return describeSessionApi().roleSessions
   }
 
-  return { ensure, create, restore, get, list, describe, stateFile }
+  return {
+    ensure, create, restore, get, list, describe, stateFile,
+    displayMetadata: describeSessionApi().roleSessions.displayMetadata,
+  }
 }

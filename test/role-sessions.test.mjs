@@ -211,6 +211,15 @@ test('display metadata titles only new role sessions without entering snapshot o
   assert.equal(renames.length, 1)
 })
 
+test('roleSessions exposes displayMetadata matching the described contract', async (t) => {
+  const f = await fixture(t)
+  const described = describeSessionApi().roleSessions.displayMetadata
+  assert.deepEqual(f.roleSessions.displayMetadata, described)
+  assert.equal(f.roleSessions.displayMetadata.version, 1)
+  assert.equal(f.roleSessions.displayMetadata.optional, true)
+  assert.deepEqual(f.roleSessions.displayMetadata.fields, ['roleLabel', 'titlePrefix'])
+})
+
 test('ensure is idempotent, concurrent-safe and follows versioned reuse vs structural rollover policy', async (t) => {
   const f = await fixture(t)
   const config = f.snapshot()

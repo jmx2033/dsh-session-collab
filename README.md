@@ -1,13 +1,13 @@
-# 同砚 · DSH 跨对话协作（v1.7.4）
+# 同砚 · DSH 跨对话协作（v1.7.5）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-当前版本：**v1.7.4**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。
+当前版本：**v1.7.5**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。
 
 ## 当前状态
 
-- 最新版本：v1.7.4（路由池下拉 + 设置页美化）
-- 测试：`npm test` 458/458；隔离 UI 验收 167/167（DSH 0.3.0-rc.5 / React 19.3.1）
+- 最新版本：v1.7.5（经纬兼容补丁：暴露实际 `sessionApi.delegateRoleTag` / `roleSessions.displayMetadata`）
+- 测试：`npm test` 460/460；隔离 UI 验收 167/167（DSH 0.3.0-rc.5 / React 19.3.1）
 - 定位：跨对话协助 + 一个对话统领管理多个角色化对话；已具备任务账本、停止/终态、预算硬护栏、按工作区策略、重启后续跑、再委派保真、历史清理预览。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 
@@ -77,6 +77,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 458/458（0 失败/跳过；含路由池下拉/排序/手工同步、工作区策略卡片与角色模型路由按钮、重启后续跑证据校验/上限/目标保护、预算硬护栏、再委派保真与 roleTag、清理预览、回传前自动续跑、旧异常清理保护、四档热情度与工作区相关回归），`node test/ui-acceptance.mjs` 167/167（DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1 动态分块，0 未捕获异常），0.3 参考宿主 RPC 合同通过，`npm run version:check` 通过；`npm pack --dry-run` 26 个条目（version 1.7.4，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：`npm test` 460/460（0 失败/跳过；含 sessionApi/roleSessions 实际能力字段兼容、路由池下拉/排序/手工同步、工作区策略卡片与角色模型路由按钮、重启后续跑证据校验/上限/目标保护、预算硬护栏、再委派保真与 roleTag、清理预览、回传前自动续跑、旧异常清理保护、四档热情度与工作区相关回归），`node test/ui-acceptance.mjs` 167/167（DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1 动态分块，0 未捕获异常），0.3 参考宿主 RPC 合同通过，`npm run version:check` 通过；`npm pack --dry-run` 26 个条目（version 1.7.5，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前本地发布版本 `v1.7.4` 已完成本地全量验收、UI 验收与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.7.4` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。
+当前本地发布版本 `v1.7.5` 已完成本地全量验收、UI 验收与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.7.5` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。
