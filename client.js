@@ -368,34 +368,30 @@ window.__ModuleLoader__.load({
         h('p', null, '内置角色的默认访问模式可调，内置模型路由也可按角色配置，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
         h('div', { className: 'ty-form' },
           error && h('p', { className: 'ty-form-error', role: 'alert' }, error, !loading && h(Button, { disabled: busy, onClick: loadRoles }, '重试读取角色')),
-          loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts' },
+          loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts ty-role-list' },
             roles.map(role => {
               const activeRoute = role.builtin ? roleRoutes[role.id] : role.modelRoute
               const routeLabel = activeRoute
                 ? ` · 路由 ${activeRoute.provider || activeRoute.routePool?.[0]?.provider || '候选池'}/${activeRoute.model || activeRoute.routePool?.[0]?.model || ''}`
                 : ' · 路由未单独配置（继承默认）'
               return h(React.Fragment, { key: role.id },
-                h('dt', null, `${role.label || role.id}（${role.id}）`),
-                h('dd', null,
-                  `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${routeLabel}`,
-                  role.builtin ? [
-                    ' ',
-                    h('label', { key: 'access' }, '默认访问 ',
-                      h('select', { 'aria-label': `${role.id} 默认访问`, 'data-role-default': role.id, value: roleDefaults[role.id] || role.defaultAccessMode || 'read', disabled: busy, onChange: event => saveRoleDefault(role.id, event.target.value) },
+                h('dt', { className: 'ty-role-title' }, `${role.label || role.id}（${role.id}）`),
+                h('dd', { className: 'ty-role-card' },
+                  h('span', { className: 'ty-role-summary' }, `${role.builtin ? '内置' : '自定义'} · 默认 ${role.defaultAccessMode || 'read'} · ${role.titlePrefix || ''}${routeLabel}`),
+                  h('div', { className: 'ty-role-controls' },
+                    role.builtin ? [
+                      h('label', { key: 'access', className: 'ty-role-access' }, h('span', null, '默认访问'), h('select', { 'aria-label': `${role.id} 默认访问`, 'data-role-default': role.id, value: roleDefaults[role.id] || role.defaultAccessMode || 'read', disabled: busy, onChange: event => saveRoleDefault(role.id, event.target.value) },
                         h('option', { value: 'read' }, 'read（默认只读）'), h('option', { value: 'write' }, 'write（默认写，仍需显式范围）'))),
-                    ' ',
-                    h(Button, { key: 'route', disabled: busy, onClick: () => editBuiltinRoute(role), 'data-role-model': role.id }, '模型路由'),
-                  ] : [
-                    ' ',
-                    h(Button, { key: 'edit', disabled: busy, onClick: () => editRole(role) }, '编辑'),
-                    ' ',
-                    h(Button, { key: 'remove', disabled: busy, className: 'ty-button-danger', onClick: () => { removeRole(role) } }, '软删除'),
-                  ],
+                      h(Button, { key: 'route', icon: 'arrow', className: 'ty-button-link ty-role-route', disabled: busy, onClick: () => editBuiltinRoute(role), 'data-role-model': role.id }, '模型路由'),
+                    ] : [
+                      h(Button, { key: 'edit', className: 'ty-button-quiet', disabled: busy, onClick: () => editRole(role) }, '编辑'),
+                      h(Button, { key: 'remove', className: 'ty-button-quiet ty-button-danger', disabled: busy, onClick: () => { removeRole(role) } }, '软删除'),
+                    ]),
                 ),
               )
             }),
           ),
-          editingRouteId && h('form', { className: 'ty-form', onSubmit: saveBuiltinRoute },
+          editingRouteId && h('form', { className: 'ty-form ty-role-route-editor', onSubmit: saveBuiltinRoute },
             h('h4', null, `内置角色模型路由：${editingRouteId}`),
             h('label', null, 'provider', h('select', { id: 'ty-builtin-route-provider', value: routeForm.modelProvider, disabled: busy, onChange: event => setRouteForm(old => ({ ...old, modelProvider: event.target.value, modelModel: '' })) },
               h('option', { value: '' }, '继承同砚默认审查模型'),
@@ -1491,6 +1487,7 @@ window.__ModuleLoader__.load({
       const [presets, setPresets] = useState([])
       const [catalog, setCatalog] = useState({ workspaces: [], sessions: [] })
       const [workspacePolicyEditor, setWorkspacePolicyEditor] = useState(null)
+      const [routePoolSelection, setRoutePoolSelection] = useState({ provider: '', model: '' })
       useEffect(() => {
         let alive = true
         setError('')
@@ -1556,14 +1553,43 @@ window.__ModuleLoader__.load({
       }
       const provider = providers.find(row => row.id === draft?.reviewProvider)
       const models = Array.isArray(provider?.models) ? provider.models : []
+      const routePoolProvider = providers.find(row => row.id === routePoolSelection.provider) || providers[0]
+      const routePoolModels = Array.isArray(routePoolProvider?.models) ? routePoolProvider.models : []
+      const routePoolModelId = row => typeof row === 'string' ? row : row?.id
+      const routePoolModelLabel = row => typeof row === 'string' ? row : row?.name || row?.id
+      const routePoolSelectedModel = routePoolModels.find(row => routePoolModelId(row) === routePoolSelection.model) || routePoolModels[0]
+      const routePoolSelectedProviderId = routePoolProvider?.id || ''
+      const routePoolSelectedModelId = routePoolModelId(routePoolSelectedModel) || ''
+      const routePoolItems = Array.isArray(draft?.routePool) ? draft.routePool : []
+      function addRoutePoolRoute() {
+        const route = `${routePoolSelectedProviderId}/${routePoolSelectedModelId}`
+        if (!routePoolSelectedProviderId || !routePoolSelectedModelId || routePoolItems.includes(route)) return
+        update('routePool', [...routePoolItems, route])
+      }
+      function moveRoutePoolRoute(index, direction) {
+        const target = index + direction
+        if (target < 0 || target >= routePoolItems.length) return
+        const next = [...routePoolItems]
+        ;[next[index], next[target]] = [next[target], next[index]]
+        update('routePool', next)
+      }
+      function removeRoutePoolRoute(index) {
+        const next = [...routePoolItems]
+        next.splice(index, 1)
+        update('routePool', next)
+      }
+      function routePoolDisplay(route) {
+        const value = String(route ?? '')
+        const [providerId, modelId] = value.split('/')
+        const catalogProvider = providers.find(row => row.id === providerId)
+        const catalogModel = Array.isArray(catalogProvider?.models) ? catalogProvider.models.find(row => routePoolModelId(row) === modelId) : undefined
+        if (!catalogProvider || !catalogModel) return { label: value, available: false }
+        return { label: `${catalogProvider.name || providerId} / ${routePoolModelLabel(catalogModel)}`, available: true }
+      }
       const workspaces = Array.isArray(catalog.workspaces) ? catalog.workspaces : []
       const currentSession = Array.isArray(catalog.sessions) ? catalog.sessions.find(row => row.id === sessionId) : undefined
       const currentWorkspacePolicy = draft ? resolveWorkspacePolicy(draft, currentSession, workspaces) : undefined
       const currentWorkspace = workspaces.find(row => row.id === currentWorkspacePolicy?.workspaceId)
-      const workspacePolicyName = id => {
-        const row = workspaces.find(item => item.id === id)
-        return row ? workspaceLabel(row) : '未在当前工作区目录中的工作区'
-      }
       const workspacePolicyRows = draft ? Object.entries(draft.workspacePolicies || {}) : []
       return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, !draft && h(Button, { onClick: () => setRevision(value => value + 1) }, '重试')),
@@ -1578,17 +1604,40 @@ window.__ModuleLoader__.load({
               h('label', null, '审查供应商', h('select', { name: 'reviewProvider', value: draft.reviewProvider, disabled: busy, onChange: event => update('reviewProvider', event.target.value) }, h('option', { value: '' }, '请选择审查供应商'), draft.reviewProvider && !provider && h('option', { value: draft.reviewProvider }, `${draft.reviewProvider}（当前不可用）`), providers.map(row => h('option', { key: row.id, value: row.id }, row.name || row.id)))),
               h('label', null, '审查模型', h('select', { name: 'reviewModel', value: draft.reviewModel, disabled: busy || !draft.reviewProvider, onChange: event => update('reviewModel', event.target.value) }, h('option', { value: '' }, '请选择审查模型'), draft.reviewModel && !models.some(row => (typeof row === 'string' ? row : row.id) === draft.reviewModel) && h('option', { value: draft.reviewModel }, `${draft.reviewModel}（当前不可用）`), models.map(row => h('option', { key: typeof row === 'string' ? row : row.id, value: typeof row === 'string' ? row : row.id }, typeof row === 'string' ? row : row.name || row.id))))),
             h('p', { className: 'ty-note' }, '预设列表来自宿主；默认 dsh-stack，宿主没有该预设时自动退化到 standard。模型目录来自宿主已配置的供应商。')),
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '自动重跑兜底路由池'),
-            h('label', null, '路由池（每行 provider/model；留空不启用默认池）',
-              h('textarea', {
+          h('section', { className: 'ty-settings-section ty-route-pool-section', 'data-route-pool': true }, h('h3', null, '自动重跑兜底路由池'),
+            h('div', { className: 'ty-route-pool-picker' },
+              h('label', null, '供应商', h('select', { name: 'routePoolProvider', value: routePoolSelectedProviderId, disabled: busy || !providers.length, onChange: event => {
+                const selectedProvider = providers.find(row => row.id === event.target.value)
+                const firstModel = Array.isArray(selectedProvider?.models) ? selectedProvider.models[0] : undefined
+                setRoutePoolSelection({ provider: event.target.value, model: routePoolModelId(firstModel) || '' })
+              } },
+                !providers.length && h('option', { value: '' }, '目录暂无供应商'),
+                providers.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
+              h('label', null, '模型', h('select', { name: 'routePoolModel', value: routePoolSelectedModelId, disabled: busy || !routePoolModels.length, onChange: event => setRoutePoolSelection(old => ({ ...old, model: event.target.value })) },
+                !routePoolModels.length && h('option', { value: '' }, '该供应商暂无模型'),
+                routePoolModels.map(row => h('option', { key: routePoolModelId(row), value: routePoolModelId(row) }, routePoolModelLabel(row))))),
+              h(Button, { className: 'ty-button-primary ty-route-pool-add', disabled: busy || !routePoolSelectedProviderId || !routePoolSelectedModelId || routePoolItems.includes(`${routePoolSelectedProviderId}/${routePoolSelectedModelId}`), onClick: addRoutePoolRoute }, '加入路由池')),
+            routePoolItems.length ? h('ol', { className: 'ty-route-pool-list', 'aria-label': '自动重跑路由池顺序' }, routePoolItems.map((route, index) => {
+              const display = routePoolDisplay(route)
+              return h('li', { key: `${index}:${route}`, className: 'ty-route-pool-item', 'data-route': String(route), 'data-route-pool-item': index },
+                h('div', { className: 'ty-route-pool-copy' }, h('strong', null, display.label), !display.available && h('span', { className: 'ty-route-unavailable' }, '当前目录不可用')),
+                h('div', { className: 'ty-route-pool-actions' },
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet', 'data-route-move': 'up', 'aria-label': `上移 ${route}`, disabled: busy || index === 0, onClick: () => moveRoutePoolRoute(index, -1) }, '上移'),
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet', 'data-route-move': 'down', 'aria-label': `下移 ${route}`, disabled: busy || index === routePoolItems.length - 1, onClick: () => moveRoutePoolRoute(index, 1) }, '下移'),
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-button-danger', 'data-route-remove': true, 'aria-label': `删除 ${route}`, disabled: busy, onClick: () => removeRoutePoolRoute(index) }, '删除')))
+            })) : h('p', { className: 'ty-route-pool-empty' }, '路由池为空；当前不配置自动兜底候选。'),
+            h('details', { className: 'ty-route-pool-advanced' },
+              h('summary', null, '高级：手工编辑 provider/model 文本'),
+              h('label', null, 'provider/model（每行一条）', h('textarea', {
                 name: 'routePool',
-                rows: 6,
+                rows: 4,
                 value: Array.isArray(draft.routePool) ? draft.routePool.join('\n') : '',
                 disabled: busy,
-                placeholder: '每行一个 provider/model；留空则不启用自动兜底路由。例如：provider/model',
+                placeholder: '例如：provider/model',
                 onChange: event => update('routePool', event.target.value.split(/\r?\n/)),
-              }),
-              h('small', null, '按从上到下顺序尝试；也是未指定首选模型时的首选池；留空不会自动添加任何默认 provider/模型。当前目录没有或没有可用推理等级（max/xhigh/high/medium/low/off）的条目会被跳过。'))),
+              })),
+              h('small', null, '手工改动会立即同步到上方顺序列表；保存仍按 provider/model 格式校验。')),
+            h('p', { className: 'ty-note' }, '从目录选择或手工输入；按从上到下顺序尝试；留空不启用默认池。')),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '只读参考根（外部参考资料）'),
             h('label', null, '只读参考根（每行一个绝对目录路径；留空仅允许仓库内读取）',
               h('textarea', {
@@ -1622,15 +1671,33 @@ window.__ModuleLoader__.load({
               h('input', { type: 'number', min: 0, step: 1, name: 'maxAutoCollabPerTask', value: draft.maxAutoCollabPerTask ?? 0, disabled: busy, onChange: event => update('maxAutoCollabPerTask', event.target.value) })),
              h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
           h('section', { className: 'ty-settings-section', 'data-workspace-policies': true }, h('h3', null, '按工作区覆盖策略'),
-            sessionId && currentWorkspacePolicy && h('p', { className: 'ty-note', 'data-current-workspace-policy': true }, `当前工作区生效策略：${currentWorkspacePolicy.policySource === 'workspace' ? '本工作区覆盖' : '全局'} · ${currentWorkspace ? workspaceLabel(currentWorkspace) : '未识别到当前对话的工作区'} · ${currentWorkspacePolicy.enabled === false ? '静默' : '启用'} · 热情度：${currentWorkspacePolicy.proactivity} · 自动协作上限：${currentWorkspacePolicy.maxAutoCollabPerTask === 0 ? '不限制' : currentWorkspacePolicy.maxAutoCollabPerTask}`),
+            sessionId && currentWorkspacePolicy && h('div', { className: 'ty-current-workspace-policy', 'data-current-workspace-policy': true },
+              h('div', { className: 'ty-current-policy-head' },
+                h('span', { className: 'ty-current-policy-label' }, '当前生效策略'),
+                h('strong', null, currentWorkspacePolicy.policySource === 'workspace' ? '本工作区覆盖' : '全局设置')),
+              h('span', { className: 'ty-current-policy-workspace' }, currentWorkspace ? workspaceLabel(currentWorkspace) : '未识别到当前对话的工作区'),
+              h('div', { className: 'ty-policy-tags' },
+                h('span', { className: 'ty-policy-chip' }, currentWorkspacePolicy.enabled === false ? '静默' : '启用'),
+                h('span', { className: 'ty-policy-chip' }, `热情度：${currentWorkspacePolicy.proactivity}`),
+                h('span', { className: 'ty-policy-chip' }, `自动协作上限：${currentWorkspacePolicy.maxAutoCollabPerTask === 0 ? '不限制' : currentWorkspacePolicy.maxAutoCollabPerTask}`))),
             !sessionId && h('p', { className: 'ty-note' }, '当前从全局设置打开，没有绑定对话；请在下方按工作区名称选择要覆盖的工作区。'),
             h('p', { className: 'ty-note' }, '字段留空或选择继承时沿用全局设置；未知工作区不会匹配其他工作区的覆盖策略。'),
-            workspacePolicyRows.length > 0 && h('div', { className: 'ty-workspace-policy-list' }, workspacePolicyRows.map(([workspaceId, policy]) => h('div', { key: workspaceId, className: 'ty-form-row', 'data-workspace-policy': workspaceId },
-              h('span', { className: 'ty-pin-name' }, workspacePolicyName(workspaceId)), h('span', null, `${policy.enabled === undefined ? '继承启用' : policy.enabled ? '启用' : '静默'} · ${policy.proactivity || '继承热情度'} · ${policy.maxAutoCollabPerTask === undefined ? '继承上限' : policy.maxAutoCollabPerTask === 0 ? '不限制' : `上限 ${policy.maxAutoCollabPerTask}`}`),
-              h('button', { type: 'button', disabled: busy, onClick: () => beginWorkspacePolicyEdit(workspaceId) }, '编辑'),
-              h('button', { type: 'button', disabled: busy, onClick: () => removeWorkspacePolicy(workspaceId) }, '删除')))),
-            !workspacePolicyEditor && h('button', { type: 'button', disabled: busy, onClick: () => beginWorkspacePolicyEdit(currentWorkspacePolicy?.workspaceId || '') }, '新增工作区策略'),
-            workspacePolicyEditor && h('fieldset', { 'data-workspace-policy-editor': true },
+            workspacePolicyRows.length > 0 && h('div', { className: 'ty-workspace-policy-list' }, workspacePolicyRows.map(([workspaceId, policy]) => {
+              const workspace = workspaces.find(item => item.id === workspaceId)
+              return h('article', { key: workspaceId, className: 'ty-workspace-policy-card', 'data-workspace-policy': workspaceId },
+                h('div', { className: 'ty-workspace-policy-main' },
+                  h('strong', { className: 'ty-workspace-policy-title' }, workspace ? (workspace.title || (workspace.kind === 'unassigned' ? '未分配工作区' : '未命名工作区')) : '当前目录不可用'),
+                  h('span', { className: 'ty-workspace-policy-path' }, workspace ? (workspace.path || (workspace.kind === 'unassigned' ? '未登记' : '路径未记录')) : '已保存策略仍可编辑或删除')),
+                h('div', { className: 'ty-policy-tags' },
+                  h('span', { className: 'ty-policy-chip' }, policy.enabled === undefined ? '继承启用' : policy.enabled ? '启用' : '静默'),
+                  h('span', { className: 'ty-policy-chip' }, policy.proactivity ? `热情度：${policy.proactivity}` : '继承热情度'),
+                  h('span', { className: 'ty-policy-chip' }, policy.maxAutoCollabPerTask === undefined ? '继承上限' : policy.maxAutoCollabPerTask === 0 ? '不限制' : `上限 ${policy.maxAutoCollabPerTask}`)),
+                h('div', { className: 'ty-workspace-policy-actions' },
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet', disabled: busy, onClick: () => beginWorkspacePolicyEdit(workspaceId) }, '编辑'),
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-button-danger', disabled: busy, onClick: () => removeWorkspacePolicy(workspaceId) }, '删除')))
+            })),
+            !workspacePolicyEditor && h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-policy-add', disabled: busy, onClick: () => beginWorkspacePolicyEdit(currentWorkspacePolicy?.workspaceId || '') }, '新增工作区策略'),
+            workspacePolicyEditor && h('fieldset', { className: 'ty-policy-editor', 'data-workspace-policy-editor': true },
               h('legend', null, workspacePolicyEditor.workspaceId ? '编辑工作区策略' : '新增工作区策略'),
               h('label', null, '工作区', h('select', { name: 'workspacePolicyWorkspaceId', value: workspacePolicyEditor.workspaceId, disabled: busy || Boolean(draft.workspacePolicies?.[workspacePolicyEditor.workspaceId]), onChange: event => setWorkspacePolicyEditor(old => ({ ...old, workspaceId: event.target.value })) },
                 h('option', { value: '' }, '选择工作区…'),
@@ -1639,8 +1706,9 @@ window.__ModuleLoader__.load({
               h('label', null, '启用覆盖', h('select', { name: 'workspacePolicyEnabled', value: workspacePolicyEditor.enabled, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, enabled: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'true' }, '启用'), h('option', { value: 'false' }, '静默'))),
               h('label', null, '热情度覆盖', h('select', { name: 'workspacePolicyProactivity', value: workspacePolicyEditor.proactivity, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, proactivity: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'manual' }, 'manual'), h('option', { value: 'low' }, 'low'), h('option', { value: 'normal' }, 'normal'), h('option', { value: 'high' }, 'high'))),
               h('label', null, '自动协作上限覆盖（留空继承）', h('input', { type: 'number', min: 0, step: 1, name: 'workspacePolicyMaxAutoCollabPerTask', value: workspacePolicyEditor.maxAutoCollabPerTask, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, maxAutoCollabPerTask: event.target.value })) })),
-              h('button', { type: 'button', disabled: busy, onClick: commitWorkspacePolicy }, '保存工作区策略'),
-              h('button', { type: 'button', disabled: busy, onClick: () => setWorkspacePolicyEditor(null) }, '取消'))),
+              h('div', { className: 'ty-policy-editor-actions' },
+                h('button', { type: 'button', disabled: busy, onClick: commitWorkspacePolicy }, '保存工作区策略'),
+                h('button', { type: 'button', disabled: busy, onClick: () => setWorkspacePolicyEditor(null) }, '取消')))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),

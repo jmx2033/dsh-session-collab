@@ -256,3 +256,68 @@
 .ty-task-meta-state { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 
 .ty-form input[readonly] { color: var(--ty-muted); background: var(--ty-surface); cursor: default; }
+
+/* 设置页案头：路由池、工作区策略与角色路由共用轻量文字操作与细边卡片。 */
+.ty-button-quiet { padding: 8px 10px; border-color: transparent; background: transparent; color: var(--ty-muted); font-size: 13px !important; }
+.ty-button-quiet:hover:not(:disabled) { color: var(--ty-ink); }
+.ty-button-link { padding: 8px 10px; border-color: transparent; background: transparent; color: var(--ty-jade) !important; font-size: 13px !important; font-weight: 600; }
+.ty-button-link svg { width: 16px; height: 16px; }
+.ty-button-link:hover:not(:disabled) { color: var(--ty-jade) !important; border-color: var(--ty-line); }
+
+.ty-route-pool-picker { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 10px 12px; }
+.ty-route-pool-picker label { min-width: 0; }
+.ty-route-pool-add { white-space: nowrap; }
+.ty-route-pool-list { list-style: none; display: flex; flex-direction: column; gap: 8px; margin: 12px 0 0; padding: 0; }
+.ty-route-pool-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 8px 8px 14px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); min-width: 0; }
+.ty-route-pool-copy { display: flex; flex-direction: column; gap: 2px; flex: 1 1 160px; min-width: 0; }
+.ty-route-pool-copy strong { font-size: 14px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.ty-route-unavailable { color: var(--ty-alert); font-size: 12px; line-height: 1.5; }
+.ty-route-pool-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; margin-left: auto; }
+.ty-route-pool-empty { margin-top: 12px; padding: 12px 14px; border: 1px dashed var(--ty-line); border-radius: var(--ty-radius); color: var(--ty-muted); font-size: 13px; }
+.ty-route-pool-advanced { margin-top: 12px; border-top: 1px solid var(--ty-line); padding-top: 4px; }
+.ty-route-pool-advanced summary { color: var(--ty-muted); font-size: 13px; }
+.ty-route-pool-advanced summary:hover { color: var(--ty-ink); }
+.ty-route-pool-advanced[open] summary { color: var(--ty-ink); margin-bottom: 6px; }
+.ty-route-pool-advanced label { margin-top: 4px; }
+.ty-route-pool-advanced small { display: block; margin-top: 6px; color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.ty-current-workspace-policy { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; padding: 12px 14px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-jade); border-radius: var(--ty-radius); background: var(--ty-surface); min-width: 0; }
+.ty-current-policy-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.ty-current-policy-label { color: var(--ty-muted); font-size: 12px; letter-spacing: .04em; }
+.ty-current-policy-head strong { color: var(--ty-jade); font-size: 13px; font-weight: 650; }
+.ty-current-policy-workspace { color: var(--ty-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.ty-policy-tags { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.ty-policy-chip { display: inline-flex; align-items: center; max-width: 100%; padding: 2px 8px; border: 1px solid var(--ty-line); border-radius: 999px; background: var(--ty-paper); color: var(--ty-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ty-workspace-policy-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.ty-workspace-policy-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main actions" "tags actions"; align-items: center; gap: 6px 12px; padding: 12px 12px 12px 14px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); min-width: 0; }
+.ty-workspace-policy-main { grid-area: main; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ty-workspace-policy-title { color: var(--ty-ink); font-size: 14px; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
+.ty-workspace-policy-path { color: var(--ty-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.ty-workspace-policy-card .ty-policy-tags { grid-area: tags; }
+.ty-workspace-policy-actions { grid-area: actions; display: flex; align-items: center; gap: 2px; justify-self: end; }
+.ty-policy-add { align-self: flex-start; margin-top: 12px; color: var(--ty-jade) !important; border-color: var(--ty-line); }
+.ty-policy-editor { display: flex; flex-direction: column; gap: 12px; margin: 12px 0 0; padding: 14px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); min-width: 0; }
+.ty-policy-editor legend { padding: 0 6px; color: var(--ty-jade); font-size: 13px; font-weight: 650; }
+.ty-policy-editor-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.ty-role-list .ty-role-title { color: var(--ty-ink); font-size: 13px; font-weight: 650; letter-spacing: .01em; margin: 16px 0 6px; overflow-wrap: anywhere; }
+.ty-role-list .ty-role-title:first-child { margin-top: 0; }
+.ty-role-list .ty-role-card { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 10px 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); white-space: normal; min-width: 0; }
+.ty-role-list .ty-role-summary { display: block; color: var(--ty-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ty-role-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.ty-form .ty-role-access { flex: 1 1 200px; flex-direction: row; align-items: center; gap: 8px; min-width: 0; color: var(--ty-muted); font-size: 12px; }
+.ty-role-access > span { flex: 0 0 auto; }
+.ty-form .ty-role-access select { flex: 1 1 auto; width: auto; min-width: 0; }
+.ty-role-route { flex: 0 0 auto; }
+.ty-role-route-editor { gap: 12px; margin-top: 16px; padding: 14px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-jade); border-radius: var(--ty-radius); background: var(--ty-surface); }
+.ty-role-route-editor > h4 { color: var(--ty-jade); font-size: 13px; letter-spacing: .02em; overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+  .ty-route-pool-picker { grid-template-columns: minmax(0, 1fr); }
+  .ty-route-pool-add { justify-self: start; }
+  .ty-route-pool-item { flex-direction: column; align-items: stretch; }
+  .ty-route-pool-copy { flex: 0 0 auto; }
+  .ty-route-pool-actions { justify-content: flex-end; }
+  .ty-workspace-policy-card { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "tags" "actions"; }
+  .ty-workspace-policy-actions { justify-self: start; margin-left: -10px; }
+}
