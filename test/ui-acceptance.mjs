@@ -66,6 +66,8 @@ const customRoleRows=[];
 let reviewSequence=0;
 const tasks=[{id:'sample-review-1',title:'样本 · 客户端协作审查',requesterId:'sample-author',targetSessionId:'sample-reviewer',status:'reviewing',phase:'awaiting-result',task:'样本任务：审查客户端的字段展示与验证证据。',acceptance:'样本标准：实际值可见；保留验证命令与退出码。',repoPath:'D:\\\\dsh-plugins\\\\dsh-session-collab',review:{workspace:'D:\\\\code_review',workspaceReason:'样本：未指定来源仓库，使用默认工作区',provider:'sample-local',model:'sample-review',preset:'dsh-stack',reasoningEffort:'xhigh',fallbackReason:'样本：主模型请求失败，已采用回退模型'},createdAt:'2026-12-14T07:40:00+08:00',updatedAt:'2026-12-14T07:55:00+08:00',events:[{type:'review',title:'样本 · 审查意见',text:'样本记录：右栏需要显示已选择的工作区与原因。',at:'2026-12-14T07:45:00+08:00',sessionId:'sample-reviewer'},{type:'modification',title:'样本 · 字段展示调整',text:'样本记录：补充审查参数与当前阶段。',at:'2026-12-14T07:50:00+08:00',sessionId:'sample-author',changedFiles:['client.js','client.css']},{type:'check',title:'样本 · 验证记录',text:'这里的命令与退出码均为样本输入，不是本次测试结果。',at:'2026-12-14T07:55:00+08:00',sessionId:'sample-author',changedFiles:['test/client.test.mjs'],checks:[{command:'node --test test/client.test.mjs',exitCode:0,output:'样本输出：13 项测试通过。'},{command:'node --check client.js',status:'样本：已运行'}]}]},{id:'sample-unknown-2',title:'样本 · 未知状态任务',requesterId:'sample-author',targetSessionId:'sample-reviewer-b',status:'future-state',createdAt:'2026-12-14T07:30:00+08:00',updatedAt:'2026-12-14T07:35:00+08:00',events:[{type:'blocked',title:'样本 · 等待资料',text:'样本输入：未提供审查配置，按未记录展示。',at:'2026-12-14T07:35:00+08:00'}]}];
 for(let i=1;i<=13;i++)tasks.push({id:'sample-global-'+i,title:'样本 · 全局无关委托 '+i+' · 这是一个较长的标题，用于确认列表会截断而不是挤在一起',requesterId:'sample-global-author',targetSessionId:'sample-global-reviewer',status:'completed',task:'全局公开协作样本',createdAt:'2026-12-14T07:10:00+08:00',updatedAt:'2026-12-14T07:20:00+08:00',events:[]});
+const chatState={threads:[{id:'thread-sample-1',a:'sample-author',b:'sample-reviewer',createdAt:'2026-12-14T07:40:00+08:00',updatedAt:'2026-12-14T07:50:00+08:00',lastSeq:2,readBy:{'sample-author':1}},{id:'thread-sample-2',a:'sample-author',b:'sample-global-reviewer',createdAt:'2026-12-14T07:20:00+08:00',updatedAt:'2026-12-14T07:30:00+08:00',lastSeq:1,readBy:{}}],messages:{'sample-m1':{id:'sample-m1',threadId:'thread-sample-1',seq:1,from:'sample-reviewer',to:'sample-author',text:'样本：对等对话消息一（非协作任务）',hop:0,delivery:{state:'sent'},createdAt:'2026-12-14T07:45:00+08:00'},'sample-m2':{id:'sample-m2',threadId:'thread-sample-1',seq:2,from:'sample-author',to:'sample-reviewer',text:'样本：对等对话回复二',hop:1,replyTo:'sample-m1',delivery:{state:'sent'},createdAt:'2026-12-14T07:50:00+08:00'},'sample-m3':{id:'sample-m3',threadId:'thread-sample-2',seq:1,from:'sample-global-reviewer',to:'sample-author',text:'样本：另一个线程的消息',hop:0,delivery:{state:'sent'},createdAt:'2026-12-14T07:30:00+08:00'}}};
+function chatSummary(sessionId){const threads=Object.values(chatState.threads).filter(t=>t.a===sessionId||t.b===sessionId).map(t=>({id:t.id,a:t.a,b:t.b,peer:t.a===sessionId?t.b:t.a,lastSeq:t.lastSeq,updatedAt:t.updatedAt,lastReadSeq:t.readBy[sessionId]||0,unread:Math.max(0,t.lastSeq-(t.readBy[sessionId]||0))})).sort((x,y)=>y.updatedAt.localeCompare(x.updatedAt));return {threads,unreadTotal:threads.reduce((n,t)=>n+t.unread,0)}}
 const persistedServer=(()=>{try{const value=JSON.parse(window.name||'{}');return value.fixtureTag==='session-collab-server'?value:{}}catch{return {}}})();
 if(persistedServer.settings)Object.assign(settings,persistedServer.settings);
 if(Array.isArray(persistedServer.tasks))tasks.splice(0,tasks.length,...persistedServer.tasks);
@@ -86,7 +88,7 @@ async function call(channel,endpoint,payload){
  if(endpoint==='session/catalog')return {ok:true,value:clone(catalog)};
   if(endpoint==='snapshot'){
   if(control.hold||(Number.isSafeInteger(control.holdOffset)&&control.holdOffset===payload?.offset))await new Promise(resolve=>control.pending.push(resolve));
-     const offset=Number.isSafeInteger(payload?.offset)&&payload.offset>=0?payload.offset:0;if(offset===0)control.updatedFirstAfterPage=false;else if(!control.updatedFirstAfterPage){tasks[0].updatedAt='2026-12-14T16:55:00+08:00';control.updatedFirstAfterPage=true}const page=tasks.slice(offset,offset+2).map(task=>({...task,relationshipKey:JSON.stringify([task.requesterId,task.targetSessionId||task.id]),isHistory:((task.status==='completed'&&settings.moveCompletedToHistory)||(task.status==='cancelled'&&settings.moveCancelledToHistory))&&!['pending','sending','unknown','failed'].includes(task.notificationStatus),needsAttention:['failed','delivery-unknown','future-state','waiting'].includes(task.status)||['pending','sending','unknown','failed'].includes(task.notificationStatus)}));const participantIds=new Set(page.flatMap(task=>[task.requesterId,task.targetSessionId,...(task.participants||[]).map(row=>row.sessionId)].filter(Boolean)));const pageSessions=sessions.filter(row=>participantIds.has(row.id));const nextOffset=offset+page.length<tasks.length?offset+page.length:null;if(control.badCursor&&offset===0)return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset:offset,truncated:true,capabilities:{createReview:true,taskActions:true}})};return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset,truncated:nextOffset!==null,capabilities:{createReview:true,taskActions:true}})};
+     const offset=Number.isSafeInteger(payload?.offset)&&payload.offset>=0?payload.offset:0;if(offset===0)control.updatedFirstAfterPage=false;else if(!control.updatedFirstAfterPage){tasks[0].updatedAt='2026-12-14T16:55:00+08:00';control.updatedFirstAfterPage=true}const page=tasks.slice(offset,offset+2).map(task=>({...task,relationshipKey:JSON.stringify([task.requesterId,task.targetSessionId||task.id]),isHistory:((task.status==='completed'&&settings.moveCompletedToHistory)||(task.status==='cancelled'&&settings.moveCancelledToHistory))&&!['pending','sending','unknown','failed'].includes(task.notificationStatus),needsAttention:['failed','delivery-unknown','future-state','waiting'].includes(task.status)||['pending','sending','unknown','failed'].includes(task.notificationStatus)}));const participantIds=new Set(page.flatMap(task=>[task.requesterId,task.targetSessionId,...(task.participants||[]).map(row=>row.sessionId)].filter(Boolean)));const pageSessions=sessions.filter(row=>participantIds.has(row.id));const nextOffset=offset+page.length<tasks.length?offset+page.length:null;if(control.badCursor&&offset===0)return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(payload?.sessionId?{chats:chatSummary(payload.sessionId)}:{}),autonomyBudget:{used:1,limit:4,blocked:false},...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset:offset,truncated:true,capabilities:{createReview:true,taskActions:true}})};return {ok:true,value:clone({tasks:page,sessions:pageSessions,settings,...(payload?.sessionId?{chats:chatSummary(payload.sessionId)}:{}),autonomyBudget:{used:1,limit:4,blocked:false},...(control.statsOverride?{stats:control.statsOverride}:{}),nextOffset,truncated:nextOffset!==null,capabilities:{createReview:true,taskActions:true}})};
 
  }
  if(endpoint==='relationship/action'){const task=tasks.find(row=>row.id===payload.taskId);if(!task)return {ok:false,error:{message:'样本：任务不存在'}};const pinned=payload.action==='pin';if(pinned&&task.requesterId!==payload.sourceSessionId)return {ok:false,error:{message:'样本：来源校验失败'}};const relationshipKey=JSON.stringify([task.requesterId,task.targetSessionId||task.id]);settings.pinnedCollaborations=settings.pinnedCollaborations.filter(key=>key!==relationshipKey);if(pinned)settings.pinnedCollaborations.push(relationshipKey);persistServer();return {ok:true,value:clone({taskId:task.id,relationshipKey,pinned,pinnedCollaborations:settings.pinnedCollaborations})}};
@@ -121,6 +123,32 @@ async function call(channel,endpoint,payload){
     if(payload?.dryRun===true)return {ok:true,value:{dryRun:true,candidateCount:2,candidates:[{id:'sample-stale-a',status:'failed',ageMs:90000000},{id:'sample-stale-b',status:'delivery-unknown',ageMs:100000000}],skipped:{'notification:pending':1}}};
     return {ok:true,value:{removed:2,ids:payload?.candidateIds||['sample-stale-a','sample-stale-b'],retained:0}};
   }
+ if(endpoint==='peer_chat_read'){
+   const t=chatState.threads.find(row=>row.id===payload.threadId);if(!t)return {ok:false,error:{code:'CHAT_THREAD_NOT_FOUND',message:'样本：线程不存在'}};
+   const after=payload.after??0,limit=payload.limit??50;
+   const msgs=Object.values(chatState.messages).filter(m=>m.threadId===t.id&&m.seq>after).sort((a,b)=>a.seq-b.seq).slice(0,limit);
+   const readThrough=msgs.length?msgs[msgs.length-1].seq:t.lastSeq;
+   t.readBy[payload.sessionId]=Math.max(t.readBy[payload.sessionId]||0,readThrough);
+   return {ok:true,value:clone({ok:true,thread:{id:t.id,a:t.a,b:t.b,lastSeq:t.lastSeq,updatedAt:t.updatedAt,peer:t.a===payload.sessionId?t.b:t.a},messages:msgs,readThrough,unread:Math.max(0,t.lastSeq-(t.readBy[payload.sessionId]||0)),hasMore:t.lastSeq>(msgs.length?msgs[msgs.length-1].seq:after)})};
+ }
+ if(endpoint==='peer_chat_send'){
+   const peer=payload.to;
+   const t=chatState.threads.find(row=>row.id===payload.threadId)||chatState.threads.find(row=>(row.a===payload.sessionId&&row.b===peer)||(row.b===payload.sessionId&&row.a===peer));
+   if(!t)return {ok:false,error:{code:'CHAT_THREAD_NOT_FOUND',message:'样本：线程不存在'}};
+   const seq=t.lastSeq+1,id='sample-m'+seq+'-'+Date.now();
+   chatState.messages[id]={id,threadId:t.id,seq,from:payload.sessionId,to:peer,text:payload.text,hop:0,delivery:{state:'sent'},createdAt:new Date().toISOString()};
+   t.lastSeq=seq;t.updatedAt=new Date().toISOString();
+   return {ok:true,value:clone({ok:true,duplicate:false,message:chatState.messages[id],thread:{id:t.id,a:t.a,b:t.b,lastSeq:t.lastSeq,updatedAt:t.updatedAt,peer}})};
+ }
+ if(endpoint==='peer_chat_thread_delete'){
+   if(payload.confirm!==true)return {ok:false,error:{code:'CHAT_CONFIRM_REQUIRED',message:'样本：需要确认'}};
+   const index=chatState.threads.findIndex(row=>row.id===payload.threadId);
+   if(index<0)return {ok:false,error:{code:'CHAT_THREAD_NOT_FOUND',message:'样本：线程不存在'}};
+   if(Object.values(chatState.messages).some(m=>m.threadId===payload.threadId&&m.delivery.state==='sending'))return {ok:false,error:{code:'CHAT_THREAD_BUSY',message:'样本：线程有发送中的消息'}};
+   chatState.threads.splice(index,1);
+   for(const [id,m] of Object.entries(chatState.messages))if(m.threadId===payload.threadId)delete chatState.messages[id];
+   return {ok:true,value:{ok:true,deleted:true,threadId:payload.threadId}};
+ }
  throw Error('Unexpected endpoint '+endpoint);
 }
 const slots=new Map();
@@ -130,7 +158,7 @@ window.__UI_PLUGIN__.apply({get(name){return name==='connection'?{rpc:{call}}:na
 const root=ReactDOM.createRoot(document.getElementById('root'));
 let revision=0;
 function mount(view='conversation.view',currentSessionId='sample-author'){root.render(h(slots.get(view),{key:++revision,sessionId:currentSessionId}))}
-window.fixture={calls,navigation,settings,control,mount,persistServer,replaceTasks(rows){tasks.splice(0,tasks.length,...clone(rows));persistServer()},updateTask(id,patch){Object.assign(tasks.find(row=>row.id===id),patch);persistServer()},setSession(id,patch){Object.assign(sessions.find(row=>row.id===id),patch);persistServer()},setSessionState(id,status){Object.assign(sessions.find(row=>row.id===id),{status});persistServer()},seedReview(payload,receipt){control.reviewLedger[payload.requestId]={payload:clone(payload),receipt:clone(receipt)};control.reviewFollowups++;tasks.push({id:receipt.taskId,title:'样本 · 预存待核查任务',requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:receipt.status,task:payload.task,acceptance:payload.acceptance,createdAt:'2026-12-14T13:00:00+08:00',updatedAt:'2026-12-14T13:00:00+08:00'});persistServer()},get tasks(){return clone(tasks)},release(){control.hold=false;control.pending.splice(0).forEach(resolve=>resolve())},get registration(){return [...slots.keys()]},get version(){return React.version}};
+window.fixture={calls,navigation,settings,control,chatState,mount,persistServer,replaceTasks(rows){tasks.splice(0,tasks.length,...clone(rows));persistServer()},updateTask(id,patch){Object.assign(tasks.find(row=>row.id===id),patch);persistServer()},setSession(id,patch){Object.assign(sessions.find(row=>row.id===id),patch);persistServer()},setSessionState(id,status){Object.assign(sessions.find(row=>row.id===id),{status});persistServer()},seedReview(payload,receipt){control.reviewLedger[payload.requestId]={payload:clone(payload),receipt:clone(receipt)};control.reviewFollowups++;tasks.push({id:receipt.taskId,title:'样本 · 预存待核查任务',requesterId:payload.sourceSessionId,targetSessionId:payload.targetSessionId,status:receipt.status,task:payload.task,acceptance:payload.acceptance,createdAt:'2026-12-14T13:00:00+08:00',updatedAt:'2026-12-14T13:00:00+08:00'});persistServer()},get tasks(){return clone(tasks)},release(){control.hold=false;control.pending.splice(0).forEach(resolve=>resolve())},get registration(){return [...slots.keys()]},get version(){return React.version}};
 document.querySelector('[data-view=conversation]').onclick=()=>mount();
 document.querySelector('[data-view=settings]').onclick=()=>mount('settings.section');
 mount();
@@ -749,6 +777,73 @@ try {
    await wait(`!document.querySelector('[role=dialog]')?.innerText.includes('角色列表读取失败')&&document.querySelector('[role=dialog]').innerText.includes('审查（review）')`)
    await click('关闭')
    await wait(`!document.querySelector('[role=dialog]')`)
+
+   // 1.8.0: WorkflowGraph + Peer Chat MVP（离线样本 RPC）
+   await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+   await evaluate(`localStorage.setItem('session-collab-theme','night');fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-workflow')`)
+   await check('workflow graph renders at TaskDetail top and Inspector top with at most 11 nodes',`(()=>{const graphs=[...document.querySelectorAll('.ty-workflow')];return graphs.length>=2&&graphs.every(g=>Number(g.querySelector('.ty-workflow-canvas').dataset.nodes)<=11)&&graphs.some(g=>g.dataset.compact==='false')&&graphs.some(g=>g.dataset.compact==='true')})()`)
+   await check('workflow graph shows autonomyBudget chip from snapshot',`[...document.querySelectorAll('.ty-workflow')].every(g=>g.innerText.includes('自主协作预算 1/4'))`)
+   await check('workflow phase chip maps only dispatched/dispatching phases without stop request',`(()=>{const w=window.__UI_PLUGIN__.__test;return w.workflowPhaseChip({status:'dispatched',phase:'review'})==='正在审查'&&w.workflowPhaseChip({status:'dispatching',phase:'modification'})==='正在修改'&&w.workflowPhaseChip({status:'dispatched',phase:'check'})==='检查中'&&w.workflowPhaseChip({status:'dispatched',phase:'blocked'})==='遇到阻碍'&&w.workflowPhaseChip({status:'completed',phase:'review'})===null&&w.workflowPhaseChip({status:'dispatched',phase:'review',stopRequestedAt:'2026-12-14T08:00:00+08:00'})===null})()`)
+   await check('workflow notification chip never says handled and shows explicit stop request',`(()=>{const w=window.__UI_PLUGIN__.__test;return ['pending','sending','sent','consumed','unknown','failed'].every(s=>{const c=w.workflowNotificationChip({notificationStatus:s});return typeof c==='string'&&!c.includes('已处理')})&&w.workflowNotificationChip({notificationStatus:'sent',stopRequestedAt:'x'})==='已请求停止'})()`)
+   await check('workflow graph never writes back task.status',`(()=>{const w=window.__UI_PLUGIN__.__test;const t={id:'x',status:'reviewing',phase:'review',requesterId:'sample-author',targetSessionId:'sample-reviewer',updatedAt:'2026-12-14T07:55:00+08:00',createdAt:'2026-12-14T07:40:00+08:00',task:'x'};w.buildWorkflowGraph({tasks:[t],sessions:[]});return t.status==='reviewing'})()`)
+   await check('workflow graph marks the current task once in both TaskDetail and Inspector graphs',`(()=>{const graphs=[...document.querySelectorAll('.ty-workflow')];return graphs.length>=2&&graphs.every(g=>{const focused=[...g.querySelectorAll('.ty-workflow-node[data-focus="true"]')];return focused.length===1&&focused[0].getAttribute('aria-pressed')==='true'&&g.innerText.includes('当前：')})})()`)
+   await check('workflow graph keeps the focused group beyond the recent 8 with node and group caps',`(()=>{const w=window.__UI_PLUGIN__.__test;const tasks=[];for(let i=0;i<9;i++)tasks.push({id:'focus-g'+i,requesterId:'r'+i,targetSessionId:'t'+i,status:'completed',task:'x',createdAt:'2026-12-14T07:00:00+08:00',updatedAt:'2026-12-14T07:'+String(30-i).padStart(2,'0')+':00+08:00'});const g=w.buildWorkflowGraph({tasks,sessions:[],focusTaskId:'focus-g8'});return g.nodes.length<=11&&g.groupCount<=8&&g.nodes.some(n=>n.id==='focus-g8'&&n.focus===true)&&g.focusGroupKey===JSON.stringify(['r8','t8'])})()`)
+
+   await click('对话')
+   await wait(`!!document.querySelector('.ty-chat')`)
+   await check('chat pane is an independent .ty-chat container, not .ty-layout[data-selected]',`!!document.querySelector('.ty-chat')&&!document.querySelector('.ty-layout[data-selected]')&&!document.querySelector('.ty-chat [data-selected]')`)
+   await check('chat threads come from snapshot.chats without peer_chat_targets or peer_chat_threads RPC',`fixture.calls.every(c=>!['peer_chat_targets','peer_chat_threads'].includes(c.endpoint))&&document.querySelectorAll('.ty-chat-thread').length===2&&document.querySelector('.ty-chat').innerText.includes('未读 2 条')`)
+   await check('opening the chat pane reads no thread until a thread is opened',`!fixture.calls.some(c=>c.endpoint==='peer_chat_read')`)
+   await evaluate(`document.querySelector('[data-thread-id="thread-sample-1"]').click()`)
+   await wait(`!!document.querySelector('.ty-chat-log')&&document.querySelector('.ty-chat-log').innerText.includes('样本：对等对话消息一')`)
+   await check('opening a thread calls peer_chat_read once and renders role=log aria-live=polite',`fixture.calls.filter(c=>c.endpoint==='peer_chat_read').length===1&&fixture.calls.find(c=>c.endpoint==='peer_chat_read').payload.threadId==='thread-sample-1'&&document.querySelector('.ty-chat-log').getAttribute('role')==='log'&&document.querySelector('.ty-chat-log').getAttribute('aria-live')==='polite'`)
+   await check('chat thread buttons and composer are keyboard-focusable controls',`document.querySelector('[data-thread-id="thread-sample-1"]').tagName==='BUTTON'&&document.querySelector('.ty-chat-input').tagName==='TEXTAREA'`)
+   await evaluate(`(()=>{const el=document.querySelector('.ty-chat-input');const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;set.call(el,'样本：键盘发送的一条对等消息');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+   await wait(`document.querySelector('.ty-chat-input').value==='样本：键盘发送的一条对等消息'`)
+   await evaluate(`document.querySelector('.ty-chat-input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`)
+   await pause(80)
+   await check('bare Enter in the chat textarea does not send or get hijacked',`!fixture.calls.some(c=>c.endpoint==='peer_chat_send')&&document.querySelector('.ty-chat-input').value==='样本：键盘发送的一条对等消息'`)
+   await evaluate(`document.querySelector('.ty-chat-input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}))`)
+   await wait(`fixture.calls.some(c=>c.endpoint==='peer_chat_send')&&document.querySelector('.ty-chat-log').innerText.includes('样本：键盘发送的一条对等消息')`)
+   await check('Ctrl+Enter sends through peer_chat_send with actor sessionId and reloads the thread',`(()=>{const c=fixture.calls.find(c=>c.endpoint==='peer_chat_send');return c.payload.sessionId==='sample-author'&&c.payload.to==='sample-reviewer'&&c.payload.text==='样本：键盘发送的一条对等消息'&&c.payload.threadId==='thread-sample-1'})()`)
+   await capture('peer-chat-1440.png')
+   await click('删除线程')
+   await wait(`document.querySelector('.ty-chat').innerText.includes('确认删除这个线程')`)
+   await check('delete thread asks for confirmation before any delete RPC',`!fixture.calls.some(c=>c.endpoint==='peer_chat_thread_delete')`)
+   await click('确认删除')
+   await wait(`fixture.calls.some(c=>c.endpoint==='peer_chat_thread_delete')&&!document.querySelector('[data-thread-id="thread-sample-1"]')`)
+   await check('confirmed delete calls peer_chat_thread_delete with confirm true and actor sessionId',`(()=>{const c=fixture.calls.find(c=>c.endpoint==='peer_chat_thread_delete');return c.payload.confirm===true&&c.payload.sessionId==='sample-author'&&c.payload.threadId==='thread-sample-1'})()`)
+   await evaluate(`fixture.control.errors['peer_chat_read']='样本：线程读取失败'`)
+   await evaluate(`document.querySelector('[data-thread-id="thread-sample-2"]').click()`)
+   await wait(`document.querySelector('.ty-chat-error')?.innerText.includes('线程读取失败')`)
+   await check('thread read failure is shown as an alert without rendering another thread',`document.querySelector('.ty-chat-error')?.getAttribute('role')==='alert'&&document.querySelector('.ty-chat').innerText.includes('线程读取失败')&&!document.querySelector('.ty-chat-log')?.innerText.includes('样本：另一个线程的消息')`)
+   await evaluate(`delete fixture.control.errors['peer_chat_read']`)
+   await evaluate(`document.querySelector('[data-thread-id="thread-sample-2"]').click()`)
+   await wait(`document.querySelector('.ty-chat-log')?.innerText.includes('样本：另一个线程的消息')`)
+   await check('reopening the thread after the read failure recovers and shows its messages',`document.querySelector('.ty-chat-error')===null&&document.querySelector('.ty-chat-log').innerText.includes('样本：另一个线程的消息')`)
+   for(const [name,label] of [['宣纸青墨','paper'],['烟青磨砂','mist'],['墨蓝书房','night']]){
+    await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+    await wait(`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('${name}')`)
+    await check('1440px '+name+' chat panel stays opaque under three themes',`getComputedStyle(document.querySelector('.ty-root')).backgroundColor!=='rgba(0, 0, 0, 0)'&&getComputedStyle(document.querySelector('.ty-chat')).backgroundColor!=='rgba(0, 0, 0, 0)'`)
+   }
+   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+   await evaluate(`fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-panes')`)
+   await click('对话')
+   await wait(`!!document.querySelector('.ty-chat')`)
+   await evaluate(`document.querySelector('[data-thread-id="thread-sample-2"]').click()`)
+   await wait(`!!document.querySelector('.ty-chat-input')`)
+   await check('390px chat pane has its own responsive rules with no horizontal overflow',`document.documentElement.scrollWidth===390&&document.querySelector('.ty-chat').getBoundingClientRect().width<=390&&document.querySelector('.ty-chat-input').getBoundingClientRect().width<=390&&getComputedStyle(document.querySelector('.ty-chat-body')).gridTemplateColumns.split(' ').length===1`)
+   await check('390px chat controls retain 44px touch targets',`[...document.querySelectorAll('.ty-chat button')].every(b=>b.getBoundingClientRect().height>=44)`)
+   await capture('peer-chat-390.png')
+   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]})
+   await wait(`matchMedia('(prefers-reduced-motion: reduce)').matches`)
+   await check('prefers-reduced-motion disables chat and workflow animation and transition',`getComputedStyle(document.querySelector('.ty-chat')).transitionDuration==='0s'&&getComputedStyle(document.querySelector('.ty-chat')).animationName==='none'`)
+   await cdp('Emulation.setEmulatedMedia',{features:[]})
+   await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+   await evaluate(`fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-task')`)
 
    assert.deepEqual(errors, [], 'no uncaught browser exceptions')
  measurements.push({check:'no uncaught browser exceptions',passed:true})

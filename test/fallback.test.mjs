@@ -972,3 +972,40 @@ test('auto recovery has a total time budget and marks the task failed instead of
   assert.equal(h.task.notificationStatus, 'pending')
   assert.deepEqual(h.service.notified, [h.task.id])
 })
+
+test('B1 fallback chat messages and chat turns do not stopActive', async t => {
+  const h = harness()
+  const registered = new Map()
+  const chatService = {
+    ...h.service,
+    async transition(id, expected, patch) { return h.service.transition(id, expected, patch) },
+  }
+  const agent = {
+    ...h.agent,
+    ctx: {
+      on(name, callback, options) {
+        const group = registered.get(name) || new Set()
+        group.add(callback)
+        registered.set(name, group)
+        return () => group.delete(callback)
+      },
+    },
+  }
+  const emit = (name, ...args) => { for (const callback of registered.get(name) || []) callback(...args) }
+  const second = attachFallback({
+    ctx: { on: agent.ctx.on },
+    service: chatService,
+    task: structuredClone(h.task),
+    agent,
+    message: original,
+    isChatMessage: id => id === 'chat-inserted-1',
+    isChatTurn: (sessionId, turn) => turn === 99,
+  })
+  t.after(() => second.dispose())
+  const before = h.task.review.fallbackBlockReason
+  emit('agent/inbox/inserted', { agent, message: { id: 'chat-inserted-1', source: { kind: 'user' } } })
+  emit('agent/inbox/claimed', { agent, message: { id: 'chat-inserted-1', source: { kind: 'user' } }, turn: 99 })
+  emit('session/event', h.session, { type: 'user/message', data: { message: { id: 'chat-inserted-1', source: { kind: 'user' } } } })
+  emit('session/event', h.session, { type: 'turn/end', data: { turn: 99, reason: { kind: 'completed' } } })
+  assert.equal(h.task.review.fallbackBlockReason, before, 'chat message/turn must not trigger stopActive')
+})

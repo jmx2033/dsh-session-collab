@@ -691,6 +691,10 @@ window.__ModuleLoader__.load({
               || !value.skipped || typeof value.skipped !== 'object' || Array.isArray(value.skipped)) throw new Error('清理预览回执不完整，请重新读取。')
           } else if (!value || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string')
             || (value.retained !== undefined && (!Number.isSafeInteger(value.retained) || value.retained < 0))) throw new Error('清理回执不完整，请重新读取。')
+        } else if (endpoint.startsWith('peer_chat_')) {
+          if (endpoint === 'peer_chat_send' && (value?.ok !== true || !value.message || !value.thread)) throw new Error('对等对话发送回执不完整，请刷新核对。')
+          if (endpoint === 'peer_chat_read' && (value?.ok !== true || !value.thread || !Array.isArray(value.messages))) throw new Error('对等对话读取回执不完整，请重试。')
+          if (endpoint === 'peer_chat_thread_delete' && (value?.ok !== true || value.deleted !== true)) throw new Error('对等对话线程删除回执不完整，请刷新核对。')
         } else if (endpoint !== 'snapshot') {
           if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
         }
@@ -709,8 +713,202 @@ window.__ModuleLoader__.load({
         taskAction: input => request('task/action', input),
         cleanupStaleFailures: input => request('task/cleanup-stale', input),
         relationshipAction: input => request('relationship/action', input),
+        peerChatSend: input => request('peer_chat_send', input),
+        peerChatRead: input => request('peer_chat_read', input),
+        peerChatDeleteThread: input => request('peer_chat_thread_delete', input),
         styles: () => request('styles', null),
       }
+    }
+    const WORKFLOW_PHASE = { review: '正在审查', modification: '正在修改', check: '检查中', blocked: '遇到阻碍' }
+    const WORKFLOW_NOTICE = { pending: '结果待回传', sending: '正在回传结果', sent: '结果已送达', consumed: '来源已收到结果', unknown: '回传待核实', failed: '回传失败' }
+    function workflowPhaseChip(task) {
+      if (!task || task.stopRequestedAt) return null
+      if (!['dispatched', 'dispatching'].includes(task.status)) return null
+      return WORKFLOW_PHASE[task.phase] || null
+    }
+    function workflowNotificationChip(task) {
+      if (!task) return null
+      if (task.stopRequestedAt) return '已请求停止'
+      return WORKFLOW_NOTICE[task.notificationStatus] || null
+    }
+    function workflowLayout(nodes, options = {}) {
+      const columns = Math.max(1, Math.min(4, options.columns || 4))
+      const width = options.width || 240
+      const height = options.height || 96
+      const gap = options.gap || 12
+      const placed = nodes.map((node, index) => ({ ...node, x: (index % columns) * (width + gap), y: Math.floor(index / columns) * (height + gap) }))
+      const rows = Math.ceil(nodes.length / columns)
+      return { columns, width, height, gap, nodes: placed, totalWidth: columns * width + (columns - 1) * gap, totalHeight: rows * height + Math.max(0, rows - 1) * gap }
+    }
+    function buildWorkflowGraph(snapshot = {}) {
+      const tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : []
+      const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : []
+      const budget = snapshot.autonomyBudget && typeof snapshot.autonomyBudget === 'object' ? snapshot.autonomyBudget : null
+      const activeStatus = task => ['dispatching', 'dispatched', 'reviewing', 'modifying'].includes(task.status)
+      const focusTaskId = typeof snapshot.focusTaskId === 'string' ? snapshot.focusTaskId : undefined
+      const focusTask = focusTaskId ? tasks.find(task => task.id === focusTaskId) : undefined
+      const focusKey = focusTask ? relationshipKey(focusTask) : undefined
+      const allGroups = relationshipsOf(tasks).sort((a, b) => {
+        const rank = group => (group.tasks.some(task => activeStatus(task) || needsAttention(task)) ? 0 : 1)
+        return rank(a) - rank(b) || String(b.latest?.updatedAt || b.latest?.createdAt || '').localeCompare(String(a.latest?.updatedAt || a.latest?.createdAt || ''))
+      })
+      let groups = allGroups.slice(0, 8)
+      if (focusKey && !groups.some(group => group.key === focusKey)) {
+        const focusGroup = allGroups.find(group => group.key === focusKey)
+        if (focusGroup) groups = [...groups.slice(0, 7), focusGroup]
+      }
+      const keys = new Set(groups.map(group => group.key))
+      const ranked = tasks.filter(task => keys.has(relationshipKey(task))).sort((a, b) => {
+        const rank = task => (activeStatus(task) ? 0 : needsAttention(task) ? 1 : 2)
+        return rank(a) - rank(b) || String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
+      })
+      let ordered = ranked.slice(0, 11)
+      if (focusTask && !ordered.some(task => task.id === focusTask.id)) {
+        // The current task stays visible even when its group or its rank falls outside the recent window.
+        ordered = [...ranked.slice(0, 10), focusTask]
+      }
+      const nodes = ordered.map(task => ({
+        id: task.id, groupKey: relationshipKey(task), title: taskTitle(task),
+        focus: task.id === focusTask?.id,
+        status: task.status, statusLabel: statusOf(task.status)[0], statusTone: statusOf(task.status)[1],
+        phase: workflowPhaseChip(task), notification: workflowNotificationChip(task),
+        stopRequested: Boolean(task.stopRequestedAt),
+        requesterId: task.requesterId, targetSessionId: task.targetSessionId,
+        requesterName: sessionName(sessions, task.requesterId), targetName: sessionName(sessions, task.targetSessionId),
+        updatedAt: task.updatedAt || task.createdAt || '',
+        active: activeStatus(task), attention: needsAttention(task),
+      }))
+      const edges = []
+      for (const group of groups) {
+        const rows = nodes.filter(node => node.groupKey === group.key)
+        for (let index = 1; index < rows.length; index++) edges.push({ from: rows[index - 1].id, to: rows[index].id, groupKey: group.key })
+      }
+      const budgetChip = budget
+        ? { raw: budget, text: `自主协作预算 ${budget.used ?? 0}/${budget.limit ?? 0}${budget.blocked ? ' · 已受限' : ''}` }
+        : null
+      return {
+        nodes, edges, groupCount: groups.length, truncated: ordered.length < tasks.length,
+        focusTaskId: focusTask?.id ?? null, focusGroupKey: focusKey ?? null,
+        autonomyBudget: budget, budgetChip, layout: workflowLayout(nodes),
+      }
+    }
+    function WorkflowGraph({ graph, taskId, compact = false, onSelect }) {
+      if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return null
+      const focusId = graph.focusTaskId || taskId
+      const focus = focusId ? graph.nodes.find(node => node.id === focusId) : null
+      const layout = graph.layout
+      return h('section', { className: 'ty-workflow', 'data-compact': compact ? 'true' : 'false', 'aria-label': '实时工作流示意图' },
+        h('div', { className: 'ty-workflow-head' },
+          h('h4', null, '实时工作流'),
+          graph.budgetChip && h('span', { className: 'ty-workflow-chip ty-workflow-budget', 'data-budget-chip': 'true' }, graph.budgetChip.text),
+          graph.truncated && h('span', { className: 'ty-workflow-chip', 'data-truncated': 'true' }, `仅显示 ${graph.nodes.length} 个节点`)),
+        focus && h('p', { className: 'ty-workflow-focus' }, `当前：${focus.title} · ${focus.statusLabel}`, focus.phase ? ` · ${focus.phase}` : '', focus.notification ? ` · ${focus.notification}` : ''),
+        h('div', { className: 'ty-workflow-scroll' },
+          h('div', { className: 'ty-workflow-canvas', 'data-nodes': String(graph.nodes.length), style: { width: layout.totalWidth + 'px', height: layout.totalHeight + 'px' } },
+            layout.nodes.map(node => h('button', {
+              key: node.id, type: 'button', className: 'ty-workflow-node',
+              'data-workflow-task-id': node.id, 'data-status': node.status,
+              'data-active': node.active ? 'true' : 'false', 'data-attention': node.attention ? 'true' : 'false',
+              'data-phase': node.phase || '', 'data-focus': node.focus ? 'true' : 'false', 'aria-pressed': node.id === focusId,
+              style: { left: node.x + 'px', top: node.y + 'px', width: layout.width + 'px', height: layout.height + 'px' },
+              onClick: () => onSelect && onSelect(node.id),
+            },
+            h('span', { className: 'ty-workflow-title' }, node.title),
+            h('span', { className: 'ty-workflow-meta' },
+              h('span', { className: 'ty-workflow-chip', 'data-tone': node.statusTone }, node.statusLabel),
+              node.phase && h('span', { className: 'ty-workflow-chip', 'data-phase-chip': 'true' }, node.phase),
+              node.notification && h('span', { className: 'ty-workflow-chip', 'data-notice-chip': 'true' }, node.notification)))))))
+    }
+    function PeerChatView({ api, sessionId, sessions = [], chats, onRefresh }) {
+      const summary = chats && Array.isArray(chats.threads) ? chats : { threads: [], unreadTotal: 0 }
+      const [threadId, setThreadId] = useState(null)
+      const [thread, setThread] = useState(null)
+      const [draft, setDraft] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
+      const [confirmDelete, setConfirmDelete] = useState(false)
+      const active = summary.threads.find(row => row.id === threadId) || null
+      async function openThread(id) {
+        setThreadId(id); setError(''); setNotice(''); setConfirmDelete(false)
+        try {
+          setThread(await api.peerChatRead({ sessionId, threadId: id, after: 0, limit: 50 }))
+        } catch (err) {
+          setThread(null); setError(err?.message || '无法读取对等对话。')
+        }
+      }
+      async function send() {
+        const text = draft.trim()
+        if (!text || busy || !active?.peer) return
+        setBusy(true); setError(''); setNotice('')
+        try {
+          await api.peerChatSend({ sessionId, to: active.peer, text, ...(threadId ? { threadId } : {}) })
+          setDraft('')
+          setThread(await api.peerChatRead({ sessionId, threadId, after: 0, limit: 50 }))
+          onRefresh?.()
+        } catch (err) {
+          setError(err?.message || '消息未确认送达，请刷新核对。')
+        } finally {
+          setBusy(false)
+        }
+      }
+      async function removeThread() {
+        if (!threadId || busy) return
+        setBusy(true); setError('')
+        try {
+          await api.peerChatDeleteThread({ sessionId, threadId, confirm: true })
+          setThreadId(null); setThread(null); setConfirmDelete(false); setNotice('线程已删除。'); onRefresh?.()
+        } catch (err) {
+          setError(err?.message || '线程未删除。')
+        } finally {
+          setBusy(false)
+        }
+      }
+      return h('section', { className: 'ty-chat', 'data-chat': 'true', 'aria-label': '同砚对等对话' },
+        h('header', { className: 'ty-chat-head' },
+          h('h3', null, '同砚对等对话'),
+          h('p', { className: 'ty-chat-sub' }, `未读 ${summary.unreadTotal || 0} 条 · 对等对话不是协作任务，不改变任务状态`)),
+        h('div', { className: 'ty-chat-body' },
+          h('div', { className: 'ty-chat-threads', role: 'list', 'aria-label': '对话线程' },
+            summary.threads.length
+              ? summary.threads.map(row => h('div', { key: row.id, role: 'listitem', className: 'ty-chat-thread-item' },
+                h('button', {
+                  type: 'button', className: 'ty-chat-thread', 'aria-pressed': row.id === threadId, 'data-thread-id': row.id,
+                  onClick: () => openThread(row.id),
+                },
+                h('span', { className: 'ty-chat-peer' }, sessionName(sessions, row.peer)),
+                h('span', { className: 'ty-chat-count' }, row.unread > 0 ? `${row.unread} 条未读` : '已读'),
+                h('span', { className: 'ty-chat-when' }, stamp(row.updatedAt)))))
+              : h('p', { className: 'ty-chat-empty' }, '还没有对等对话。')),
+          h('div', { className: 'ty-chat-main' },
+            error && h('p', { className: 'ty-chat-error', role: 'alert' }, error),
+            notice && h('p', { className: 'ty-chat-notice', role: 'status' }, notice),
+            !threadId
+              ? h('p', { className: 'ty-chat-empty' }, '选择一个线程查看消息。')
+              : h(React.Fragment, null,
+                h('div', { className: 'ty-chat-log', role: 'log', 'aria-live': 'polite', 'data-thread-id': threadId },
+                  thread?.messages?.length
+                    ? thread.messages.map(message => h('article', { key: message.id, className: 'ty-chat-message', 'data-message-id': message.id, 'data-from': message.from, 'data-delivery': message.delivery?.state || '' },
+                      h('header', { className: 'ty-chat-meta' }, h('strong', null, message.from === sessionId ? '我' : sessionName(sessions, message.from)), h('time', null, stamp(message.createdAt))),
+                      h('p', { className: 'ty-chat-text' }, message.text)))
+                    : h('p', { className: 'ty-chat-empty' }, '线程里还没有消息。')),
+                h('div', { className: 'ty-chat-compose' },
+                  h('textarea', {
+                    className: 'ty-chat-input', 'aria-label': '对等对话消息', value: draft, rows: 3,
+                    placeholder: '写一条对等对话消息（Ctrl/Meta+Enter 发送，Enter 换行）',
+                    onChange: event => setDraft(event.target.value),
+                    onKeyDown: event => {
+                      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send() }
+                    },
+                  }),
+                  h('div', { className: 'ty-chat-actions' },
+                    h(Button, { className: 'ty-button-primary', disabled: busy || !draft.trim(), onClick: () => void send() }, busy ? '正在发送…' : '发送'),
+                    confirmDelete
+                      ? h(React.Fragment, null,
+                        h('span', { className: 'ty-chat-confirm' }, '确认删除这个线程及全部消息？'),
+                        h(Button, { className: 'ty-button-danger', disabled: busy, onClick: () => void removeThread() }, '确认删除'),
+                        h(Button, { disabled: busy, onClick: () => setConfirmDelete(false) }, '取消'))
+                      : h(Button, { className: 'ty-button-danger', disabled: busy || !threadId, onClick: () => setConfirmDelete(true) }, '删除线程')))))))
     }
     async function loadSnapshot(api, sessionId, onPartial) {
       let offset = 0
@@ -896,11 +1094,12 @@ window.__ModuleLoader__.load({
         result.changedFiles?.length > 0 && h('details', null, h('summary', null, `变动文件 · ${result.changedFiles.length}`), h('ul', { className: 'ty-prose' }, result.changedFiles.map((file, index) => h('li', { key: index }, file)))),
         result.openIssues?.length > 0 && h('details', { open: true }, h('summary', null, '待处理事项'), h('ul', { className: 'ty-prose' }, result.openIssues.map((issue, index) => h('li', { key: index }, issue)))))
     }
-    function TaskDetail({ task, sessions, onBack, relationTasks = [], onSelect }) {
+    function TaskDetail({ task, sessions, onBack, relationTasks = [], onSelect, workflow, onSelectTask }) {
       if (!task) return h('main', { className: 'ty-main' }, h(Empty, { title: '把委托与回声放在一处', text: '从左侧选一项协作，查看交接、审查与修改的记录。' }))
       const events = timelineOf(task)
       return h('main', { className: 'ty-main', 'aria-label': '协作详细过程' },
         h(Button, { className: 'ty-back', icon: 'back', onClick: onBack }, '返回任务列表'),
+        h(WorkflowGraph, { graph: workflow, taskId: task.id, onSelect: onSelectTask }),
         h('header', { className: 'ty-detail-header' }, h('div', { className: 'ty-detail-title' }, h('h3', null, taskTitle(task)), h('p', { className: 'ty-detail-sub' }, `建立于 ${stamp(task.createdAt, true)}`)), h(Status, { value: task.status })),
         relationTasks.length > 1 && h('section', { className: 'ty-relation-history', 'aria-label': '本协作的任务' }, h('h4', null, '本协作的任务'), h('div', { className: 'ty-relation-task-list' }, relationTasks.map(row => h('button', { key: row.id, type: 'button', className: 'ty-button', 'aria-pressed': row.id === task.id, onClick: () => onSelect(row.id) }, h('span', null, taskTitle(row)), h(Status, { value: row.status }))))),
         h('p', { className: 'ty-phase' }, '当前阶段', h('code', null, typeof task.phase === 'string' && task.phase ? task.phase : '尚未记录')),
@@ -916,7 +1115,7 @@ window.__ModuleLoader__.load({
         task.result && h('section', { className: 'ty-report', 'aria-label': task.origin === 'spawn' ? '协作报告' : '审查报告' }, h('h3', null, task.origin === 'spawn' ? '协作报告' : '审查报告'), h('div', { className: 'ty-prose' }, task.result.summary || '尚未记录报告正文。'), h(Evidence, { checks: task.result.checks })),
         h(ResultDetails, { result: task.result }))
     }
-    function Inspector({ task, sessions, sessionId, canAct, onAction, navigate, onPin, pinned, pinBusy, onRedelegate }) {
+    function Inspector({ task, sessions, sessionId, canAct, onAction, navigate, onPin, pinned, pinBusy, onRedelegate, workflow, onSelectTask }) {
       if (!task) return null
       const participants = participantsOf(task)
       const mine = task.requesterId === sessionId
@@ -929,6 +1128,7 @@ window.__ModuleLoader__.load({
         sent: '已送入来源（待来源处理）', consumed: '来源已取出通知（待处理）', unknown: '回传待核实',
       })[task.notificationStatus] || '尚未记录'
       return h('aside', { className: 'ty-inspector', 'aria-label': '参与会话与操作' },
+        h(WorkflowGraph, { graph: workflow, taskId: task.id, compact: true, onSelect: onSelectTask }),
         h('section', null, h('h3', null, '参与会话'), participants.map(row => h('div', { key: row.sessionId, className: 'ty-person' },
           h('span', { className: 'ty-avatar', 'aria-hidden': true }, row.role === 'requester' ? '委' : row.role === 'collaborator' ? '协' : '审'),
           h('div', { className: 'ty-person-info' }, h('span', { className: 'ty-person-name' }, sessionName(sessions, row.sessionId)), h('span', { className: 'ty-person-role' }, ({ requester: '发起会话', reviewer: '审查会话', collaborator: '协作会话', editor: '修改会话' }[row.role] || '参与会话'), row.sessionId === sessionId ? ' · 当前' : '', row.status ? ` · ${statusOf(row.status)[0]}` : '')),
@@ -1370,6 +1570,7 @@ window.__ModuleLoader__.load({
       const [managingRoles, setManagingRoles] = useState(false)
       const [cleanupBusy, setCleanupBusy] = useState(false)
       const [cleanupPreview, setCleanupPreview] = useState(null)
+      const [pane, setPane] = useState('collab')
       const settings = normalizeSettings(savedSettings || data?.settings)
       const viewMode = viewOverride || settings.defaultView
       const sessions = data?.sessions || []
@@ -1393,6 +1594,7 @@ window.__ModuleLoader__.load({
       const task = viewMode === 'relationships' ? (selectedTask && group?.key === relationshipKey(selectedTask) ? selectedTask : group?.task) : tasks.find(row => row.id === selected) || tasks[0]
       const relationTasks = viewMode === 'relationships' && task ? allTasks.filter(row => relationshipKey(row) === relationshipKey(task)) : []
       const stats = statisticsOf(allTasks, new Date(), data?.stats)
+      const workflow = buildWorkflowGraph({ tasks: allTasks, sessions, autonomyBudget: data?.autonomyBudget, focusTaskId: task?.id })
       const select = id => { setSelected(id); setMobileSelected(true); setNotice(null) }
       const closeCreate = useCallback(() => { setCreating(false); setCreateSeed(null) }, [])
       const closeCollab = useCallback(() => setCreatingCollab(false), [])
@@ -1457,18 +1659,20 @@ window.__ModuleLoader__.load({
           h(Button, { icon: 'plus', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreatingCollab(false); setCreating(true) } }, '发起审查')),
         settings.showStats && data && h('dl', { className: 'ty-stats', 'aria-label': '全局协作统计' }, [['running', '进行中'], ['queued', '排队'], ['attention', '异常待处理'], ['completedToday', '今日完成']].map(([key, label]) => h('div', { key, 'data-stat': key }, h('dt', null, label), h('dd', null, stats[key])))),
         h('div', { className: 'ty-viewbar' },
-          h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
-          h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
+          h('div', { className: 'ty-panes', role: 'tablist', 'aria-label': '同砚视图' }, [['collab', '协作'], ['chat', '对话']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', className: 'ty-button', 'aria-selected': pane === id, 'data-pane': id, onClick: () => setPane(id) }, label))),
+          pane === 'collab' && h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
+          pane === 'collab' && h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
         area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), cleanupPreview && h('p', { className: 'ty-note', 'data-cleanup-preview': true }, cleanupPreview.candidateCount ? `待清理 ${cleanupPreview.candidateCount} 条：${cleanupPreview.candidates.slice(0, 5).map(row => `${row.id.slice(0, 12)}（${row.status}）`).join('、')}${cleanupPreview.candidateCount > 5 ? '…' : ''}` : '预览结果：没有可清理记录。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'), h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions || cleanupPreview?.candidateCount === 0, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : cleanupPreview ? '确认清理预览记录' : '清理旧异常记录')),
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),
+        pane === 'chat' ? h(PeerChatView, { api, sessionId: observedSessionId, sessions, chats: data?.chats, onRefresh: refresh }) :
         loading ? h(Empty, { title: '正在读取协作关系', text: '正在查询任务和参与会话。', loading: true }) :
           !data && error ? h(Empty, { title: '暂时没有读到协作记录', text: '连接恢复后可在这里重新读取。' }) :
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
             h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
-            tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false) }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
-            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, onRedelegate: canCreate && task ? () => {
+            tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false), workflow, onSelectTask: select }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
+            h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, workflow, onSelectTask: select, onRedelegate: canCreate && task ? () => {
               setCreateSeed(task); setNotice(null)
               if (task.origin === 'spawn') { setCreating(false); setCreatingCollab(true) } else { setCreatingCollab(false); setCreating(true) }
             } : undefined })),
@@ -1790,7 +1994,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, workspacePoliciesPatch, resolveWorkspacePolicy, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, workspacePoliciesPatch, resolveWorkspacePolicy, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence, Button, buildWorkflowGraph, workflowPhaseChip, workflowNotificationChip, workflowLayout, PeerChatView, WorkflowGraph },
     }
   },
 })

@@ -1100,3 +1100,196 @@ test('archive list hides collab sessions by default and restores them when confi
   assert.equal(onlyCollab.getAttribute('data-session-collab-group-hidden'), null)
   assert.doesNotThrow(() => ui.syncArchiveCollabVisibility(false))
 })
+
+test('workflowPhaseChip maps only active dispatched phases and hides after stop request', () => {
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatched', phase: 'review' }), '正在审查')
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatching', phase: 'modification' }), '正在修改')
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatched', phase: 'check' }), '检查中')
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatched', phase: 'blocked' }), '遇到阻碍')
+  assert.equal(ui.workflowPhaseChip({ status: 'completed', phase: 'review' }), null)
+  assert.equal(ui.workflowPhaseChip({ status: 'queued', phase: 'review' }), null)
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatched', phase: 'review', stopRequestedAt: '2026-12-13T16:05:00Z' }), null)
+  assert.equal(ui.workflowPhaseChip({ status: 'dispatched', phase: 'unknown' }), null)
+  assert.equal(ui.workflowPhaseChip(null), null)
+})
+
+test('workflowNotificationChip never says handled and shows stop request', () => {
+  for (const [status, expected] of [['pending', '结果待回传'], ['sending', '正在回传结果'], ['sent', '结果已送达'], ['consumed', '来源已收到结果'], ['unknown', '回传待核实'], ['failed', '回传失败']]) {
+    const chip = ui.workflowNotificationChip({ notificationStatus: status })
+    assert.equal(chip, expected)
+    assert.doesNotMatch(chip, /已处理/)
+  }
+  assert.equal(ui.workflowNotificationChip({ notificationStatus: 'sent' }), '结果已送达')
+  assert.equal(ui.workflowNotificationChip({ notificationStatus: 'consumed' }), '来源已收到结果')
+  assert.equal(ui.workflowNotificationChip({ notificationStatus: 'sent', stopRequestedAt: '2026-12-13T16:05:00Z' }), '已请求停止')
+  assert.equal(ui.workflowNotificationChip({}), null)
+})
+
+test('buildWorkflowGraph caps nodes at 11, groups at 8, prioritizes active/attention and keeps autonomyBudget raw', () => {
+  const tasks = []
+  for (let i = 0; i < 14; i++) {
+    tasks.push({
+      ...task, id: `g${i}-a`, requesterId: `session-r${i}`, targetSessionId: `session-t${i}`,
+      status: i % 3 === 0 ? 'dispatched' : 'completed', phase: i === 0 ? 'review' : undefined,
+      updatedAt: `2026-12-13T16:${String(i).padStart(2, '0')}:00Z`,
+    })
+  }
+  tasks.push({
+    ...task, id: 'g0-b', requesterId: 'session-r0', targetSessionId: 'session-t0',
+    status: 'failed', notificationStatus: 'failed', updatedAt: '2026-12-13T16:59:00Z',
+  })
+  const budget = { used: 2, limit: 5, blocked: false, scope: 'scope-a' }
+  const graph = ui.buildWorkflowGraph({ tasks, sessions, autonomyBudget: budget })
+  assert.ok(graph.nodes.length <= 11, 'node cap')
+  assert.ok(graph.groupCount <= 8, 'group cap')
+  assert.equal(graph.nodes[0].active, true, 'active nodes come first')
+  assert.equal(graph.nodes.some(node => node.id === 'g0-a'), true)
+  assert.equal(graph.nodes.some(node => node.id === 'g0-b'), true)
+  assert.ok(graph.nodes.findIndex(node => node.id === 'g0-a') < graph.nodes.findIndex(node => node.id === 'g0-b'))
+  assert.ok(graph.edges.length >= 1, 'same-group tasks are chained')
+  assert.equal(graph.autonomyBudget, budget, 'autonomyBudget is passed through raw')
+  assert.equal(graph.budgetChip.raw, budget)
+  assert.match(graph.budgetChip.text, /2\/5/)
+  assert.equal(graph.nodes.find(node => node.id === 'g0-a').phase, '正在审查')
+  assert.equal(graph.nodes.find(node => node.id === 'g0-b').notification, '回传失败')
+  const layout = ui.workflowLayout(graph.nodes)
+  assert.equal(layout.nodes.length, graph.nodes.length)
+  assert.ok(layout.columns <= 4)
+  assert.ok(layout.nodes.every(node => Number.isFinite(node.x) && Number.isFinite(node.y)))
+})
+
+test('TaskDetail and Inspector render the workflow graph at their top', () => {
+  const workflow = ui.buildWorkflowGraph({ tasks: [task], sessions, autonomyBudget: { used: 1, limit: 3, blocked: false } })
+  const detail = component(ui.TaskDetail, { task, sessions, workflow, onSelectTask() {} })
+  assert.equal(detail.props.children[1].type, ui.WorkflowGraph)
+  const inspector = component(ui.Inspector, { task, sessions, sessionId: 'session-author', workflow, onSelectTask() {} })
+  assert.equal(inspector.props.children[0].type, ui.WorkflowGraph)
+  assert.match(text(detail), /实时工作流/)
+  assert.match(text(detail), /自主协作预算 1\/3/)
+})
+
+test('buildWorkflowGraph keeps the focused task group when it falls outside the recent 8', () => {
+  const tasks = []
+  for (let i = 0; i < 9; i++) {
+    tasks.push({
+      ...task, id: `g${i}-a`, requesterId: `session-r${i}`, targetSessionId: `session-t${i}`,
+      status: 'completed', updatedAt: `2026-12-13T16:${String(30 - i).padStart(2, '0')}:00Z`,
+    })
+  }
+  const focus = tasks[8]
+  const graph = ui.buildWorkflowGraph({ tasks, sessions, focusTaskId: focus.id })
+  assert.ok(graph.nodes.length <= 11, 'node cap still applies')
+  assert.ok(graph.groupCount <= 8, 'group cap still applies')
+  const node = graph.nodes.find(row => row.id === focus.id)
+  assert.ok(node, 'focused task must be in the graph even when its group is older than the recent 8')
+  assert.equal(node.focus, true, 'focused node is marked')
+  assert.equal(graph.focusTaskId, focus.id)
+  assert.equal(graph.focusGroupKey, JSON.stringify([focus.requesterId, focus.targetSessionId]))
+  assert.equal(graph.nodes.some(row => row.id === 'g7-a'), false, 'the oldest non-focused group yields its slot')
+  assert.equal(graph.nodes.some(row => row.id === 'g0-a'), true, 'recent groups stay visible')
+  const rendered = component(ui.WorkflowGraph, { graph, taskId: focus.id, onSelect() {} })
+  assert.match(text(rendered), /当前：/)
+  const focused = find(rendered, child => child?.props?.['data-workflow-task-id'] === focus.id)
+  assert.equal(focused.props['data-focus'], 'true')
+})
+
+test('buildWorkflowGraph keeps the focused task inside a crowded recent group', () => {
+  const tasks = []
+  for (let i = 0; i < 12; i++) {
+    tasks.push({
+      ...task, id: `same-${i}`, status: i < 11 ? 'dispatched' : 'completed',
+      updatedAt: `2026-12-13T16:${String(10 + i).padStart(2, '0')}:00Z`,
+    })
+  }
+  const focus = tasks[11]
+  const graph = ui.buildWorkflowGraph({ tasks, sessions, focusTaskId: focus.id })
+  assert.equal(graph.nodes.length, 11, 'node cap still applies')
+  assert.equal(graph.groupCount, 1)
+  assert.ok(graph.nodes.some(row => row.id === focus.id), 'focused task survives the node cap')
+  assert.equal(graph.nodes.find(row => row.id === focus.id).focus, true)
+  assert.equal(graph.nodes.filter(row => row.focus).length, 1)
+})
+
+test('PeerChatView lists snapshot threads without fetching and reads only when opened', async () => {
+  const calls = []
+  const api = {
+    peerChatRead: async input => {
+      calls.push(['read', plain(input)])
+      return {
+        ok: true, thread: { id: input.threadId, a: 'session-author', b: 'session-peer', lastSeq: 1, updatedAt: '2026-12-13T16:00:00Z', peer: 'session-peer' },
+        messages: [{ id: 'm1', seq: 1, from: 'session-peer', to: 'session-author', text: 'hi', delivery: { state: 'sent' }, createdAt: '2026-12-13T16:00:00Z' }],
+        readThrough: 1, unread: 0, hasMore: false,
+      }
+    },
+    peerChatSend: async () => { throw new Error('must not send') },
+    peerChatDeleteThread: async () => { throw new Error('must not delete') },
+  }
+  const chats = { threads: [{ id: 'thread-1', peer: 'session-peer', lastSeq: 1, updatedAt: '2026-12-13T16:00:00Z', unread: 1, lastReadSeq: 0, a: 'session-author', b: 'session-peer' }], unreadTotal: 1 }
+  const props = { api, sessionId: 'session-author', sessions: [{ id: 'session-peer', title: '对等会话' }], chats, onRefresh() {} }
+  let view = component(ui.PeerChatView, props, [null, null, '', false, '', '', false])
+  assert.equal(calls.length, 0, 'opening the chat pane must not fetch a thread')
+  assert.equal(view.props.className, 'ty-chat')
+  assert.match(text(view), /对等会话/)
+  assert.match(text(view), /1 条未读/)
+  const threadButton = find(view, node => node.type === 'button' && node.props['data-thread-id'] === 'thread-1')
+  assert.ok(threadButton)
+  await threadButton.props.onClick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][1].threadId, 'thread-1')
+  view = component(ui.PeerChatView, props, stateValues)
+  const log = find(view, node => node.props?.role === 'log')
+  assert.ok(log, 'message list uses role=log')
+  assert.equal(log.props['aria-live'], 'polite')
+  assert.match(text(view), /hi/)
+})
+
+test('PeerChatView textarea does not hijack bare Enter, Ctrl+Enter sends, delete requires confirmation', async () => {
+  const calls = []
+  const api = {
+    peerChatRead: async () => ({ ok: true, thread: { id: 'thread-1', a: 'session-author', b: 'session-peer', lastSeq: 2, updatedAt: '2026-12-13T16:00:00Z', peer: 'session-peer' }, messages: [], readThrough: 2, unread: 0, hasMore: false }),
+    peerChatSend: async input => { calls.push(['send', plain(input)]); return { ok: true, message: { id: 'm' }, thread: { id: 'thread-1' } } },
+    peerChatDeleteThread: async input => { calls.push(['delete', plain(input)]); return { ok: true, deleted: true } },
+  }
+  const chats = { threads: [{ id: 'thread-1', peer: 'session-peer', lastSeq: 2, updatedAt: '2026-12-13T16:00:00Z', unread: 0 }], unreadTotal: 0 }
+  const props = { api, sessionId: 'session-author', sessions: [], chats, onRefresh() {} }
+  let view = component(ui.PeerChatView, props, ['thread-1', null, 'hello', false, '', '', false])
+  const textarea = find(view, node => node.type === 'textarea')
+  assert.ok(textarea)
+  let prevented = 0
+  textarea.props.onKeyDown({ key: 'Enter', ctrlKey: false, metaKey: false, preventDefault() { prevented++ } })
+  assert.equal(calls.length, 0, 'bare Enter must not send')
+  assert.equal(prevented, 0, 'bare Enter must not be prevented')
+  textarea.props.onKeyDown({ key: 'Enter', ctrlKey: true, metaKey: false, preventDefault() { prevented++ } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(prevented, 1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'send')
+  assert.equal(calls[0][1].to, 'session-peer')
+  assert.equal(calls[0][1].text, 'hello')
+  view = component(ui.PeerChatView, props, ['thread-1', null, '', false, '', '', false])
+  const deleteButton = find(view, node => node.type === ui.Button && text(node) === '删除线程')
+  assert.ok(deleteButton)
+  deleteButton.props.onClick()
+  assert.equal(calls.filter(call => call[0] === 'delete').length, 0, 'delete must not fire before confirm')
+  view = component(ui.PeerChatView, props, stateValues)
+  assert.match(text(view), /确认删除这个线程/)
+  const confirm = find(view, node => node.type === ui.Button && text(node) === '确认删除')
+  assert.ok(confirm)
+  await confirm.props.onClick()
+  assert.equal(calls.filter(call => call[0] === 'delete').length, 1)
+  assert.equal(calls.find(call => call[0] === 'delete')[1].confirm, true)
+})
+
+test('createApi exposes peer chat endpoints with receipt validation', async () => {
+  const calls = []
+  const api = ui.createApi(async (...args) => {
+    calls.push(args)
+    if (args[1] === 'session-collab/peer_chat_send') return { ok: true, value: { ok: true, message: { id: 'm1' }, thread: { id: 't1' } } }
+    if (args[1] === 'session-collab/peer_chat_read') return { ok: true, value: { ok: true, thread: { id: 't1' }, messages: [] } }
+    if (args[1] === 'session-collab/peer_chat_thread_delete') return { ok: true, value: { ok: true, deleted: true } }
+  })
+  await api.peerChatSend({ sessionId: 'session-author', to: 'session-peer', text: 'hi' })
+  await api.peerChatRead({ sessionId: 'session-author', threadId: 't1' })
+  await api.peerChatDeleteThread({ sessionId: 'session-author', threadId: 't1', confirm: true })
+  assert.deepEqual(calls.map(call => call[1]), ['session-collab/peer_chat_send', 'session-collab/peer_chat_read', 'session-collab/peer_chat_thread_delete'])
+})

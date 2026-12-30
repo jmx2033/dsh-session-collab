@@ -11,12 +11,28 @@ const hostModule = relative => {
   const fromHost = path.resolve(hostRoot, relative)
   return import(pathToFileURL(existsSync(fromHost) ? fromHost : path.resolve(hostRoot, '..', relative)).href)
 }
-const [{ Context }, { ToolsService, defineTool }, { ToolExecutionPipeline }, { createScope }] = await Promise.all([
-  hostModule('node_modules/@deepseek-ai/cordis/lib/index.js'),
-  hostModule('node_modules/@deepseek-ai/dsh-tools/lib/index.js'),
-  hostModule('node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js'),
-  hostModule('node_modules/@deepseek-ai/dsh-scope/lib/index.js'),
-])
+const hostPaths = [
+  'node_modules/@deepseek-ai/cordis/lib/index.js',
+  'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+  'node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js',
+  'node_modules/@deepseek-ai/dsh-scope/lib/index.js',
+]
+const missingHostModules = []
+const hostLoaded = await Promise.all(hostPaths.map(async relative => {
+  try {
+    return await hostModule(relative)
+  } catch (error) {
+    missingHostModules.push(`${relative} (${error?.code || error?.message || error})`)
+    return undefined
+  }
+}))
+const [{ Context } = {}, { ToolsService, defineTool } = {}, { ToolExecutionPipeline } = {}, { createScope } = {}] = hostLoaded
+const hostSkipReason = missingHostModules.length
+  ? `host modules unavailable under DSH_RUNTIME_ROOT=${hostRoot}: ${missingHostModules.join('; ')}; set DSH_RUNTIME_ROOT (and DSH_HOST_ROOT) to a DSH runtime that ships @deepseek-ai/cordis`
+  : undefined
+const testHost = hostSkipReason
+  ? (name, fn) => test(name, { skip: hostSkipReason }, fn)
+  : test
 const writeSafety = await import('../write-safety.js').catch(() => undefined)
 
 function activeTask(repoPath, overrides = {}) {
@@ -120,13 +136,13 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
   }
 }
 
-test('write-safety exports the installer and policy contracts', () => {
+testHost('write-safety exports the installer and policy contracts', () => {
   assert.equal(typeof writeSafety?.installWriteSafetyGuard, 'function')
   assert.equal(typeof writeSafety?.normalizeWriteAccess, 'function')
   assert.equal(writeSafety?.findWriteScopeConflict, undefined)
 })
 
-test('access modes require explicit repo-relative scopes only for writes', () => {
+testHost('access modes require explicit repo-relative scopes only for writes', () => {
   assert.deepEqual(writeSafety.normalizeWriteAccess({ repoPath: 'D:\\repo', writeScopes: [] }), {
     accessMode: 'read', writeScopes: [],
   })
@@ -144,7 +160,7 @@ test('access modes require explicit repo-relative scopes only for writes', () =>
   }
 })
 
-test('collab progress and finish denials include the exact active task id for missing or mismatched taskIds', async t => {
+testHost('collab progress and finish denials include the exact active task id for missing or mismatched taskIds', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
   for (const name of ['collab_progress', 'collab_finish']) {
     for (const args of [
@@ -165,7 +181,7 @@ test('collab progress and finish denials include the exact active task id for mi
   assert.equal(worker.calls.length, 0, 'guard must decide before any tool body is dispatched')
 })
 
-test('official ToolsService pipeline allows only scoped reads and scoped writes', async t => {
+testHost('official ToolsService pipeline allows only scoped reads and scoped writes', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
   const read = await worker.prepare('read', { file_path: 'src/input.js' })
   assert.equal(read.kind, 'dispatch')
@@ -183,7 +199,7 @@ test('official ToolsService pipeline allows only scoped reads and scoped writes'
   assert.equal(worker.calls.length, 0, 'prepare denial must happen before any tool body is dispatched')
 })
 
-test('official ToolsService pipeline keeps only write constraints and repo path checks while allowing every other tool', async t => {
+testHost('official ToolsService pipeline keeps only write constraints and repo path checks while allowing every other tool', async t => {
   const readOnly = activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })
   const worker = await setup(t, [readOnly])
   for (const name of ['bash', 'pwsh', 'shell', 'grep', 'glob', 'ops_bash', 'ops_shell', 'ops_discover_tools', 'ops_inspect_local_file', 'ops_grep', 'ops_glob', 'skill', 'load_skill', 'use_skill', 'vision_toolkit_activate', 'node', 'exec', 'unknown_tool', 'read_mcp_resource', 'mcp__godot__get_project_info']) {
@@ -217,7 +233,7 @@ test('official ToolsService pipeline keeps only write constraints and repo path 
   assert.equal(outsideWrite.result.isError, true)
 })
 
-test('fallback metadata on a generic task does not downgrade write access to read-only', async t => {
+testHost('fallback metadata on a generic task does not downgrade write access to read-only', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, {
     taskKind: 'delegate', review: { fallbackStatus: 'stopped', fallbackReason: 'old generic fallback metadata' },
@@ -230,7 +246,7 @@ test('fallback metadata on a generic task does not downgrade write access to rea
   assert.equal(legacyGeneric.kind, 'dispatch')
 })
 
-test('spawn review honors explicit write scopes while legacy review stays read-only', async t => {
+testHost('spawn review honors explicit write scopes while legacy review stays read-only', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, {
     origin: 'spawn', collabRoleId: 'review', taskKind: 'delegate', accessMode: 'write', writeScopes: ['src'],
@@ -246,7 +262,7 @@ test('spawn review honors explicit write scopes while legacy review stays read-o
   assert.equal(legacyWrite.result.isError, true)
 })
 
-test('delivery-unknown keeps write authorization while completed restores Host permissions', async t => {
+testHost('delivery-unknown keeps write authorization while completed restores Host permissions', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { status: 'delivery-unknown' })])
   assert.equal((await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })).kind, 'dispatch')
@@ -269,7 +285,7 @@ test('delivery-unknown keeps write authorization while completed restores Host p
   )
 })
 
-test('queued same-path write revalidates task authorization after the path lease is released', async t => {
+testHost('queued same-path write revalidates task authorization after the path lease is released', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let entered = 0
   const releases = []
@@ -302,14 +318,14 @@ test('queued same-path write revalidates task authorization after the path lease
   assert.equal(entered, 1, 'the queued write must not enter its body after task completion')
 })
 
-test('unknown task state fails closed instead of restoring unrestricted tools', async t => {
+testHost('unknown task state fails closed instead of restoring unrestricted tools', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
   worker.setTasks(new Error('store unavailable'))
   const failedRead = await worker.prepare('read', { file_path: 'src/file.js' })
   assert.equal(failedRead.kind, 'post-result')
 })
 
-test('tools/execute serializes writes to the same resolved path and releases after completion', async t => {
+testHost('tools/execute serializes writes to the same resolved path and releases after completion', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let active = 0
   let maxActive = 0
@@ -357,7 +373,7 @@ test('tools/execute serializes writes to the same resolved path and releases aft
   await Promise.all([thirdDispatch, fourthDispatch])
 })
 
-test('filesystem intent hook checks the Host-resolved target and protected paths', async t => {
+testHost('filesystem intent hook checks the Host-resolved target and protected paths', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
   const prepared = await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })
   assert.equal(prepared.kind, 'dispatch')
@@ -367,7 +383,7 @@ test('filesystem intent hook checks the Host-resolved target and protected paths
   await assert.rejects(intent({ targetKey: 'opaque', displayPath: 'src/file.js', actualPath: path.join(worker.repoPath, 'package.json') }, prepared.exec))
 })
 
-test('dispose waits for an active target turn before removing its scoped write guard', async t => {
+testHost('dispose waits for an active target turn before removing its scoped write guard', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   let releaseIdle
@@ -389,7 +405,7 @@ test('dispose waits for an active target turn before removing its scoped write g
   assert.equal(unguarded.kind, 'dispatch')
 })
 
-test('dispose keeps the guard for a target that never became idle within the timeout, then cleans up when it stops', async t => {
+testHost('dispose keeps the guard for a target that never became idle within the timeout, then cleans up when it stops', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   let releaseIdle
@@ -411,7 +427,7 @@ test('dispose keeps the guard for a target that never became idle within the tim
   assert.equal(unguarded.kind, 'dispatch')
 })
 
-test('dispose keeps the guard when the idle wait rejects', async t => {
+testHost('dispose keeps the guard when the idle wait rejects', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   worker.agent.status = 'running'
@@ -422,7 +438,7 @@ test('dispose keeps the guard when the idle wait rejects', async t => {
   assert.equal(guarded.result.isError, true)
 })
 
-test('a failed successor install keeps the previous registration so a later retry can take over', async t => {
+testHost('a failed successor install keeps the previous registration so a later retry can take over', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   await assert.rejects(() => writeSafety.installWriteSafetyGuard(worker.root, { listTasks: async () => { throw new Error('temporary list failure') } }), /temporary list failure/)
@@ -433,7 +449,7 @@ test('a failed successor install keeps the previous registration so a later retr
   assert.equal(write.kind, 'post-result')
 })
 
-test('an agent disposed before dispose starts does not touch the draining flag', async t => {
+testHost('an agent disposed before dispose starts does not touch the draining flag', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   worker.agent.whenIdle = () => new Promise(() => {})
@@ -445,7 +461,7 @@ test('an agent disposed before dispose starts does not touch the draining flag',
   assert.equal(error, undefined)
 })
 
-test('removing the last stalled target during dispose finishes cleanup', async t => {
+testHost('removing the last stalled target during dispose finishes cleanup', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
   let releaseIdle
@@ -463,7 +479,7 @@ test('removing the last stalled target during dispose finishes cleanup', async t
   assert.equal(unguarded.kind, 'dispatch')
 })
 
-test('a successor module instance force-cleans a stalled guard left by the previous plugin load', async t => {
+testHost('a successor module instance force-cleans a stalled guard left by the previous plugin load', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
   let guardDisposed = false
@@ -505,7 +521,7 @@ test('a successor module instance force-cleans a stalled guard left by the previ
   await disposeSecond()
 })
 
-test('successor with a new plugin context sharing the host root takes over the previous guard', async t => {
+testHost('successor with a new plugin context sharing the host root takes over the previous guard', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let guardDisposed = false
   const agent = {
@@ -529,7 +545,7 @@ test('successor with a new plugin context sharing the host root takes over the p
   await disposeA()
 })
 
-test('write-safety listeners bind to the host root context so plugin unload keeps guard policy working', async t => {
+testHost('write-safety listeners bind to the host root context so plugin unload keeps guard policy working', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const agent = {
     id: 'session-worker',
@@ -560,7 +576,7 @@ test('write-safety listeners bind to the host root context so plugin unload keep
   assert.ok(rootEvents.has('agent/created'))
 })
 
-test('a late agent/created callback cannot reinstall its guard after dispose', async t => {
+testHost('a late agent/created callback cannot reinstall its guard after dispose', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let block = false
   let release
@@ -584,7 +600,7 @@ test('a late agent/created callback cannot reinstall its guard after dispose', a
   assert.equal(write.kind, 'dispatch', 'the old guard must not be installed after cleanup')
 })
 
-test('write safety resolves the event root without touching ctx.root', async () => {
+testHost('write safety resolves the event root without touching ctx.root', async () => {
   const listeners = new Map()
   const root = {
     on(name, handler) { listeners.set(name, handler); return () => listeners.delete(name) },
@@ -603,7 +619,7 @@ test('write safety resolves the event root without touching ctx.root', async () 
   assert.equal(listeners.size, 0)
 })
 
-test('configured read-only reference roots extend reads and searches without granting writes', async t => {
+testHost('configured read-only reference roots extend reads and searches without granting writes', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const referenceRoot = path.resolve('.write-safety-reference-fixture')
   const readOnly = activeTask(repoPath, { accessMode: 'read', writeScopes: [], readOnlyReferenceRoots: [referenceRoot] })
@@ -630,7 +646,7 @@ test('configured read-only reference roots extend reads and searches without gra
   assert.match(referenceWrite.result.error.message, /outside explicit writeScopes|outside repoPath|protected/i)
 })
 
-test('read-only roots allow listed read/search tools but reject sensitive paths and root-as-file', async t => {
+testHost('read-only roots allow listed read/search tools but reject sensitive paths and root-as-file', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const referenceRoot = path.resolve('.write-safety-reference-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [], readOnlyReferenceRoots: [referenceRoot] })])
@@ -656,7 +672,7 @@ test('read-only roots allow listed read/search tools but reject sensitive paths 
   }
 })
 
-test('reference root junction escaping outside is rejected by realpath containment', async t => {
+testHost('reference root junction escaping outside is rejected by realpath containment', async t => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'session-collab-ref-junction-'))
   t.after(() => rm(base, { recursive: true, force: true }))
   const referenceRoot = path.join(base, 'ref')

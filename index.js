@@ -8,6 +8,8 @@ import { createReviewArchiver } from './archive.js'
 import { createHostArchiveAdapter } from './host-archive.js'
 import { installWriteSafetyGuard } from './write-safety.js'
 import { createRoleSessionService } from './role-sessions.js'
+import { createChatService } from './chat.js'
+import { ChatStore, resolveChatFile } from './chat-store.js'
 import { SESSION_API_VERSION, TASK_EVENT_API_VERSION, TASK_EVENT_TYPES, TASK_READ_API_VERSION, describeSessionApi, publicTaskSnapshot } from './session-api.js'
 import { COLLAB_PROACTIVITY_LEVELS, listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
 import { PLUGIN_VERSION } from './version.js'
@@ -160,6 +162,16 @@ export function apply(ctx, config = {}) {
   service.roleSessions = roleSessions
   service.taskEvents = taskEvents
   service.tasks = tasks
+  let chatServiceAvailable = false
+  try {
+    chatServiceAvailable = Boolean(ctx.get?.('agents'))
+  } catch {
+    chatServiceAvailable = false
+  }
+  const chatStore = new ChatStore({ filePath: resolveChatFile({ stateFile: service.store.filePath }) })
+  const chats = createChatService({ ctx, store: chatStore, registerChatMessage: service.registerChatMessage })
+  service.chats = chats
+  service.chatStore = chatStore
   service.sessionApi = {
     version: SESSION_API_VERSION,
     describe: () => describeSessionApi(),
@@ -172,6 +184,7 @@ export function apply(ctx, config = {}) {
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
   service.ready = (async () => {
     await service.initialize()
+    if (chatServiceAvailable) await chatStore.init().catch(error => ctx.logger?.warn?.('session-collab chat store init failed: ' + (error?.message || error)))
     if (disposed) return undefined
     const disposeWriteSafety = await installWriteSafetyGuard(ctx, { listTasks: () => service.listTasks() })
     if (disposed) {
@@ -437,5 +450,44 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) { await service.ready; return reviews.create(args, exec) },
   })
+  if (chatServiceAvailable) {
+  register(ctx, service, {
+    name: 'peer_chat_send',
+    description: '发送一条同砚对等对话消息（非协作任务消息，不改变任务状态、不需要 collab_finish）。to 为目标主会话 ID，必须在线且与当前会话同工作区；支持 threadId/replyTo/requestId/newThread。',
+    parameters: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: '目标主会话 ID。' },
+        text: { type: 'string', description: '消息正文（最多 8000 字符）。' },
+        threadId: { type: 'string', description: '可选线程 ID；省略时复用与对方的最近线程或新建。' },
+        replyTo: { type: 'string', description: '可选：回复同线程内的消息 ID。' },
+        requestId: { type: 'string', description: '可选幂等键；相同载荷重试返回原消息。' },
+        newThread: { type: 'boolean', description: '可选：强制新建线程（不能同时传 threadId/replyTo）。' },
+      },
+      required: ['to', 'text'], additionalProperties: false,
+    },
+    async execute(args, exec) { await service.ready; return chats.send(exec?.agent?.id, args) },
+  })
+  register(ctx, service, {
+    name: 'peer_chat_read',
+    description: '读取同砚对等对话线程（默认 50 条，最大 200 条）；仅读取会更新该线程的已读位置。',
+    parameters: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        after: { type: 'number', description: '可选：只返回 seq 大于该值的消息，默认 0。' },
+        limit: { type: 'number', description: '可选：最多返回条数（1-200），默认 50。' },
+      },
+      required: ['threadId'], additionalProperties: false,
+    },
+    async execute(args, exec) { await service.ready; return chats.read(exec?.agent?.id, args) },
+  })
+  register(ctx, service, {
+    name: 'peer_chat_threads',
+    description: '列出当前会话参与的同砚对等对话线程摘要（含未读数）。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(args, exec) { await service.ready; return chats.threads(exec?.agent?.id) },
+  })
+  }
   return service
 }

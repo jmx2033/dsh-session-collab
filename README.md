@@ -1,15 +1,21 @@
-# 同砚 · DSH 跨对话协作（v1.7.6）
+# 同砚 · DSH 跨对话协作（v1.8.0）
 
 同砚把开发会话、审查会话、任务过程、修改和结果放在同一视图。每项委派都有持久任务编号；排队、投递、进度、完成和回传分别记录。
 
-当前版本：**v1.7.6**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。
+当前版本：**v1.8.0（本地待审核，尚未发布）**（见 `package.json` 与 [CHANGELOG.md](./CHANGELOG.md)）。
 
 ## 当前状态
 
-- 最新版本：v1.7.6（协议与自动收尾加固：任务正文冲突不阻止回传；人类追问不偷任务指针）
-- 测试：`npm test` 466/466；隔离 UI 验收 167/167（DSH 0.3.0-rc.5 / React 19.3.1）
+- 最新版本：v1.8.0（Peer Chat 同级对话消息 MVP + 实时工作流示意图 + B1 事件归属加固）
+- 测试：带宿主 env `npm test` 513/513（0 fail/0 skip）；默认 env `write-safety` 26 skip/0 fail；隔离 UI 验收 191/191（DSH 0.3.0-rc.5 / React 19.3.1）
 - 定位：跨对话协助 + 一个对话统领管理多个角色化对话；已具备任务账本、停止/终态、预算硬护栏、按工作区策略、重启后续跑、再委派保真、历史清理预览。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
+
+## Peer Chat 与工作流图（1.8.0）
+
+- **Peer Chat**：同砚面板新增「对话」视图，是同级对话消息通道（无上下级/审查关系、不占任务账本、不产生 `task.*` 事件）。使用独立 `chats.json`；1:1 线程、显式回复、同 workspace、仅 live 目标、归档目标拒绝、不自动恢复/不自动创建会话；带 hop/限流/未回复/容量上限、幂等指纹、目录锁与 lease 恢复。
+- **模型工具**：`peer_chat_send`、`peer_chat_read`、`peer_chat_threads`；线程删除仅通过 RPC + UI 人工确认，不向模型暴露删除工具。
+- **实时工作流示意图**：任务详情/Inspector 顶部显示来源会话 → 关系束 → 目标会话 + 最近组，复用现有 snapshot 数据，不新增轮询/RPC；节点上限 11，当前组/当前任务始终保留；区分生命周期状态、最近上报 phase、回传/通知状态与 autonomyBudget。
 
 ## 宿主适配
 
@@ -59,6 +65,7 @@ DSH 设置页中的「同砚」可持久调节：审查供应商、模型、路�
 
 ## 模型可用的工具
 
+- `peer_chat_send` / `peer_chat_read` / `peer_chat_threads`：同级对话消息（1.8.0）；与任务账本隔离，显式回复，不自动捕获目标最终回复。
 - `collab_review` 新建固定 `dsh-stack` 的独立只读审查会话，默认沿用来源工作区；也可先查 `collab_status` 决定复用旧审查或用 `collab_delegate`。
 - `collab_delegate` 把任务交给指定主会话；默认只读，写入任务显式提供 `accessMode` 与 `writeScopes`；`requestId` 保持请求幂等。
 - `collab_progress` 记录实际发现、修改文件和检查结果；`collab_finish` 提交摘要、改动文件和未决问题；结果自动回传来源并尝试唤醒。
@@ -77,6 +84,6 @@ node --test test/write-safety.test.mjs
 npm pack --dry-run --json
 ```
 
-本轮实测：`npm test` 466/466（0 失败/跳过；含协议冲突不阻止回传、人类追问不偷任务指针、自动收尾兜底、只读会话回传工具、sessionApi/roleSessions 实际能力字段兼容、路由池下拉/排序/手工同步、工作区策略卡片与角色模型路由按钮、重启后续跑证据校验/上限/目标保护、预算硬护栏、再委派保真与 roleTag、清理预览、回传前自动续跑、旧异常清理保护、四档热情度与工作区相关回归），`node test/ui-acceptance.mjs` 167/167（DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1 动态分块，0 未捕获异常），0.3 参考宿主 RPC 合同通过，`npm run version:check` 通过；`npm pack --dry-run` 26 个条目（version 1.7.6，含运行时文件、package.json、version.js、CHANGELOG.md、README.md）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
+本轮实测：带宿主 env `npm test` 513/513（0 失败/跳过；含 Peer Chat 存储锁/幂等/schema、B1 事件归属、WorkflowGraph 当前组/当前任务、协议冲突不阻止回传、人类追问不偷任务指针、自动收尾兜底、只读会话回传工具、sessionApi/roleSessions 实际能力字段兼容等回归），默认 env `write-safety.test.mjs` 26 skip/0 fail（显式环境 skip 并写明原因）；`node test/ui-acceptance.mjs` 191/191（DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1 动态分块，0 未捕获异常）；0.3 参考宿主 RPC 合同通过。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 不连接用户认证标签页、不读取聊天或凭据。
 
-当前本地发布版本 `v1.7.6` 已完成本地全量验收、UI 验收与打包清单检查；版本/CHANGELOG/README 已同步，生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。发布包包含 26 个条目（入口、version.js、客户端、样式、SVG、补丁、说明、更新日志和运行模块，以及 package.json）；测试、验收截图、诊断脚本、任务日志和内部规划文档不在包内。本次 `v1.7.6` 发布随 `main` 与对应 tag 推送；当前运行 DSH profile 尚未重载/重启；本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。
+当前本地版本 `v1.8.0` 已完成本地全量验收、UI 验收与打包清单检查，**尚未 commit / tag / push，等待用户实际使用审核**。真实宿主 7 项 smoke（面板开合、对话切换、busy/idle 真实发送、归档目标拒绝、任务进行中插入 chat 后仍自动收尾、重启 unknown 不重发、三主题 390px）仍需人工执行并记录。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。本机 profile 为 link 到本仓库，重载同砚或重启 DSH 后生效。

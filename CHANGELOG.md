@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.8.0] - 2026-12-30
+
+- **Peer Chat MVP**：新增同级对话消息通道（同砚面板「对话」视图）。独立 `chats.json` 与 `chat-store.js`/`chat.js`，不写入任务账本、不占任务 seq、不产生 `task.*` 事件；1:1 线程、显式回复、同 workspace、仅 live 目标、归档目标拒绝、不自动恢复/不自动创建会话；带 hop/限流/未回复/容量上限、幂等指纹与目录锁 fencing/lease 恢复。
+- **实时工作流示意图**：任务详情/Inspector 顶部轻量层级图（来源会话 → 关系束 → 目标会话 + 最近组），只复用现有 snapshot/relationshipsOf，不新增轮询/RPC；节点上限 11，保留当前组/当前任务；区分生命周期状态、最近上报 phase、回传/通知状态与 autonomyBudget。
+- **B1 事件归属加固**：任务消息归属覆盖 dispatch/autoContinue/启动恢复/fallback；只有 task owner 的 turn 才走任务收尾/续跑/blocked；chat/人工/通知 turn 不误收尾；finish/progress 校验当前 turn task；无 turn 的真实 user/message 不再伪造 turn。
+- 工具：新增 `peer_chat_send` / `peer_chat_read` / `peer_chat_threads`；线程删除仅 RPC + UI 人工确认，不向模型暴露删除工具。
+- 验证：带宿主 env `npm test` **513/513**（0 fail/0 skip）；默认 env `write-safety` 26 skip/0 fail；UI 验收 **191/191**；host-rpc 合同通过。真实宿主 7 项 smoke 与用户实际使用审核完成后再发布。
+
 ## [1.7.6] - 2026-12-30
 
 - **插件级任务协议保护**：`buildTaskPrompt` 保留任务正文原意，并在末尾追加“同砚协议（插件强制，优先于任务正文）”：必须调用 `collab_progress` / `collab_finish` 回传本任务；任务正文中的“禁止/不调用 `collab_*`”只限制创建、委派、取消其他同砚任务，不限制也不得阻止回传本任务。

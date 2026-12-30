@@ -106,7 +106,7 @@ function routeName(value) {
   return `${value.provider}/${value.model} (${value.reasoningEffort})`
 }
 
-export function attachFallback({ ctx, service, task, agent, message }) {
+export function attachFallback({ ctx, service, task, agent, message, registerTaskMessage, isChatMessage = () => false, isChatTurn = () => false }) {
   let closed = false
   let dispatched = false
   let unsafeReason
@@ -118,6 +118,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
   let recoveryStartedAt
   const disposers = []
   const initialRoute = route(agent?.model?.current?.())
+  registerTaskMessage?.(message?.id, { sessionId: agent?.id, taskId: task?.id, source: 'fallback-primary' })
   const primaryRoute = task?.review?.existingSession
     ? initialRoute
     : (route(task?.review) || initialRoute)
@@ -507,6 +508,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     reason = currentSafetyReason(next.route)
     if (reason) return persistStopped(next, reason, api)
 
+    registerTaskMessage?.(next.prompt?.id, { sessionId: agent?.id, taskId: task?.id, source: 'fallback-continuation' })
     activeAttempt = next
     trackAttempt(next)
     try {
@@ -583,7 +585,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
   on('agent/inbox/inserted', payload => {
     if (payload?.agent && payload.agent !== agent) return
     const inserted = payload?.message
-    if (userMessage(inserted) && !ownedMessage(inserted.id)) {
+    if (userMessage(inserted) && !ownedMessage(inserted.id) && !isChatMessage(inserted?.id)) {
       stopActive('原任务投递后出现了另一条用户消息，停止自动续跑。')
     }
   })
@@ -605,7 +607,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
       }
       return
     }
-    if (userMessage(claimed)) stopActive('任务 turn 同时认领了另一条用户消息，停止自动续跑。')
+    if (userMessage(claimed) && !isChatMessage(claimed?.id)) stopActive('任务 turn 同时认领了另一条用户消息，停止自动续跑。')
   })
   on('agent/request-error', async (payload, next) => {
     const continueWaterfall = () => typeof next === 'function' ? next() : undefined
@@ -648,7 +650,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
     }
     if (value?.type === 'user/message') {
       const incoming = data.message || data
-      if (!ownedMessage(incoming.id) && !OFFICIAL_INJECTION_SOURCES.has(incoming?.source?.kind)) {
+      if (!ownedMessage(incoming.id) && !isChatMessage(incoming?.id) && !OFFICIAL_INJECTION_SOURCES.has(incoming?.source?.kind)) {
         stopActive('原任务投递后出现了另一条用户消息，停止自动续跑。')
       }
       return
@@ -668,6 +670,7 @@ export function attachFallback({ ctx, service, task, agent, message }) {
       return
     }
     if (value?.type === 'turn/end') {
+      if (Number.isInteger(data.turn) && isChatTurn(agent?.id, data.turn)) return
       const attempt = attempts.find(item => item.turn !== undefined && item.turn === data.turn)
       if (!attempt) {
         if (activeAttempt?.sent) stopActive('turn/end 没有匹配到当前已认领的 turn，停止自动续跑。')

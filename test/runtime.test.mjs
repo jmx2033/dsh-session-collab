@@ -119,6 +119,7 @@ test('registers the eight collaboration tools without webServer injection', asyn
   assert.deepEqual(inject, ['tools', 'connection'])
   assert.deepEqual([...routes.keys()].sort(), [
     '/api/session-collab/collab/roles/delete', '/api/session-collab/collab/roles/list', '/api/session-collab/collab/roles/save', '/api/session-collab/collab/spawn',
+    '/api/session-collab/peer_chat_read', '/api/session-collab/peer_chat_send', '/api/session-collab/peer_chat_thread_delete',
     '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
     '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action', '/api/session-collab/task/cleanup-stale',
   ])
@@ -131,6 +132,9 @@ test('registers the eight collaboration tools without webServer injection', asyn
     'collab_progress',
     'collab_spawn',
     'collab_review',
+    'peer_chat_send',
+    'peer_chat_read',
+    'peer_chat_threads',
   ])
 })
 
@@ -913,6 +917,7 @@ test('a completed turn without collab_finish auto-captures the final reply', asy
   assert.equal(receipt.status, 'dispatched')
   const delivered = messages.get('session-worker')[0]
   const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
   emit('session/event', session, {
     type: 'assistant/message',
@@ -1033,6 +1038,7 @@ test('human-only and notice-only completed turns never auto-complete a dispatche
     await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
   }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 3 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
   emit('session/event', session, {
     type: 'assistant/message',
@@ -1207,6 +1213,7 @@ test('auto-continues a dispatched collaboration after max-tokens before finishin
   assert.equal(receipt.status, 'dispatched')
   const delivered = messages.get('session-worker')[0]
   const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
   emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
   let continued
@@ -1222,6 +1229,7 @@ test('auto-continues a dispatched collaboration after max-tokens before finishin
   assert.equal(dispatched.status, 'dispatched')
   assert.ok(dispatched.events.some(event => event.type === 'continuation' && /max-tokens/.test(event.text)))
 
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: continued, turn: 2 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: continued.id } } })
   emit('session/event', session, {
     type: 'assistant/message',
@@ -2412,4 +2420,158 @@ test('sessionApi exposes actual delegateRoleTag and roleSessions.displayMetadata
   assert.equal(service.sessionApi.roleSessions.displayMetadata.version, 1)
   assert.equal(service.sessionApi.roleSessions.displayMetadata.optional, true)
   assert.deepEqual(service.sessionApi.roleSessions.displayMetadata.fields, ['roleLabel', 'titlePrefix'])
+})
+
+async function waitForTaskStatus(service, taskId, status) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const task = await service.getTask(taskId)
+    if (task?.status === status) return task
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  return service.getTask(taskId)
+}
+
+test('B1 chat-only claimed turn never auto-completes or closes a dispatched task', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task waiting on its own turn'), requesterExec)
+  assert.ok(messages.get('session-worker')[0])
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', {
+    agent: { id: 'session-worker' },
+    message: { id: 'chat-only-1', source: { kind: 'agent-message', form: 'relay' } },
+    turn: 1,
+  })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: 'chat-only-1' } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'peer reply' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const task = await service.getTask(receipt.taskId)
+  assert.equal(task.status, 'dispatched', 'chat-only turn must not auto-capture or mark delivery unknown')
+})
+
+test('B1 finish and progress are rejected inside a chat-only turn', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task owns another turn'), requesterExec)
+  assert.ok(messages.get('session-worker')[0])
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'chat-turn-1' }, turn: 1 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: 'chat-turn-1' } } })
+  await assert.rejects(() => service.tools.progress({ taskId: receipt.taskId, phase: 'check', summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
+    error => error?.code === 'CHAT_TURN_NOT_TASK')
+  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
+    error => error?.code === 'CHAT_TURN_NOT_TASK')
+  assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+})
+
+test('B1 task turn ownership is per claimed message, not a stale user/message pointer', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t, 8)
+  service.setMaxConcurrent(8)
+  const receiptA = await service.tools.delegate({ ...delegateArgs(repo, 'task A', 'req-a'), targetSessionId: 'session-worker-a' }, requesterExec)
+  const receiptB = await service.tools.delegate(delegateArgs(repo, 'task B', 'req-b'), requesterExec)
+  const deliveredA = messages.get('session-worker-a')[0]
+  const sessionA = { header: { id: 'session-worker-a' } }
+  const sessionB = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker-a' }, message: deliveredA, turn: 1 })
+  emit('session/event', sessionA, { type: 'user/message', data: { message: { id: deliveredA.id } } })
+  await assert.rejects(() => service.tools.finish({ taskId: receiptB.taskId, summary: 'wrong task' }, { agent: { id: 'session-worker-a' } }),
+    error => error?.code === 'TASK_TURN_MISMATCH')
+  emit('session/event', sessionA, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A final' }] } },
+  })
+  emit('session/event', sessionA, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  const taskA = await waitForTaskStatus(service, receiptA.taskId, 'completed')
+  assert.equal(taskA.result.summary, 'A final')
+  const dispatchedB = await waitForTaskStatus(service, receiptB.taskId, 'dispatched')
+  assert.equal(dispatchedB.status, 'dispatched')
+  const deliveredB = messages.get('session-worker')[0]
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: deliveredB, turn: 2 })
+  emit('session/event', sessionB, { type: 'user/message', data: { message: { id: deliveredB.id } } })
+  await service.tools.finish({ taskId: receiptB.taskId, summary: 'B finished' }, { agent: { id: 'session-worker' } })
+  assert.equal((await service.getTask(receiptB.taskId)).status, 'completed')
+})
+
+test('B1 finish and progress require a claimed turn for the assigned task', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task needs claimed turn'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
+  emit('session/event', { header: { id: 'session-worker' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await service.getTask(receipt.taskId)).status, 'completed', 'auto-capture completes the task on its own turn')
+})
+
+test('B1 task turn with an inserted chat message still auto-completes the task', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task and chat in one turn'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'chat-inserted-1' }, turn: 1 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: 'chat-inserted-1' } } })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'TASK WITH CHAT FINAL' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  const task = await waitForTaskStatus(service, receipt.taskId, 'completed')
+  assert.equal(task.result.summary, 'TASK WITH CHAT FINAL')
+})
+
+test('B1 notification owner turn does not execute task turn logic', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task waits'), requesterExec)
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'notice-turn-1' }, turn: 1 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: 'notice-turn-1' } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error' } } })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+  assert.ok(messages.get('session-worker').length >= 1)
+})
+
+test('B1 peer chat tools are registered without a model-facing delete tool', async t => {
+  const { tools } = await setup(t)
+  for (const name of ['peer_chat_send', 'peer_chat_read', 'peer_chat_threads']) {
+    assert.ok(tools.has(name), `${name} tool must be registered`)
+  }
+  assert.equal(tools.has('peer_chat_thread_delete'), false, 'thread deletion stays behind the UI-confirmed RPC only')
+})
+
+test('B1 chat-only turn must not auto-complete even when an old delivered message was observed', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task waits for its own turn'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'chat-only-2' }, turn: 2 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: 'chat-only-2' } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'peer reply only' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+})
+
+test('B1 unturned user/message never fabricates or overrides the claimed turn owner', async t => {
+  const { service, repo, requesterExec, emit, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'claimed turn owns finish'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'human-chat-1' }, turn: 2 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
+    error => error?.code === 'CHAT_TURN_NOT_TASK')
+  assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 3 })
+  emit('session/event', session, { type: 'user/message', data: { turn: 1, message: { id: delivered.id } } })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  const finished = await service.tools.finish({ taskId: receipt.taskId, summary: 'claimed turn 3 finished' }, { agent: { id: 'session-worker' } })
+  assert.equal(finished.status, 'completed')
 })

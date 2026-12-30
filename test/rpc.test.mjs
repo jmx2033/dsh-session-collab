@@ -6,6 +6,8 @@ import path from 'node:path'
 import { registerRpc } from '../rpc.js'
 import { createCollaborationService } from '../runtime.js'
 import { loadSettings, saveSettings } from '../settings.js'
+import { ChatStore } from '../chat-store.js'
+import { createChatService } from '../chat.js'
 
 const source = 'session-origin'
 const target = 'session-review'
@@ -52,7 +54,13 @@ async function setup(t, ready) {
     },
   }
   const sessionQuery = {
-    async readSession(id) { return { events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }] } },
+    async readSession(id) {
+      const row = items.find(item => item.sessionId === id)
+      return {
+        ...(row ? { session: { id, cwd: row.cwd, ...(row.origin ? { origin: row.origin } : {}) } } : {}),
+        events: [{ type: 'model/selection', data: { provider: 'test-provider', model: `model-${id}` } }],
+      }
+    },
   }
   const liveWorkingDirectories = new Map()
   const workingDirectory = { get(session) { return liveWorkingDirectories.get(session.id) } }
@@ -97,6 +105,9 @@ async function setup(t, ready) {
     await rm(root, { recursive: true, force: true })
   })
   await service.initialize()
+  const chatStore = new ChatStore({ filePath: path.join(root, 'chats.json'), ownerId: 'rpc-owner' })
+  await chatStore.init()
+  service.chats = createChatService({ store: chatStore, registerChatMessage: service.registerChatMessage, getService: name => runtimeCtx.get(name) })
   service.store.listReadOnly = async (...args) => service.store.list(...args)
   const testWriteSafety = async () => {}
   testWriteSafety.ensureAgent = async () => {}
@@ -137,7 +148,7 @@ async function setup(t, ready) {
   const createTask = async (extra = {}) => (await service.store.create({
     requesterId: source, targetSessionId: target, task: '业务变更', acceptance: '验证', repoPath: root, ...extra,
   })).task
-  return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories, sessionController }
+  return { call, post, routes, service, reviews, calls, createdReviewSessionIds, restoreCalls, restoreQueuedChecks, agents, agentsApi, resumes, followups, createTask, root, stateFile, reviewStateFile, items, workspaces, archivedSessionIds, liveWorkingDirectories, sessionController, chatStore }
 }
 
 test('collab/spawn validates source agent identity and calls spawn with a verified cold/live agent', async t => {
@@ -242,7 +253,7 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {
@@ -1119,4 +1130,61 @@ test('aborted requests fail after readiness and before review side effects', asy
   release()
   assert.equal((await pending).ok, false)
   assert.deepEqual(calls, [])
+})
+
+test('RPC peer_chat_send uses payload.sessionId as actor, rejects forged actor fields, and snapshot attaches chats', async t => {
+  const { call, agents, followups, items, root } = await setup(t)
+  const peer = 'session-selected-source'
+  items.find(item => item.sessionId === peer).cwd = root
+  agents.set(peer, { id: peer, status: 'idle', followup(message) { followups.push({ id: peer, message }) } })
+  for (const forged of ['from', 'actor', 'sourceSessionId']) {
+    const result = await call('peer_chat_send', { sessionId: source, to: peer, text: 'hi', [forged]: peer })
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, 'invalid-input')
+  }
+  const sent = await call('peer_chat_send', { sessionId: source, to: peer, text: 'hello peer', requestId: 'rpc-req-1' })
+  assert.equal(sent.ok, true)
+  assert.equal(sent.value.message.from, source)
+  assert.equal(followups.length, 1)
+  const duplicate = await call('peer_chat_send', { sessionId: source, to: peer, text: 'hello peer', requestId: 'rpc-req-1' })
+  assert.equal(duplicate.ok, true)
+  assert.equal(duplicate.value.duplicate, true)
+  assert.equal(followups.length, 1)
+  const snapshot = await call('snapshot', { sessionId: peer })
+  assert.equal(snapshot.ok, true)
+  assert.ok(snapshot.value.chats)
+  assert.equal(snapshot.value.chats.threads.length, 1)
+  assert.equal(snapshot.value.chats.unreadTotal, 1)
+  const anonymous = await call('snapshot', {})
+  assert.equal(anonymous.ok, true)
+  assert.equal(anonymous.value.chats, undefined)
+})
+
+test('RPC peer_chat_read and peer_chat_thread_delete enforce actor, pagination and confirm', async t => {
+  const { call, agents, items, root } = await setup(t)
+  const peer = 'session-selected-source'
+  items.find(item => item.sessionId === peer).cwd = root
+  agents.set(peer, { id: peer, status: 'idle', followup() {} })
+  const sent = await call('peer_chat_send', { sessionId: source, to: peer, text: 'read me' })
+  assert.equal(sent.ok, true)
+  const threadId = sent.value.thread.id
+  const invalid = await call('peer_chat_read', { sessionId: peer, threadId, limit: 201 })
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.error.code, 'CHAT_READ_INVALID')
+  const read = await call('peer_chat_read', { sessionId: peer, threadId, after: 0, limit: 10 })
+  assert.equal(read.ok, true)
+  assert.equal(read.value.messages.length, 1)
+  assert.equal(read.value.unread, 0)
+  const subagent = await call('peer_chat_read', { sessionId: 'session-child', threadId })
+  assert.equal(subagent.ok, false)
+  assert.equal(subagent.error.code, 'CHAT_NOT_PRIMARY')
+  const unconfirmed = await call('peer_chat_thread_delete', { sessionId: source, threadId })
+  assert.equal(unconfirmed.ok, false)
+  assert.equal(unconfirmed.error.code, 'CHAT_CONFIRM_REQUIRED')
+  const deleted = await call('peer_chat_thread_delete', { sessionId: source, threadId, confirm: true })
+  assert.equal(deleted.ok, true)
+  assert.equal(deleted.value.deleted, true)
+  const forbidden = await call('peer_chat_thread_delete', { sessionId: 'session-unrelated', threadId, confirm: true })
+  assert.equal(forbidden.ok, false)
+  assert.equal(forbidden.error.code, 'CHAT_THREAD_NOT_FOUND')
 })

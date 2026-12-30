@@ -237,12 +237,107 @@ export function createCollaborationService(ctx, config = {}) {
   // agent/inbox/claimed 自带 turn 号：即使消息被拒绝而没有写入 user/message，
   // 也能在 turn/end 时把任务投递消息归属到对应 turn。
   const claimedMessagesByTurn = new Map()
+  const messageOwners = new Map()
+  const turnOwners = new Map()
+  const turnTaskIds = new Map()
+  const latestTurnBySession = new Map()
+  const highestTurnBySession = new Map()
+  const claimedSessions = new Set()
+  const lastChatMessageBySession = new Map()
   const lastAssistantByTurn = new Map()
   const continuationMessageIds = new Map()
   const autoFinishingIds = new Set()
   const autoContinuationCounts = new Map()
   const MAX_AUTO_CONTINUATIONS = 3
   const MAX_RESTART_CONTINUATIONS = 3
+  const turnKey = (sessionId, turn) => `${sessionId}\u0000${turn}`
+
+  function registerTaskMessage(messageId, { sessionId, taskId, source } = {}) {
+    if (typeof messageId !== 'string' || !messageId) return
+    messageOwners.set(messageId, { kind: 'task', sessionId, taskId, source })
+    if (messageOwners.size > 20_000) messageOwners.delete(messageOwners.keys().next().value)
+  }
+
+  function registerNonTaskMessage(messageId, { kind = 'notification', sessionId, source } = {}) {
+    if (typeof messageId !== 'string' || !messageId) return
+    messageOwners.set(messageId, { kind, sessionId, source })
+    if (messageOwners.size > 20_000) messageOwners.delete(messageOwners.keys().next().value)
+  }
+
+  function registerChatMessage(messageId, { sessionId, threadId, chatMessageId } = {}) {
+    if (typeof messageId !== 'string' || !messageId) return
+    messageOwners.set(messageId, { kind: 'chat', sessionId, threadId, chatMessageId })
+    if (messageOwners.size > 20_000) messageOwners.delete(messageOwners.keys().next().value)
+  }
+
+  function isChatMessage(messageId) {
+    return messageOwners.get(messageId)?.kind === 'chat'
+  }
+
+  function isChatTurn(sessionId, turn) {
+    const kinds = turnOwners.get(turnKey(sessionId, turn))
+    return Boolean(kinds && kinds.has('chat') && !kinds.has('task'))
+  }
+
+  function recordClaimedTurn(sessionId, message, turn) {
+    if (typeof sessionId !== 'string' || !Number.isInteger(turn)) return
+    claimedSessions.add(sessionId)
+    const key = turnKey(sessionId, turn)
+    const owner = typeof message?.id === 'string' ? messageOwners.get(message.id) : undefined
+    const kind = owner?.kind ?? 'unknown'
+    const kinds = turnOwners.get(key) || new Set()
+    kinds.add(kind)
+    turnOwners.set(key, kinds)
+    const taskIds = turnTaskIds.get(key) || new Set()
+    if (owner?.kind === 'task' && typeof owner.taskId === 'string') taskIds.add(owner.taskId)
+    if (taskIds.size) turnTaskIds.set(key, taskIds)
+    const highest = highestTurnBySession.get(sessionId)
+    if (highest === undefined || turn > highest) highestTurnBySession.set(sessionId, turn)
+    // A late user/message or claimed event from an older turn must never move the pointer back.
+    if (turn === highestTurnBySession.get(sessionId)) latestTurnBySession.set(sessionId, { turn, kinds, taskIds })
+  }
+
+  function assertTaskTurn(actor, taskId, { expectedKinds, expectedTaskIds, allowLegacyUnobserved = false } = {}) {
+    if (allowLegacyUnobserved && !latestTurnBySession.has(actor)) return
+    const current = latestTurnBySession.get(actor)
+    const kinds = expectedKinds || current?.kinds
+    const taskIds = expectedTaskIds || current?.taskIds
+    if (!expectedKinds && !current) throw Object.assign(new Error('task turn is required'), { code: 'TASK_TURN_REQUIRED' })
+    if (!kinds?.has('task')) throw Object.assign(new Error('current turn is not a task turn'), { code: 'CHAT_TURN_NOT_TASK' })
+    if (!taskIds?.has(taskId)) throw Object.assign(new Error('task does not belong to the current turn'), { code: 'TASK_TURN_MISMATCH' })
+  }
+
+  async function autoCaptureFinish(sessionId, taskId, args) {
+    const summary = text(args?.summary, 'summary')
+    const changedFiles = Array.isArray(args?.changedFiles)
+      ? args.changedFiles.slice(0, 100).map((item, index) => text(item, `changedFiles[${index}]`, { max: 1000 }))
+      : []
+    const openIssues = Array.isArray(args?.openIssues)
+      ? args.openIssues.slice(0, 50).map((item, index) => text(item, `openIssues[${index}]`, { max: 2000 }))
+      : []
+    if (disposed) throw new Error('session-collab was disposed')
+    await initialize()
+    const task = (await store.list()).find((row) => row.id === taskId)
+    if (!task || task.targetSessionId !== sessionId) throw new Error(`unknown collaboration task: ${taskId}`)
+    const result = { summary, changedFiles, openIssues }
+    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed || current.stopRequestedAt ? undefined : ({
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+      result,
+      failureStage: undefined,
+      deliveryError: undefined,
+      notificationStatus: 'pending',
+      notificationError: undefined,
+    }))
+    if (!completion.changed) throw new Error(`task ${taskId} cannot accept a result from status ${completion.task?.status}`)
+    await notifyArchive('onTaskCompleted', sessionId, taskId)
+    fallbackHandles.get(taskId)?.()
+    fallbackHandles.delete(taskId)
+    await trackNotification(completion.task)
+    if (disposed) return { taskId, status: 'completed', notificationStatus: completion.task.notificationStatus }
+    await pumpNextForTarget(sessionId)
+    return { taskId, status: 'completed', notificationStatus: (await store.list()).find((row) => row.id === taskId)?.notificationStatus }
+  }
   const DISPOSE_DRAIN_TIMEOUT_MS = Number.isSafeInteger(config.disposeDrainTimeoutMs)
     ? Math.min(30_000, Math.max(1, config.disposeDrainTimeoutMs))
     : 2000
@@ -463,13 +558,15 @@ export function createCollaborationService(ctx, config = {}) {
     }
   }
   const stopNotificationClaims = ctx.on?.('agent/inbox/claimed', ({ agent, message, turn } = {}) => {
-    if (typeof agent?.id === 'string' && typeof message?.id === 'string' && Number.isInteger(turn)) {
-      const key = `${agent.id}\u0000${turn}`
+    const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
+    if (sessionId && typeof message?.id === 'string' && Number.isInteger(turn)) {
+      const key = turnKey(sessionId, turn)
       const claimed = claimedMessagesByTurn.get(key) || new Set()
       claimed.add(message.id)
       claimedMessagesByTurn.set(key, claimed)
       if (claimedMessagesByTurn.size > 5000) claimedMessagesByTurn.delete(claimedMessagesByTurn.keys().next().value)
     }
+    recordClaimedTurn(sessionId, message, turn)
     const receipt = notificationReceipts.get(message?.id)
     if (!receipt || agent?.id !== receipt.sourceId) return
     if (!Number.isInteger(receipt.claimedTurn)) receipt.claimedTurn = turn
@@ -487,20 +584,50 @@ export function createCollaborationService(ctx, config = {}) {
   async function deliveredTaskForTurn(sessionId, turn) {
     const observed = observedUserMessagesBySession.get(sessionId) || []
     observedUserMessagesBySession.delete(sessionId)
-    const claimedKey = `${sessionId}\u0000${turn}`
-    const claimed = claimedMessagesByTurn.get(claimedKey)
-    claimedMessagesByTurn.delete(claimedKey)
-    const candidates = [...observed]
-    if (claimed) for (const id of claimed) if (!candidates.includes(id)) candidates.push(id)
-    if (candidates.length === 0) return undefined
-    const tasks = await store.list()
-    for (let index = candidates.length - 1; index >= 0; index -= 1) {
-      const messageId = candidates[index]
-      const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
-        && taskMessageIds(row).has(messageId))
-      if (task) return task
-    }
+    const claimedKey = turnKey(sessionId, turn)
+      const claimed = claimedMessagesByTurn.get(claimedKey)
+      claimedMessagesByTurn.delete(claimedKey)
+      const ids = turnTaskIds.get(claimedKey)
+      turnTaskIds.delete(claimedKey)
+      const candidates = []
+      for (const id of observed) if (!candidates.includes(id)) candidates.push(id)
+      if (claimed) for (const id of claimed) if (!candidates.includes(id)) candidates.push(id)
+      if (ids) for (const taskId of ids) {
+        const row = (await store.list()).find(item => item.id === taskId && item.targetSessionId === sessionId && item.status === 'dispatched')
+        if (!row) continue
+        for (const id of taskMessageIds(row)) if (!candidates.includes(id)) candidates.push(id)
+      }
+      if (candidates.length === 0) return undefined
+      const tasks = await store.list()
+      for (let index = candidates.length - 1; index >= 0; index -= 1) {
+        const messageId = candidates[index]
+        const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
+          && taskMessageIds(row).has(messageId))
+        if (task) return task
+      }
     return undefined
+  }
+
+  async function closeStopRequestedTask(sessionId, turn) {
+    if (disposed) return false
+    const ids = turnTaskIds.get(turnKey(sessionId, turn))
+    const tasks = await store.list()
+    const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched' && row.stopRequestedAt
+      && (!ids || ids.has(row.id)))
+    if (!task) return false
+    const stopped = await store.transition(task.id, ['dispatched'], current => disposed || !current.stopRequestedAt ? undefined : ({
+      status: 'stopped',
+      stoppedAt: new Date().toISOString(),
+      recoveryNote: 'The requester asked the collaborator to stop; the target turn ended after the stop request.',
+    }))
+    if (!stopped?.changed) return false
+    autoContinuationCounts.delete(task.id)
+    continuationMessageIds.delete(task.id)
+    fallbackHandles.get(task.id)?.()
+    fallbackHandles.delete(task.id)
+    await notifyArchive('onTaskCancelled', task.targetSessionId, task.id)
+    await pumpNextForTarget(task.targetSessionId)
+    return true
   }
 
   async function closeDeliveryUnknown(sessionId, turn, reason = {}, task) {
@@ -528,40 +655,21 @@ export function createCollaborationService(ctx, config = {}) {
     return true
   }
 
-  async function closeStopRequestedTask(sessionId) {
-    if (disposed) return false
-    const task = (await store.list()).find(row => row.targetSessionId === sessionId && row.status === 'dispatched' && row.stopRequestedAt)
-    if (!task) return false
-    const stopped = await store.transition(task.id, ['dispatched'], current => disposed || !current.stopRequestedAt ? undefined : ({
-      status: 'stopped',
-      stoppedAt: new Date().toISOString(),
-      recoveryNote: 'The requester asked the collaborator to stop; the target turn ended after the stop request.',
-    }))
-    if (!stopped?.changed) return false
-    autoContinuationCounts.delete(task.id)
-    continuationMessageIds.delete(task.id)
-    fallbackHandles.get(task.id)?.()
-    fallbackHandles.delete(task.id)
-    await notifyArchive('onTaskCancelled', task.targetSessionId, task.id)
-    await pumpNextForTarget(task.targetSessionId)
-    return true
-  }
-
   async function autoCompleteUnfinishedTurn(sessionId, turn, task) {
     if (disposed) return
-    const key = `${sessionId}\u0000${turn}`
+    const key = turnKey(sessionId, turn)
     const summary = (lastAssistantByTurn.get(key) || '').slice(0, 16000)
     lastAssistantByTurn.delete(key)
     if (!task || autoFinishingIds.has(task.id)) return
     autoFinishingIds.add(task.id)
     autoContinuationCounts.delete(task.id)
     try {
-      await finish({
+      await autoCaptureFinish(sessionId, task.id, {
         taskId: task.id,
         summary: summary || '协作者结束了回合，但没有调用 collab_finish，也没有捕获到最终文字回复。',
         changedFiles: [],
         openIssues: ['协作者未调用 collab_finish；本条由同砚在回合结束时自动捕获最终回复收尾，不是协作者主动提交的结果。'],
-      }, { agent: { id: sessionId } })
+      })
     } catch (error) {
       ctx.logger?.warn?.(`session-collab: could not auto-complete task ${task.id} after turn end: ${error?.message || error}`)
       await closeDeliveryUnknown(sessionId, turn, { kind: 'auto-capture-failed', message: error?.message || String(error) }, task)
@@ -585,6 +693,7 @@ export function createCollaborationService(ctx, config = {}) {
       `任务 ${task.id} 本轮因 ${kind} 结束，尚未调用 collab_finish 回传结果（自动续跑 ${count + 1}/${MAX_AUTO_CONTINUATIONS}）。请保留已完成进度，继续完成剩余工作，并立即调用 collab_finish 提交结论；不要再重复已完成步骤。`,
       task.requesterId,
     )
+    registerTaskMessage(message.id, { sessionId, taskId: task.id, source: 'auto-continue' })
     try {
       const target = await acquireAgent(sessionId, task.requesterId)
       if (disposed) return
@@ -611,8 +720,18 @@ export function createCollaborationService(ctx, config = {}) {
     if (event.type === 'user/message') {
       const incoming = data.message || data
       if (typeof incoming?.id === 'string') {
+        if (isChatMessage(incoming.id)) lastChatMessageBySession.set(sessionId, incoming.id)
         const observed = observedUserMessagesBySession.get(sessionId) || []
         observed.push(incoming.id)
+        if (messageOwners.get(incoming.id)?.kind === 'task') {
+          if (Number.isInteger(data.turn)) {
+            const existing = turnOwners.get(turnKey(sessionId, data.turn))
+            if (!existing || !existing.has('task')) recordClaimedTurn(sessionId, incoming, data.turn)
+          } else if (!claimedSessions.has(sessionId) && !latestTurnBySession.has(sessionId)) {
+            // Legacy hosts that never emit agent/inbox/claimed keep the old fallback only until a claimed turn exists.
+            recordClaimedTurn(sessionId, incoming, 1)
+          }
+        }
         if (observed.length > 5000) observed.splice(0, observed.length - 5000)
         observedUserMessagesBySession.set(sessionId, observed)
       }
@@ -622,20 +741,41 @@ export function createCollaborationService(ctx, config = {}) {
       if (!Number.isInteger(data.turn)) return
       const content = Array.isArray(data.message?.content) ? data.message.content : []
       const text = content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('').trim()
-      if (text) lastAssistantByTurn.set(`${sessionId}\u0000${data.turn}`, text)
+      if (text) lastAssistantByTurn.set(turnKey(sessionId, data.turn), text)
       return
     }
     if (event.type === 'turn/end' && Number.isInteger(data.turn)) {
       void startInFlight(async () => {
-        const task = await deliveredTaskForTurn(sessionId, data.turn)
-        if (await closeStopRequestedTask(sessionId)) return
-        if (data.reason?.kind === 'completed') return autoCompleteUnfinishedTurn(sessionId, data.turn, task)
-        if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') return autoContinueBeforeFinish(sessionId, data.turn, data.reason, task)
-        if (data.reason?.kind === 'error') {
-          const agent = getAgents()?.get?.(sessionId)
-          if (task && fallbackHandles.has(task.id) && typeof agent?.ctx?.on === 'function') return
+        const key = turnKey(sessionId, data.turn)
+        const kinds = turnOwners.get(key)
+        if (!kinds || kinds.size === 0 || (kinds.size === 1 && kinds.has('chat'))) {
+          turnOwners.delete(key)
+          turnTaskIds.delete(key)
+          if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
+          lastAssistantByTurn.delete(key)
+          return
         }
-        return closeDeliveryUnknown(sessionId, data.turn, data.reason, task)
+        if (kinds.has('task')) {
+          try {
+            const task = await deliveredTaskForTurn(sessionId, data.turn)
+            if (await closeStopRequestedTask(sessionId, data.turn)) return
+            if (data.reason?.kind === 'completed') return autoCompleteUnfinishedTurn(sessionId, data.turn, task)
+            if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') return autoContinueBeforeFinish(sessionId, data.turn, data.reason, task)
+            if (data.reason?.kind === 'error') {
+              const agent = getAgents()?.get?.(sessionId)
+              if (task && fallbackHandles.has(task.id) && typeof agent?.ctx?.on === 'function') return
+            }
+            return closeDeliveryUnknown(sessionId, data.turn, data.reason, task)
+          } finally {
+            turnOwners.delete(key)
+            turnTaskIds.delete(key)
+            if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
+          }
+        }
+        turnOwners.delete(key)
+        turnTaskIds.delete(key)
+        if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
+        lastAssistantByTurn.delete(key)
       }, 'turn-end handling')
     }
   })
@@ -850,6 +990,7 @@ export function createCollaborationService(ctx, config = {}) {
           `[DSH 协作任务续跑 ${task.id}]\n上一轮未完成回传，请保留进度继续剩余工作并立即调用 collab_finish；不要重复已完成步骤。`,
           task.requesterId,
         )
+        registerTaskMessage(message.id, { sessionId: task.targetSessionId, taskId: task.id, source: 'restart-continuation' })
         let attempt
         let reserved
         try {
@@ -944,6 +1085,10 @@ export function createCollaborationService(ctx, config = {}) {
         const state = await store.init()
         if (disposed) return state
         for (const task of state.tasks) {
+          for (const id of [task.deliveryMessageId, task.restartContinuationPendingMessageId,
+            ...(Array.isArray(task.review?.fallbackRouteAttempts) ? task.review.fallbackRouteAttempts.map(attempt => attempt?.messageId) : [])]) {
+            if (typeof id === 'string' && id) registerTaskMessage(id, { sessionId: task.targetSessionId, taskId: task.id, source: 'startup-seed' })
+          }
           if (['completed', 'failed'].includes(task.status) && task.notificationMessageId && ['sent', 'unknown', 'sending'].includes(task.notificationStatus)) {
             notificationReceipts.set(task.notificationMessageId, { taskId: task.id, sourceId: task.requesterId })
           }
@@ -1169,6 +1314,7 @@ export function createCollaborationService(ctx, config = {}) {
           current.status === 'failed' ? buildFailureNotice(current) : buildCompletionNotice(current),
           current.targetSessionId,
         )
+        registerNonTaskMessage(message.id, { kind: 'notification', sessionId: current.requesterId, source: 'notification' })
         const notificationTarget = requester.status === 'running' && typeof requester.steer === 'function' ? 'next-step' : 'next-turn'
         await markNotification(task.id, { notificationMessageId: message.id, notificationTarget })
         if (disposed) {
@@ -1345,6 +1491,7 @@ export function createCollaborationService(ctx, config = {}) {
         await store.update(taskId, current => disposed ? undefined : ({ readOnlyReferenceRoots: [...readOnlyRootsSnapshot] }))
       }
       const message = makeUserMessage(buildTaskPrompt(task), task.requesterId)
+      registerTaskMessage(message.id, { sessionId: task.targetSessionId, taskId, source: 'dispatch' })
       try {
         if (typeof writeSafetyInstaller?.ensureAgent !== 'function') throw new Error('write safety guard installer is unavailable')
         await writeSafetyInstaller.ensureAgent(target)
@@ -1360,7 +1507,7 @@ export function createCollaborationService(ctx, config = {}) {
       let stopFallback
       try {
         if (fallbackAttacher) {
-          stopFallback = fallbackAttacher({ ctx, service, task, agent: target, message })
+          stopFallback = fallbackAttacher({ ctx, service, task, agent: target, message, registerTaskMessage, isChatMessage, isChatTurn })
           fallbackHandles.set(taskId, stopFallback)
         }
         if (disposed) {
@@ -1666,6 +1813,7 @@ export function createCollaborationService(ctx, config = {}) {
     const changedFiles = (args?.changedFiles ?? []).slice(0, 100).map((v, i) => text(v, 'changedFiles['+i+']', { max: 1000 }))
     const checks = (args?.checks ?? []).slice(0, 30).map((v, i) => text(v, 'checks['+i+']', { max: 2000 }))
     await initialize()
+    assertTaskTurn(actor, taskId, { allowLegacyUnobserved: true })
     const changed = await store.transition(taskId, [...ACTIVE_TASK_STATES], task => {
       if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator can record progress')
       const event = { id: randomUUID(), at: new Date().toISOString(), type: phase, title: titles[phase], text: summary, sessionId: actor, changedFiles, checks }
@@ -1675,9 +1823,11 @@ export function createCollaborationService(ctx, config = {}) {
     return { taskId, phase, recorded: true }
   }
 
-  async function finish(args, exec) {
+  async function finish(args, exec, options = {}) {
     const actor = callerId(exec)
     const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    if (options?.internal) return autoCaptureFinish(actor, taskId, args)
+    assertTaskTurn(actor, taskId, { allowLegacyUnobserved: true })
     const summary = text(args?.summary, 'summary')
     const changedFiles = Array.isArray(args?.changedFiles)
       ? args.changedFiles.slice(0, 100).map((item, index) => text(item, `changedFiles[${index}]`, { max: 1000 }))
@@ -1924,6 +2074,13 @@ export function createCollaborationService(ctx, config = {}) {
       fallbackHandles.clear()
       stopTurnGuard?.()
       stopTurnGuard = undefined
+      messageOwners.clear()
+      turnOwners.clear()
+      turnTaskIds.clear()
+      latestTurnBySession.clear()
+      highestTurnBySession.clear()
+      claimedSessions.clear()
+      lastChatMessageBySession.clear()
       observedUserMessagesBySession.clear()
       claimedMessagesByTurn.clear()
       lastAssistantByTurn.clear()
@@ -2056,7 +2213,24 @@ export function createCollaborationService(ctx, config = {}) {
     cleanupStaleFailures,
     previewStaleFailures,
     cleanupStaleFailureCandidates,
-    tools: { delegate, status, progress, finish, cancel, stop, recover },
+    tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover },
+    chats: undefined,
+    registerTaskMessage,
+    registerNonTaskMessage,
+    registerChatMessage,
+    isChatMessage,
+    isChatTurn,
+    notifyChatMessage(messageId, { sessionId, threadId, chatMessageId } = {}) {
+      registerChatMessage(messageId, { sessionId, threadId, chatMessageId })
+    },
+    registerTaskMessage,
+    registerNonTaskMessage,
+    registerChatMessage,
+    isChatMessage,
+    isChatTurn,
+    notifyChatMessage(messageId, { sessionId, threadId, chatMessageId } = {}) {
+      registerChatMessage(messageId, { sessionId, threadId, chatMessageId })
+    },
     replayTaskEvents: options => store.replayTaskEvents(options),
     latestTaskEventSeq: () => store.latestTaskEventSeq(),
     pump,

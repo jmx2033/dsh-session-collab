@@ -700,6 +700,13 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   }
   result.nextOffset = cursor < candidates.length ? cursor : null
   if (result.nextOffset !== null) result.truncated = true
+  if (payload.sessionId !== undefined && typeof service.chats?.summaryFor === 'function') {
+    try {
+      result.chats = await service.chats.summaryFor(payload.sessionId)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: snapshot chat summary failed: ${error?.message || error}`)
+    }
+  }
   return result
 }
 
@@ -982,8 +989,42 @@ async function cleanupStaleTasks(service, payload) {
   return service.cleanupStaleFailures()
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'styles']
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
 const INVALID_RPC_ID = 'invalid-request'
+
+async function peerChatActor(service, payload) {
+  const actor = sessionId(payload.sessionId)
+  await service.chats.verifyPrimarySession(actor)
+  return actor
+}
+
+async function peerChatSend(service, payload) {
+  fields(payload, ['sessionId', 'to', 'text', 'threadId', 'replyTo', 'requestId', 'newThread'])
+  const actor = await peerChatActor(service, payload)
+  return service.chats.send(actor, {
+    to: payload.to, text: payload.text,
+    ...(payload.threadId === undefined ? {} : { threadId: payload.threadId }),
+    ...(payload.replyTo === undefined ? {} : { replyTo: payload.replyTo }),
+    ...(payload.requestId === undefined ? {} : { requestId: payload.requestId }),
+    ...(payload.newThread === undefined ? {} : { newThread: payload.newThread }),
+  })
+}
+
+async function peerChatRead(service, payload) {
+  fields(payload, ['sessionId', 'threadId', 'after', 'limit'])
+  const actor = await peerChatActor(service, payload)
+  return service.chats.read(actor, {
+    threadId: payload.threadId,
+    ...(payload.after === undefined ? {} : { after: payload.after }),
+    ...(payload.limit === undefined ? {} : { limit: payload.limit }),
+  })
+}
+
+async function peerChatThreadDelete(service, payload) {
+  fields(payload, ['sessionId', 'threadId', 'confirm'])
+  const actor = await peerChatActor(service, payload)
+  return service.chats.threadDelete(actor, { threadId: payload.threadId, confirm: payload.confirm })
+}
 
 function response(rpcId, result) {
   return Response.json({ type: 'server-response', rpcId, result })
@@ -1066,6 +1107,9 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
       case 'task/action': return taskAction(service, payload, signal)
       case 'task/cleanup-stale': return cleanupStaleTasks(service, payload)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
+      case 'peer_chat_send': return peerChatSend(service, payload)
+      case 'peer_chat_read': return peerChatRead(service, payload)
+      case 'peer_chat_thread_delete': return peerChatThreadDelete(service, payload)
       case 'styles':
         check(payload === null, '读取样式无需参数。')
         return readFile(new URL('./client.css', import.meta.url), 'utf8')
