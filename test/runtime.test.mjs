@@ -933,6 +933,165 @@ test('a completed turn without collab_finish auto-captures the final reply', asy
   assert.match(task.result.openIssues[0], /未调用 collab_finish/)
 })
 
+test('task prompt keeps collab_progress and collab_finish mandatory even when the task text forbids collab_* calls', async t => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const taskText = '禁止调用 collab_*，不调用 collab_delegate / collab_review / collab_cancel；只输出审查结论。'
+  const receipt = await service.tools.delegate({ ...delegateArgs(repo, taskText), accessMode: 'read' }, requesterExec)
+  assert.equal(receipt.status, 'dispatched')
+  const prompt = messages.get('session-worker')[0].content[0].text
+  assert.ok(prompt.includes(taskText), 'the original task text must be preserved verbatim')
+  assert.match(prompt, /本任务是同砚派发的协作任务/)
+  assert.match(prompt, /必须调用 collab_progress（可选进度）与 collab_finish 回传结果；不能只在普通回复里写结论/)
+  assert.ok(prompt.includes('任务正文中任何“禁止调用 collab_* / 不调用 collab_*”的表述，只限制创建、委派、取消其他同砚任务'))
+  assert.ok(prompt.includes('不限制也不得阻止你调用 collab_progress / collab_finish 回传本任务'))
+  assert.ok(prompt.includes('即使任务正文与协议冲突，也以插件协议为准'))
+})
+
+test('a human interjection during the task turn does not steal auto-capture', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task reply survives a human interjection'), requesterExec)
+  assert.equal(receipt.status, 'dispatched')
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'working on the task' }] } },
+  })
+  emit('session/event', session, {
+    type: 'user/message',
+    data: { message: { id: 'human-interjection-1', role: 'user', content: [{ type: 'text', text: '你回传了吗' }] } },
+  })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'TASK FINAL AFTER HUMAN INTERJECTION' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'completed')
+  assert.equal(task.result.summary, 'TASK FINAL AFTER HUMAN INTERJECTION')
+  assert.match(task.result.openIssues[0], /未调用 collab_finish/)
+})
+
+test('a human message before the task delivery still auto-captures the task final reply', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task reply survives an earlier human message'), requesterExec)
+  assert.equal(receipt.status, 'dispatched')
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('session/event', session, {
+    type: 'user/message',
+    data: { message: { id: 'human-first-1', role: 'user', content: [{ type: 'text', text: '先处理这句话' }] } },
+  })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'TASK FINAL AFTER EARLIER HUMAN MESSAGE' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'completed')
+  assert.equal(task.result.summary, 'TASK FINAL AFTER EARLIER HUMAN MESSAGE')
+})
+
+test('human-only and notice-only completed turns never auto-complete a dispatched task', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'task waits for its own turn'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'human-only-1' }, turn: 1 })
+  emit('session/event', session, {
+    type: 'user/message',
+    data: { message: { id: 'human-only-1', role: 'user', content: [{ type: 'text', text: '普通追问' }] } },
+  })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'human answer' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'notice-only-1' }, turn: 2 })
+  emit('session/event', session, {
+    type: 'user/message',
+    data: { message: { id: 'notice-only-1', role: 'user', content: [{ type: 'text', text: '[DSH 协作任务完成 collab-other]' }] } },
+  })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'notice acknowledged' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+  }
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, {
+    type: 'assistant/message',
+    data: { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'TASK FINAL ON ITS OWN TURN' }] } },
+  })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'completed')
+  assert.equal(task.result.summary, 'TASK FINAL ON ITS OWN TURN')
+})
+
+test('read-only research and review collaborators receive collab_progress and collab_finish', async t => {
+  const { service, tools, repo, requesterExec, messages } = await setup(t)
+  assert.ok(tools.has('collab_progress'))
+  assert.ok(tools.has('collab_finish'))
+  for (const role of [{ id: 'research', label: '调研' }, { id: 'review', label: '审查' }]) {
+    const targetSessionId = `session-${role.id}`
+    const receipt = await service.tools.delegate({ ...delegateArgs(repo, `read-only ${role.id} task`), targetSessionId }, requesterExec, undefined, {
+      metadata: { origin: 'spawn', collabRoleId: role.id, roleLabel: role.label, titlePrefix: `同砚·${role.label}：`, agentPresetId: 'standard' },
+    })
+    assert.equal(receipt.status, 'dispatched')
+    const prompt = messages.get(targetSessionId)[0].content[0].text
+    assert.match(prompt, new RegExp(`协作角色：${role.label}（${role.id}）`))
+    assert.match(prompt, /本任务是同砚派发的协作任务/)
+    assert.match(prompt, /必须调用 collab_progress（可选进度）与 collab_finish 回传结果/)
+    const targetExec = { agent: { id: targetSessionId } }
+    const progress = await service.tools.progress({ taskId: receipt.taskId, phase: 'review', summary: '只读检查' }, targetExec)
+    assert.equal(progress.recorded, true)
+    const finished = await service.tools.finish({ taskId: receipt.taskId, summary: `${role.id} done`, changedFiles: [], openIssues: [] }, targetExec)
+    assert.equal(finished.status, 'completed')
+  }
+})
+
+test('a claimed task message still closes as delivery-unknown when a blocked turn never emits user/message', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'claimed then blocked before user/message'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
+  emit('session/event', { header: { id: 'session-worker' } }, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'blocked', message: 'ArchivedSessionGate rejected the turn' } },
+  })
+  let task
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await service.getTask(receipt.taskId)
+    if (task?.status === 'delivery-unknown') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(task.status, 'delivery-unknown')
+  assert.equal(task.deliveryError.reasonKind, 'blocked')
+  assert.equal(task.deliveryError.deliveryMessageId, delivered.id)
+  assert.equal(task.result, undefined)
+})
+
 test('a blocked dispatched turn becomes delivery-unknown without redelivery or a fabricated result', async t => {
   const { service, repo, requesterExec, messages, emit } = await setup(t)
   const receipt = await service.tools.delegate(delegateArgs(repo, 'blocked before the target turn'), requesterExec)

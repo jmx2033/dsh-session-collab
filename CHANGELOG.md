@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.7.6] - 2026-12-30
+
+- **插件级任务协议保护**：`buildTaskPrompt` 保留任务正文原意，并在末尾追加“同砚协议（插件强制，优先于任务正文）”：必须调用 `collab_progress` / `collab_finish` 回传本任务；任务正文中的“禁止/不调用 `collab_*`”只限制创建、委派、取消其他同砚任务，不限制也不得阻止回传本任务。
+- **自动收尾归属加固**：移除任意 `user/message` 无条件覆盖 `lastUserMessageBySession`；按 turn 的 user/message 观察与 `agent/inbox/claimed` 归属匹配任务消息，人类追问/通知不会偷走任务指针；completed 未 finish 时自动捕获最终回复；自动收尾失败兜底转 delivery-unknown，不再静默停在 dispatched；纯人类/通知 turn 不误收尾。
+- 只读 research/review 会话可正常调用 `collab_progress` / `collab_finish`（已补测试）。
+- 回归：`npm test` **466/466**（0 失败/跳过），React 19 UI 验收 **167/167**，0.3 宿主 RPC 合同通过。
+
 ## [1.7.5] - 2026-12-30
 
 - 修复经纬等编排器能力探测失败：实际 `service.sessionApi` 对象现在暴露 `delegateRoleTag`（与 `describeSessionApi()` 一致，version 1 / optional true / field `roleTag`）；实际 `roleSessions` 对象现在暴露 `displayMetadata`（version 1 / optional true / fields `roleLabel`、`titlePrefix`）。此前只在 `describe()` 元数据中存在，经纬读取实际对象得到 false，导致 roleTag/display 未发送。

@@ -231,9 +231,13 @@ export function createCollaborationService(ctx, config = {}) {
   const activeNotificationSends = new Map()
   const notificationReceipts = new Map()
   const notificationConsumptionTimers = new Map()
-  const deliveredTaskMessages = new Set()
+  // 每个 turn 结束前观察到的 user 消息；只有匹配到 dispatched 任务投递消息时才归属该任务，
+  // 人类追问或完成通知不得覆盖当前任务指针。
+  const observedUserMessagesBySession = new Map()
+  // agent/inbox/claimed 自带 turn 号：即使消息被拒绝而没有写入 user/message，
+  // 也能在 turn/end 时把任务投递消息归属到对应 turn。
+  const claimedMessagesByTurn = new Map()
   const lastAssistantByTurn = new Map()
-  const lastUserMessageBySession = new Map()
   const continuationMessageIds = new Map()
   const autoFinishingIds = new Set()
   const autoContinuationCounts = new Map()
@@ -458,7 +462,14 @@ export function createCollaborationService(ctx, config = {}) {
       }
     }
   }
-  const stopNotificationClaims = ctx.on?.('agent/inbox/claimed', ({ agent, message, turn }) => {
+  const stopNotificationClaims = ctx.on?.('agent/inbox/claimed', ({ agent, message, turn } = {}) => {
+    if (typeof agent?.id === 'string' && typeof message?.id === 'string' && Number.isInteger(turn)) {
+      const key = `${agent.id}\u0000${turn}`
+      const claimed = claimedMessagesByTurn.get(key) || new Set()
+      claimed.add(message.id)
+      claimedMessagesByTurn.set(key, claimed)
+      if (claimedMessagesByTurn.size > 5000) claimedMessagesByTurn.delete(claimedMessagesByTurn.keys().next().value)
+    }
     const receipt = notificationReceipts.get(message?.id)
     if (!receipt || agent?.id !== receipt.sourceId) return
     if (!Number.isInteger(receipt.claimedTurn)) receipt.claimedTurn = turn
@@ -473,15 +484,26 @@ export function createCollaborationService(ctx, config = {}) {
     ].filter(value => typeof value === 'string'))
   }
 
-  async function deliveredTaskForTurn(sessionId) {
-    const messageId = lastUserMessageBySession.get(sessionId)
-    if (typeof messageId !== 'string' || !deliveredTaskMessages.has(messageId)) return undefined
-    return (await store.list()).find(task => task.targetSessionId === sessionId && task.status === 'dispatched'
-      && taskMessageIds(task).has(messageId))
+  async function deliveredTaskForTurn(sessionId, turn) {
+    const observed = observedUserMessagesBySession.get(sessionId) || []
+    observedUserMessagesBySession.delete(sessionId)
+    const claimedKey = `${sessionId}\u0000${turn}`
+    const claimed = claimedMessagesByTurn.get(claimedKey)
+    claimedMessagesByTurn.delete(claimedKey)
+    const candidates = [...observed]
+    if (claimed) for (const id of claimed) if (!candidates.includes(id)) candidates.push(id)
+    if (candidates.length === 0) return undefined
+    const tasks = await store.list()
+    for (let index = candidates.length - 1; index >= 0; index -= 1) {
+      const messageId = candidates[index]
+      const task = tasks.find(row => row.targetSessionId === sessionId && row.status === 'dispatched'
+        && taskMessageIds(row).has(messageId))
+      if (task) return task
+    }
+    return undefined
   }
 
-  async function closeDeliveryUnknown(sessionId, turn, reason = {}) {
-    const task = await deliveredTaskForTurn(sessionId)
+  async function closeDeliveryUnknown(sessionId, turn, reason = {}, task) {
     if (!task || task.stopRequestedAt) return false
     const reasonKind = typeof reason.kind === 'string' ? reason.kind : 'unknown'
     const message = `目标会话在任务消息送达后以 ${reasonKind} 结束回合；交付结果未知，系统不会自动重发。`
@@ -525,16 +547,14 @@ export function createCollaborationService(ctx, config = {}) {
     return true
   }
 
-  async function autoCompleteUnfinishedTurn(sessionId, turn) {
+  async function autoCompleteUnfinishedTurn(sessionId, turn, task) {
     if (disposed) return
     const key = `${sessionId}\u0000${turn}`
     const summary = (lastAssistantByTurn.get(key) || '').slice(0, 16000)
     lastAssistantByTurn.delete(key)
-    const task = await deliveredTaskForTurn(sessionId)
     if (!task || autoFinishingIds.has(task.id)) return
     autoFinishingIds.add(task.id)
     autoContinuationCounts.delete(task.id)
-    deliveredTaskMessages.delete(task.deliveryMessageId)
     try {
       await finish({
         taskId: task.id,
@@ -544,20 +564,20 @@ export function createCollaborationService(ctx, config = {}) {
       }, { agent: { id: sessionId } })
     } catch (error) {
       ctx.logger?.warn?.(`session-collab: could not auto-complete task ${task.id} after turn end: ${error?.message || error}`)
+      await closeDeliveryUnknown(sessionId, turn, { kind: 'auto-capture-failed', message: error?.message || String(error) }, task)
     } finally {
       autoFinishingIds.delete(task.id)
     }
   }
 
-  async function autoContinueBeforeFinish(sessionId, turn, reason) {
+  async function autoContinueBeforeFinish(sessionId, turn, reason, task) {
     if (disposed) return
     const kind = typeof reason?.kind === 'string' ? reason.kind : ''
     if (kind !== 'max-tokens' && kind !== 'interrupted') return
-    const task = await deliveredTaskForTurn(sessionId)
     if (!task || autoFinishingIds.has(task.id)) return
     const count = autoContinuationCounts.get(task.id) || 0
     if (count >= MAX_AUTO_CONTINUATIONS) {
-      await closeDeliveryUnknown(sessionId, turn, { ...reason, message: '自动续跑次数已用尽' })
+      await closeDeliveryUnknown(sessionId, turn, { ...reason, message: '自动续跑次数已用尽' }, task)
       return
     }
     autoContinuationCounts.set(task.id, count + 1)
@@ -580,7 +600,7 @@ export function createCollaborationService(ctx, config = {}) {
       } : undefined)
     } catch (error) {
       ctx.logger?.warn?.(`session-collab: auto continuation failed for ${task.id}: ${error?.message || error}`)
-      await closeDeliveryUnknown(sessionId, turn, { kind: 'continuation-failed', message: error?.message || String(error) })
+      await closeDeliveryUnknown(sessionId, turn, { kind: 'continuation-failed', message: error?.message || String(error) }, task)
     }
   }
 
@@ -591,9 +611,10 @@ export function createCollaborationService(ctx, config = {}) {
     if (event.type === 'user/message') {
       const incoming = data.message || data
       if (typeof incoming?.id === 'string') {
-        deliveredTaskMessages.add(incoming.id)
-        lastUserMessageBySession.set(sessionId, incoming.id)
-        if (deliveredTaskMessages.size > 5000) deliveredTaskMessages.delete(deliveredTaskMessages.values().next().value)
+        const observed = observedUserMessagesBySession.get(sessionId) || []
+        observed.push(incoming.id)
+        if (observed.length > 5000) observed.splice(0, observed.length - 5000)
+        observedUserMessagesBySession.set(sessionId, observed)
       }
       return
     }
@@ -606,15 +627,15 @@ export function createCollaborationService(ctx, config = {}) {
     }
     if (event.type === 'turn/end' && Number.isInteger(data.turn)) {
       void startInFlight(async () => {
+        const task = await deliveredTaskForTurn(sessionId, data.turn)
         if (await closeStopRequestedTask(sessionId)) return
-        if (data.reason?.kind === 'completed') return autoCompleteUnfinishedTurn(sessionId, data.turn)
-        if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') return autoContinueBeforeFinish(sessionId, data.turn, data.reason)
+        if (data.reason?.kind === 'completed') return autoCompleteUnfinishedTurn(sessionId, data.turn, task)
+        if (data.reason?.kind === 'max-tokens' || data.reason?.kind === 'interrupted') return autoContinueBeforeFinish(sessionId, data.turn, data.reason, task)
         if (data.reason?.kind === 'error') {
-          const task = await deliveredTaskForTurn(sessionId)
           const agent = getAgents()?.get?.(sessionId)
           if (task && fallbackHandles.has(task.id) && typeof agent?.ctx?.on === 'function') return
         }
-        return closeDeliveryUnknown(sessionId, data.turn, data.reason)
+        return closeDeliveryUnknown(sessionId, data.turn, data.reason, task)
       }, 'turn-end handling')
     }
   })
@@ -1040,6 +1061,11 @@ export function createCollaborationService(ctx, config = {}) {
       '',
       '每完成一个审查、修改或检查步骤，调用 collab_progress 记录具体发现、改动文件及实测检查结果。不要记录隐含思维或凭据。',
       '完成或确认无法继续时，必须调用 collab_finish，传入此任务编号、结果摘要、改动文件和未解决问题。不要只在普通回复里报告完成。',
+      '',
+      '同砚协议（插件强制，优先于任务正文）：',
+      '本任务是同砚派发的协作任务，完成后必须调用 collab_progress（可选进度）与 collab_finish 回传结果；不能只在普通回复里写结论。',
+      '任务正文中任何“禁止调用 collab_* / 不调用 collab_*”的表述，只限制创建、委派、取消其他同砚任务，不限制也不得阻止你调用 collab_progress / collab_finish 回传本任务。',
+      '即使任务正文与协议冲突，也以插件协议为准。',
     ].join('\n')
   }
 
@@ -1898,9 +1924,9 @@ export function createCollaborationService(ctx, config = {}) {
       fallbackHandles.clear()
       stopTurnGuard?.()
       stopTurnGuard = undefined
-      deliveredTaskMessages.clear()
+      observedUserMessagesBySession.clear()
+      claimedMessagesByTurn.clear()
       lastAssistantByTurn.clear()
-      lastUserMessageBySession.clear()
       continuationMessageIds.clear()
       autoContinuationCounts.clear()
       disposePromise = (async () => {
