@@ -225,12 +225,16 @@ test('collab_spawn review uses new defaults and never applies legacy review perm
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
   assert.equal(f.titles.get(receipt.targetSessionId || f.delegateCalls[0].args.targetSessionId), '同砚·审查：审查新入口')
   assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access'])
-  assert.deepEqual(f.teamModeCalls, [])
+  assert.deepEqual(f.teamModeCalls, [{ id: receipt.targetSessionId, enabled: true }])
 
   const second = await reviews.spawn({ ...args, requestId: 'spawn-review-write', accessMode: 'write', writeScopes: ['src'] }, f.exec)
   assert.equal(second.accessMode, 'write')
   assert.deepEqual(f.delegateCalls.at(-1).args.writeScopes, ['src'])
   assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access', 'danger-full-access'])
+  assert.deepEqual(f.teamModeCalls, [
+    { id: receipt.targetSessionId, enabled: true },
+    { id: second.targetSessionId, enabled: true },
+  ])
 })
 
 test('collab_spawn without explicit or role route uses the configured review default', async t => {
@@ -274,7 +278,7 @@ test('spawn permission and built-in default access follow configurable settings'
   const f = await fixture()
   t.after(f.dispose)
   const reviews = f.createService()
-  await reviews.updateSettings({ spawnPermissionPreset: 'workspace-write', roleDefaultAccessModes: { review: 'write' } })
+  await reviews.updateSettings({ sessionDefaults: { permissionPreset: 'workspace-write' }, roleDefaultAccessModes: { review: 'write' } })
   const receipt = await reviews.spawn({
     collabRoleId: 'review', task: '可调默认权限', acceptance: '按设置', repoPath: f.repository, writeScopes: ['src'], requestId: 'settings-defaults',
   }, f.exec)
@@ -282,7 +286,10 @@ test('spawn permission and built-in default access follow configurable settings'
   assert.deepEqual(f.delegateCalls[0].args.writeScopes, ['src'])
   assert.equal(f.ctx.get('permissionPresets').current(f.sessionMap.get(receipt.targetSessionId).session), 'workspace-write')
   await assert.rejects(reviews.updateSettings({ roleDefaultAccessModes: { unknown: 'write' } }), /unknown role/)
-  await assert.rejects(reviews.updateSettings({ spawnPermissionPreset: 'invalid' }), /spawnPermissionPreset/)
+  await assert.rejects(reviews.updateSettings({ spawnPermissionPreset: 'invalid' }), /read-only/)
+  await assert.rejects(reviews.updateSettings({ spawnPermissionPreset: 'workspace-write' }), /read-only/)
+  await assert.rejects(reviews.updateSettings({ reviewFullAccess: false }), /read-only/)
+  await assert.rejects(reviews.updateSettings({ reviewSubagents: false }), /read-only/)
 })
 
 test('legacy review and spawn(review) share the same read request identity without upgrading', async t => {
@@ -318,7 +325,7 @@ test('legacy create resumes an unfinished spawn(review) reservation using the sp
   assert.equal(f.delegateCalls[0].review, undefined)
   assert.equal(f.delegateCalls[0].options.metadata.origin, 'spawn')
   assert.deepEqual(f.permissionCalls.map(row => row.name), ['danger-full-access'])
-  assert.deepEqual(f.teamModeCalls, [])
+  assert.deepEqual(f.teamModeCalls, [{ id: f.delegateCalls[0].args.targetSessionId, enabled: true }])
   assert.equal(f.createCount, 1)
 })
 
@@ -605,7 +612,7 @@ test('review sessions automatically enable Agent Teams on creation and only re-e
   ], 'disabled review session is re-enabled on acquisition')
 })
 
-test('review setting toggles control full access and subagents for created and acquired sessions', async t => {
+test('review runtime snapshots are fixed at creation and later settings only affect new sessions', async t => {
   const f = await fixture()
   t.after(f.dispose)
   const sourceWorkspace = await f.registry.create(f.repository)
@@ -618,8 +625,12 @@ test('review setting toggles control full access and subagents for created and a
   const firstAgent = f.sessionMap.get(firstId)
   assert.equal(f.ctx.get('permissionPresets').current(firstAgent.session), 'danger-full-access')
   assert.equal(f.ctx.get('agentTeams').isEnabled(firstAgent), true)
+  const firstRecord = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'req-access-on')
+  assert.deepEqual(firstRecord.sessionRuntime, {
+    permissionPreset: 'danger-full-access', subagents: true, roleId: 'review', source: 'sessionDefaults',
+  })
 
-  await reviews.updateSettings({ reviewFullAccess: false, reviewSubagents: false })
+  await reviews.updateSettings({ sessionDefaults: { permissionPreset: 'workspace-write', subagents: false } })
   const second = await reviews.create({
     sourceSessionId: f.exec.agent.id, task: '关闭完全权限', acceptance: 'a', requestId: 'req-access-off',
   }, f.exec)
@@ -628,14 +639,18 @@ test('review setting toggles control full access and subagents for created and a
   assert.equal(f.ctx.get('permissionPresets').current(secondAgent.session), 'workspace-write')
   assert.equal(f.ctx.get('agentTeams').isEnabled(secondAgent), false)
 
+  // Drift the old session away from its snapshot; acquisition reapplies the created-time value, not the new settings.
+  f.ctx.get('permissionPresets').set(firstAgent.session, 'workspace-write')
+  await f.ctx.get('agentTeams').setEnabled(firstAgent, false)
   const permissionCallsBefore = f.permissionCalls.length
   const acquired = await acquireReviewAgent(f.ctx, firstId, first.review, f.config)
   assert.equal(acquired, firstAgent)
-  assert.equal(f.ctx.get('permissionPresets').current(acquired.session), 'workspace-write')
-  assert.ok(f.permissionCalls.length > permissionCallsBefore)
-  assert.equal(f.permissionCalls.at(-1).name, 'workspace-write')
-  assert.equal(f.ctx.get('agentTeams').isEnabled(acquired), false)
-  assert.ok(f.teamModeCalls.some(call => call.id === firstId && call.enabled === false))
+  assert.equal(f.ctx.get('permissionPresets').current(acquired.session), 'danger-full-access')
+  assert.equal(f.permissionCalls.length, permissionCallsBefore + 1)
+  assert.equal(f.permissionCalls.at(-1).name, 'danger-full-access')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(acquired), true)
+  assert.ok(f.teamModeCalls.some(call => call.id === firstId && call.enabled === true))
+  assert.equal(second.review.preset, 'dsh-stack')
 })
 
 test('review creation and acquisition survive Agent Teams enable failures', async t => {
@@ -1292,4 +1307,145 @@ test('backfillReviewTitles uses and warns about legacy full list only when proje
   assert.deepEqual(backfilled, { renamed: 1, failed: 0 })
   assert.equal(listCalls, 1)
   assert.equal(f.warnings.filter(message => message.includes('legacy sessionController.list()')).length, 1)
+})
+
+test('roleOverrides apply to future spawn sessions and reject custom roles or task-authority fields', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  await assert.rejects(reviews.updateSettings({ roleOverrides: { 'custom.architect': { permissionPreset: 'danger-full-access' } } }), /unknown role/)
+  await assert.rejects(reviews.updateSettings({ roleOverrides: { review: { defaultAccessMode: 'write' } } }), /unknown field/)
+  await assert.rejects(reviews.updateSettings({ roleOverrides: { review: { modelRoute: { provider: 'openminds-me', model: 'gpt-6.3-astra' } } } }), /unknown field/)
+  const saved = await reviews.updateSettings({
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access', subagents: true } },
+    roleDefaultAccessModes: { review: 'read' },
+  })
+  assert.deepEqual(saved.settings.roleOverrides, { review: { permissionPreset: 'danger-full-access', subagents: true } })
+
+  const reviewReceipt = await reviews.spawn({
+    collabRoleId: 'review', task: '角色覆盖', acceptance: '按覆盖运行', repoPath: f.repository, requestId: 'spawn-override-review',
+  }, f.exec)
+  const reviewRecord = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'spawn-override-review')
+  assert.deepEqual(reviewRecord.sessionRuntime, { permissionPreset: 'danger-full-access', subagents: true, roleId: 'review', source: 'roleOverrides' })
+  const reviewAgent = f.sessionMap.get(reviewReceipt.targetSessionId)
+  assert.equal(f.ctx.get('permissionPresets').current(reviewAgent.session), 'danger-full-access')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(reviewAgent), true)
+  assert.equal(reviewRecord.accessMode, 'read')
+  assert.deepEqual(reviewRecord.writeScopes, [])
+
+  const researchReceipt = await reviews.spawn({
+    collabRoleId: 'research', task: '继承全局', acceptance: '按全局运行', repoPath: f.repository, requestId: 'spawn-override-research',
+  }, f.exec)
+  const researchRecord = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'spawn-override-research')
+  assert.deepEqual(researchRecord.sessionRuntime, { permissionPreset: 'workspace-write', subagents: false, roleId: 'research', source: 'sessionDefaults' })
+  const researchAgent = f.sessionMap.get(researchReceipt.targetSessionId)
+  assert.equal(f.ctx.get('permissionPresets').current(researchAgent.session), 'workspace-write')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(researchAgent), false)
+})
+
+test('review.create and spawn(review) persist the same request fingerprint and sessionRuntime', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  await reviews.updateSettings({
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' } },
+  })
+  const base = { sourceSessionId: f.exec.agent.id, task: '跨入口固化', acceptance: '同一请求', repoPath: f.repository }
+  await reviews.create({ ...base, requestId: 'entry-review' }, f.exec)
+  await reviews.spawn({ ...base, collabRoleId: 'review', requestId: 'entry-spawn' }, f.exec)
+  const state = await loadReviewState(f.config)
+  const legacy = state.requests.find(row => row.requestId === 'entry-review')
+  const spawned = state.requests.find(row => row.requestId === 'entry-spawn')
+  assert.equal(legacy.fingerprint, spawned.fingerprint)
+  assert.deepEqual(legacy.sessionRuntime, spawned.sessionRuntime)
+  assert.deepEqual(legacy.sessionRuntime, { permissionPreset: 'danger-full-access', subagents: false, roleId: 'review', source: 'roleOverrides' })
+  assert.equal(legacy.accessMode, undefined)
+  assert.equal(spawned.accessMode, 'read')
+  assert.deepEqual(spawned.writeScopes, [])
+})
+
+test('legacy records without sessionRuntime fall back on acquire and are backfilled on reuse without touching authority', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const reviews = f.createService()
+  const base = { sourceSessionId: f.exec.agent.id, task: '旧档回填', acceptance: '不改授权', repoPath: f.repository, requestId: 'backfill-legacy' }
+  const first = await reviews.create(base, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  await updateReviewState(f.config, state => {
+    const record = state.requests.find(row => row.requestId === 'backfill-legacy')
+    delete record.sessionRuntime
+    record.status = 'delegated'
+    record.receipt = first
+  })
+  const before = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'backfill-legacy')
+  const warnings = []
+  const originalWarn = f.ctx.logger.warn
+  f.ctx.logger.warn = message => { warnings.push(message); originalWarn(message) }
+  assert.equal(await acquireReviewAgent(f.ctx, targetId, first.review, f.config), f.sessionMap.get(targetId))
+  assert.ok(warnings.some(message => message.includes(`sessionRuntime missing for ${targetId}`)))
+  const afterFallback = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'backfill-legacy')
+  assert.equal(afterFallback.sessionRuntime, undefined, 'acquire fallback never writes back the record')
+
+  const duplicate = await reviews.spawn({ ...base, collabRoleId: 'review' }, f.exec)
+  assert.equal(duplicate.duplicateRequest, true)
+  const after = (await loadReviewState(f.config)).requests.find(row => row.requestId === 'backfill-legacy')
+  assert.deepEqual(after.sessionRuntime, { permissionPreset: 'danger-full-access', subagents: true, roleId: 'review', source: 'sessionDefaults' })
+  assert.equal(after.fingerprint, before.fingerprint)
+  assert.equal(after.accessMode, before.accessMode)
+  assert.deepEqual(after.writeScopes, before.writeScopes)
+  assert.deepEqual(after.receipt, before.receipt)
+})
+
+test('acquireReviewAgent without config never reads review state and uses safe defaults', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const sourceWorkspace = await f.registry.create(f.repository)
+  sourceWorkspace.sessionIds.push(f.exec.agent.id)
+  const receipt = await f.createService().create({
+    sourceSessionId: f.exec.agent.id, task: '无配置回退', acceptance: '不读盘', requestId: 'req-no-config',
+  }, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  const agent = f.sessionMap.get(targetId)
+  const home = path.join(f.root, 'broken-dsh-home')
+  await mkdir(path.join(home, 'session-collab'), { recursive: true })
+  await writeFile(path.join(home, 'session-collab', 'reviews.json'), '{ not json')
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  })
+  const warnings = []
+  const originalWarn = f.ctx.logger.warn
+  f.ctx.logger.warn = message => { warnings.push(message); originalWarn(message) }
+  f.ctx.get('permissionPresets').set(agent.session, 'workspace-write')
+  await f.ctx.get('agentTeams').setEnabled(agent, false)
+  assert.equal(await acquireReviewAgent(f.ctx, targetId, receipt.review), agent)
+  assert.equal(f.ctx.get('permissionPresets').current(agent.session), 'danger-full-access')
+  assert.equal(f.ctx.get('agentTeams').isEnabled(agent), true)
+  assert.ok(warnings.some(message => message.includes(`sessionRuntime missing for ${targetId}`)))
+})
+
+test('sessionRuntime backfill persistence failure degrades to memory and still delivers', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  const base = { sourceSessionId: f.exec.agent.id, task: '回填失败', acceptance: '不阻断投递', repoPath: f.repository, requestId: 'backfill-failure' }
+  const setupService = f.createService()
+  await setupService.create(base, f.exec)
+  const targetId = f.delegateCalls[0].args.targetSessionId
+  await updateReviewState(f.config, state => {
+    const record = state.requests.find(row => row.requestId === 'backfill-failure')
+    delete record.sessionRuntime
+    delete record.receipt
+    record.status = 'creating'
+  })
+  f.config.fileOps = { rename: async () => { throw Object.assign(new Error('read-only fixture'), { code: 'EROFS' }) } }
+  const readOnlyService = f.createService()
+  f.ctx.get('permissionPresets').set(f.sessionMap.get(targetId).session, 'workspace-write')
+  await assert.rejects(readOnlyService.create(base, f.exec), /read-only fixture/)
+  assert.equal(f.delegateCalls.length, 2, 'delivery is not blocked by the backfill persistence failure')
+  assert.ok(f.warnings.some(message => message.includes('sessionRuntime could not be persisted')))
+  assert.equal(f.ctx.get('permissionPresets').current(f.sessionMap.get(targetId).session), 'danger-full-access')
 })

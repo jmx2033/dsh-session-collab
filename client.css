@@ -68,6 +68,9 @@
 .ty-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .ty-subtitle { margin-top: 2px; color: var(--ty-muted); font-size: 12px; }
 .ty-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.ty-statusbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ty-status-chip { display: inline-flex; align-items: center; min-height: 28px; padding: 2px 9px; border: 1px solid var(--ty-line); border-radius: 999px; color: var(--ty-muted); background: var(--ty-surface); font-size: 12px; line-height: 1.5; white-space: nowrap; }
+.ty-settings-entry { min-height: 44px; padding-inline: 16px; font-weight: 650; }
 .ty-button { display: inline-flex; justify-content: center; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: transparent; font-size: 14px !important; text-decoration: none; }
 .ty-button:hover:not(:disabled) { background: var(--ty-hover); }
 .ty-button-primary { border-color: var(--ty-jade); background: var(--ty-jade); color: var(--ty-action-ink) !important; }
@@ -381,4 +384,45 @@
   .ty-route-pool-actions { justify-content: flex-end; }
   .ty-workspace-policy-card { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "tags" "actions"; }
   .ty-workspace-policy-actions { justify-self: start; margin-left: -10px; }
+}
+
+/* 1.8.1 设置页：4 分组、摘要卡、旧字段只读与 sticky 保存条。折叠只做视觉裁剪，控件常驻可聚焦。 */
+.ty-settings-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0 0 16px; }
+.ty-summary-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-height: 44px; padding: 12px; text-align: left; color: var(--ty-ink); background: var(--ty-surface); border: 1px solid var(--ty-line); border-radius: var(--ty-radius); }
+.ty-summary-card:hover:not(:disabled) { background: var(--ty-hover); }
+.ty-summary-card strong { color: var(--ty-ink); font-size: 14px; }
+.ty-summary-line { color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
+.ty-settings-tip { margin: 0 0 12px; }
+.ty-settings-group { margin-top: 16px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); overflow: clip; }
+.ty-settings-group-head { display: flex; }
+.ty-settings-group-toggle { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 8px 12px; width: 100%; min-height: 48px; padding: 12px 16px; text-align: left; color: var(--ty-ink); background: transparent; border: 0; border-radius: var(--ty-radius); }
+.ty-settings-group-toggle:hover { background: var(--ty-hover); }
+.ty-settings-group-title { font-size: 15px; font-weight: 650; }
+.ty-settings-group-hint { flex: 1 1 200px; min-width: 0; color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
+.ty-settings-group-chevron { color: var(--ty-jade); font-size: 12px; }
+.ty-settings-group-body { padding: 4px 16px 20px; }
+.ty-settings-group-body .ty-settings-section { border: 0; margin-top: 16px; padding-top: 0; }
+.ty-settings-group-body .ty-settings-section + .ty-settings-section { border-top: 1px solid var(--ty-line); padding-top: 16px; }
+.ty-settings-group[data-expanded="false"] .ty-settings-group-body { max-height: 0; padding-top: 0; padding-bottom: 0; overflow: hidden; opacity: 0; }
+.ty-settings-group[data-expanded="false"] .ty-settings-group-body .ty-settings-section { margin-top: 0; padding-top: 0; border-top: 0; }
+.ty-session-defaults, .ty-role-overrides, .ty-legacy-runtime { margin-top: 12px; }
+.ty-settings-group h4 { margin: 0 0 8px; font-size: 14px; color: var(--ty-jade); }
+.ty-legacy-runtime { padding: 12px; border: 1px dashed var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-paper); }
+.ty-legacy-runtime input:disabled, .ty-legacy-runtime select:disabled { opacity: .75; cursor: not-allowed; }
+.ty-role-override-row { padding: 12px 0; border-top: 1px solid var(--ty-line); }
+.ty-role-override-row:first-of-type { border-top: 0; }
+.ty-role-override-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; margin-bottom: 8px; }
+.ty-role-override-head strong { font-size: 14px; }
+.ty-role-override-effective { color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
+.ty-role-override-actions { margin-top: 8px; }
+.ty-settings .ty-savebar { position: sticky; bottom: 0; z-index: 2; margin-top: 20px; padding: 12px 0; border-top: 1px solid var(--ty-line); background: var(--ty-paper); }
+.ty-unsaved { color: var(--ty-alert); font-size: 13px; }
+.ty-savebar-hint { flex: 1 1 220px; min-width: 0; color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .ty-settings-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ty-settings-group-toggle { padding: 12px; }
+  .ty-settings-group-body { padding: 4px 12px 16px; }
+}
+@media (max-width: 390px) {
+  .ty-settings-summary { grid-template-columns: 1fr; }
 }

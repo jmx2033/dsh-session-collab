@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.8.1] - 2026-12-30
+
+- **统一会话运行时 A+C**：新增 `sessionDefaults`（`permissionPreset` + `subagents`）与 `roleOverrides`（仅内置 `COLLAB_ROLE_IDS`、仅这两个字段的差异覆盖）。解析链为“会话运行时显式参数 > roleOverrides[roleId] > sessionDefaults”；`roleDefaultAccessModes` 仍只管任务默认 `read`/`write`，`roleModelRoutes` 仍是唯一模型路由入口，本版不双写、不放进 `roleOverrides`。`accessMode`/`writeScopes` 与会话运行时互不回写。
+- **一次性迁移 schemaVersion=2**：旧档首次读取/更新时按 `spawnPermissionPreset` 优先于 `reviewFullAccess` 迁移到 `sessionDefaults.permissionPreset`，`reviewSubagents` → `sessionDefaults.subagents`，`roleOverrides={}`；旧权限字段保留原值只读兼容、不再作为新会话生效来源，`saveSettings` 与 RPC `settings/update` 拒绝写旧权限字段。`loadReviewState` 只读路径迁移写盘失败时降级为内存 Map 缓存 + warn；`updateReviewState` 每次完整读盘→迁移→更新→写盘恰好一次，成功清标记，回调/写盘失败不清标记。
+- **会话运行时固化与重应用**：`review.create`、`collab.spawn`（含 spawn(review) 复用）在请求记录中持久化 `record.sessionRuntime`，缺失时回填且不改 `fingerprint`/`accessMode`/`writeScopes`；`acquireReviewAgent` 仅 `config !== undefined` 时读取状态反查固化值，`config === undefined` 绝不读盘、回退 `DEFAULT_REVIEW_SETTINGS` + warn。修改设置只影响未来新会话，已创建会话按固化值运行。
+- **设置页 4 分组**：会话与角色（新会话默认运行时、角色覆盖差异表、旧权限只读兼容卡、角色管理入口）/ 协作策略 / 审查与模型 / 历史与运行；顶部摘要卡 `data-jump` 直达并聚焦分组标题按钮，折叠组控件常驻且可聚焦；保存时先定位首个 `:invalid` 控件、自动展开所属组并聚焦/`reportValidity`，不发送 RPC；sticky 保存条与未保存提示；角色管理内的默认访问与模型路由在设置页经 `onPatch` 汇入草稿，由同一保存条提交。390px、三主题与 `focus-visible` 2px 轮廓同步。
+- **文案**：README 与插件页说明与原生 subagent 的互补边界、双定位与 Peer Chat 同级通道、`sessionDefaults + roleOverrides` 与任务授权边界、旧字段只读兼容、1.8.2 全量历史清理前瞻（dry-run/自动备份/回收站/撤销，当前不提供）及宿主/验收口径。
+- **Peer Chat role-session 兼容补丁**：`peer_chat_send/read/threads/threadDelete` 与 RPC actor 排除 `roleSessions.ensure` 创建的会话（含 retiredSessions）；role session 作为 from/to 或线程涉及均返回 `CHAT_ROLE_SESSION_FORBIDDEN`，不落盘、不 followup、不更新 readBy；roleSessions.list 不可用 fail-closed 为 `CHAT_ROLE_STATE_UNAVAILABLE`；`snapshot.chats` 对 role session 返回空摘要。
+- 验证：带宿主 env `npm test` **533/533**（0 fail/0 skip）；隔离 UI 验收 **202/202**（React 19.3.1）；0.3.0-rc.5 参考宿主 RPC 合同通过；`node --check` 通过。真实宿主旧档迁移 smoke 由人工记录。
+
 ## [1.8.0] - 2026-12-30
 
 - **Peer Chat MVP**：新增同级对话消息通道（同砚面板「对话」视图）。独立 `chats.json` 与 `chat-store.js`/`chat.js`，不写入任务账本、不占任务 seq、不产生 `task.*` 事件；1:1 线程、显式回复、同 workspace、仅 live 目标、归档目标拒绝、不自动恢复/不自动创建会话；带 hop/限流/未回复/容量上限、幂等指纹与目录锁 fencing/lease 恢复。

@@ -56,7 +56,13 @@ window.__ModuleLoader__.load({
       }
       return [theme, cycle]
     }
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {}, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const SETTINGS_GROUPS = [
+      { id: "session-runtime", title: "会话与角色", hint: "会话默认运行时、角色覆盖与旧权限只读兼容", defaultOpen: true },
+      { id: "collaboration-policy", title: "协作策略", hint: "热情度、自动协作上限与工作区覆盖", defaultOpen: true },
+      { id: "review-model", title: "审查与模型", hint: "审查预设、模型、路由池、参考根与工作区", defaultOpen: false },
+      { id: "history-runtime", title: "历史与运行", hint: "刷新、归档与历史展示", defaultOpen: false },
+    ]
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, sessionDefaults: { permissionPreset: "danger-full-access", subagents: true }, roleOverrides: {}, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {}, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -262,7 +268,7 @@ window.__ModuleLoader__.load({
       if (fallback.length) route.fallback = fallback
       return route
     }
-    function RoleManager({ api, onClose }) {
+    function RoleManager({ api, onClose, draft, onPatch }) {
       const [roles, setRoles] = useState([])
       const [loading, setLoading] = useState(true)
       const [busy, setBusy] = useState(false)
@@ -285,8 +291,8 @@ window.__ModuleLoader__.load({
         ])
         return {
           roles: value.roles || [],
-          defaults: settingsValue?.settings?.roleDefaultAccessModes || {},
-          routes: settingsValue?.settings?.roleModelRoutes || {},
+          defaults: draft?.roleDefaultAccessModes || settingsValue?.settings?.roleDefaultAccessModes || {},
+          routes: draft?.roleModelRoutes || settingsValue?.settings?.roleModelRoutes || {},
           providers: Array.isArray(settingsValue?.providers) ? settingsValue.providers : [],
         }
       }
@@ -331,15 +337,14 @@ window.__ModuleLoader__.load({
       }
       async function saveRoleDefault(roleId, mode) {
         if (busy) return
-        setBusy(true); setError('')
-        try {
-          const next = { ...roleDefaults, [roleId]: mode }
-          const value = await api.updateSettings({ roleDefaultAccessModes: next })
-          const saved = value?.settings?.roleDefaultAccessModes || next
-          setRoleDefaults(saved)
-          setRoles(old => old.map(role => role.id === roleId ? { ...role, defaultAccessMode: saved[roleId] || mode } : role))
-        } catch (err) { setError(err?.message || '角色默认访问未保存，请核对字段。') }
-        setBusy(false)
+        if (typeof onPatch !== 'function') {
+          setError('角色默认访问只能在设置页草稿中修改，请从设置页打开角色管理。')
+          return
+        }
+        const next = { ...roleDefaults, [roleId]: mode }
+        onPatch({ roleDefaultAccessModes: next })
+        setRoleDefaults(next)
+        setRoles(old => old.map(role => role.id === roleId ? { ...role, defaultAccessMode: mode } : role))
       }
       function updateRoute(key, value) { setRouteForm(old => ({ ...old, [key]: value })); setError('') }
       function editBuiltinRoute(role) {
@@ -350,22 +355,23 @@ window.__ModuleLoader__.load({
       async function saveBuiltinRoute(event) {
         event.preventDefault()
         if (busy || !editingRouteId) return
-        setBusy(true); setError('')
+        if (typeof onPatch !== 'function') {
+          setError('内置角色模型路由只能在设置页草稿中修改，请从设置页打开角色管理。')
+          return
+        }
+        const next = { ...roleRoutes }
         try {
           const route = routeFromForm(routeForm)
-          const next = { ...roleRoutes }
           if (Object.keys(route).length) next[editingRouteId] = route
           else delete next[editingRouteId]
-          const value = await api.updateSettings({ roleModelRoutes: next })
-          const saved = value?.settings?.roleModelRoutes || next
-          setRoleRoutes(saved); setEditingRouteId(''); setRouteForm(emptyRouteForm())
-        } catch (err) { setError(err?.message || '内置角色模型路由未保存，请核对字段。') }
-        setBusy(false)
+        } catch (err) { setError(err?.message || '内置角色模型路由未保存，请核对字段。'); return }
+        onPatch({ roleModelRoutes: next })
+        setRoleRoutes(next); setEditingRouteId(''); setRouteForm(emptyRoleForm()); setError('')
       }
       const customRoles = roles.filter(role => role.custom || /^custom\./.test(role.id))
       return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-collab-roles-title' },
         h('h3', { id: 'ty-collab-roles-title' }, editingId ? '编辑自定义角色' : '协作角色管理'),
-        h('p', null, '内置角色的默认访问模式可调，内置模型路由也可按角色配置，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。'),
+        h('p', null, '内置角色的默认访问模式可调，内置模型路由也可按角色配置，其余内置字段只读；自定义角色只作数据配置，不执行脚本，也不能提升宿主权限或绕过任务显式 writeScopes。', typeof onPatch === 'function' ? ' 默认访问与模型路由修改会写入设置草稿，点击「保存设置」后统一生效。' : ''),
         h('div', { className: 'ty-form' },
           error && h('p', { className: 'ty-form-error', role: 'alert' }, error, !loading && h(Button, { disabled: busy, onClick: loadRoles }, '重试读取角色')),
           loading ? h('p', { className: 'ty-note' }, '正在读取角色列表…') : h('dl', { className: 'ty-facts ty-role-list' },
@@ -472,6 +478,16 @@ window.__ModuleLoader__.load({
       if (normalized.workspacePolicies && typeof normalized.workspacePolicies === 'object' && !Array.isArray(normalized.workspacePolicies)) {
         normalized.workspacePolicies = { ...normalized.workspacePolicies }
       }
+      const rawSessionDefaults = normalized.sessionDefaults
+      const sessionDefaults = rawSessionDefaults && typeof rawSessionDefaults === 'object' && !Array.isArray(rawSessionDefaults) ? rawSessionDefaults : {}
+      normalized.sessionDefaults = {
+        permissionPreset: sessionDefaults.permissionPreset ?? DEFAULTS.sessionDefaults.permissionPreset,
+        subagents: typeof sessionDefaults.subagents === 'boolean' ? sessionDefaults.subagents : DEFAULTS.sessionDefaults.subagents,
+      }
+      const rawOverrides = normalized.roleOverrides
+      normalized.roleOverrides = rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)
+        ? Object.fromEntries(Object.entries(rawOverrides).map(([roleId, override]) => [roleId, override && typeof override === 'object' && !Array.isArray(override) ? { ...override } : override]))
+        : {}
       return normalized
     }
     function routePoolPatch(value) {
@@ -548,6 +564,13 @@ window.__ModuleLoader__.load({
       return { ...global, ...(override || {}), workspaceId: workspaceId || undefined, policySource: override ? 'workspace' : 'global' }
     }
     function settingsPatch(draft) {
+      if (draft?.sessionDefaults !== undefined) {
+        if (!draft.sessionDefaults || typeof draft.sessionDefaults !== 'object' || Array.isArray(draft.sessionDefaults)) throw new Error('会话默认运行时配置无效。')
+        for (const key of Object.keys(draft.sessionDefaults)) if (!['permissionPreset', 'subagents'].includes(key)) throw new Error(`会话默认运行时包含未知字段：${key}`)
+        if (draft.sessionDefaults.permissionPreset !== undefined && !['danger-full-access', 'workspace-write'].includes(draft.sessionDefaults.permissionPreset)) throw new Error('请选择会话默认权限预设。')
+        if (draft.sessionDefaults.subagents !== undefined && typeof draft.sessionDefaults.subagents !== 'boolean') throw new Error('会话默认子代理开关须为布尔值。')
+      }
+      if (draft?.roleOverrides !== undefined && (!draft.roleOverrides || typeof draft.roleOverrides !== 'object' || Array.isArray(draft.roleOverrides))) throw new Error('角色覆盖配置无效。')
       const settings = normalizeSettings(draft)
       const archiveConcurrencyValue = settings.archiveConcurrency
       const archiveConcurrency = Number(archiveConcurrencyValue)
@@ -558,7 +581,7 @@ window.__ModuleLoader__.load({
       if (!defaultWorkspace) throw new Error('请填写默认审查工作区。')
       if (!['relationships', 'tasks'].includes(settings.defaultView)) throw new Error('请选择有效的默认视角。')
       const booleans = {}
-      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents']) {
+      for (const key of ['showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions']) {
         if (typeof settings[key] !== 'boolean') throw new Error('显示和归档开关须为布尔值。')
         booleans[key] = settings[key]
       }
@@ -575,7 +598,26 @@ window.__ModuleLoader__.load({
       const maxAutoCollabRaw = settings.maxAutoCollabPerTask
       const maxAutoCollabPerTask = Number(maxAutoCollabRaw)
       if (maxAutoCollabRaw === null || maxAutoCollabRaw === undefined || (typeof maxAutoCollabRaw === 'string' && !maxAutoCollabRaw.trim()) || !Number.isSafeInteger(maxAutoCollabPerTask) || maxAutoCollabPerTask < 0) throw new Error('每任务自动协作上限须为非负安全整数，0 表示不限制。')
-      if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) throw new Error('请选择同砚发起对话默认权限。')
+      const rawSessionDefaults = settings.sessionDefaults
+      if (!['danger-full-access', 'workspace-write'].includes(rawSessionDefaults.permissionPreset)) throw new Error('请选择会话默认权限预设。')
+      if (typeof rawSessionDefaults.subagents !== 'boolean') throw new Error('会话默认子代理开关须为布尔值。')
+      const sessionDefaults = { permissionPreset: rawSessionDefaults.permissionPreset, subagents: rawSessionDefaults.subagents }
+      const roleOverrides = {}
+      for (const [roleId, raw] of Object.entries(settings.roleOverrides)) {
+        if (!COLLAB_ROLE_OPTIONS.some(row => row.id === roleId)) throw new Error(`未知内置角色：${roleId}`)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`角色 ${roleId} 的覆盖配置无效。`)
+        for (const key of Object.keys(raw)) if (!['permissionPreset', 'subagents'].includes(key)) throw new Error(`角色 ${roleId} 的覆盖包含未知字段：${key}`)
+        const override = {}
+        if (raw.permissionPreset !== undefined) {
+          if (!['danger-full-access', 'workspace-write'].includes(raw.permissionPreset)) throw new Error(`角色 ${roleId} 的权限预设无效。`)
+          override.permissionPreset = raw.permissionPreset
+        }
+        if (raw.subagents !== undefined) {
+          if (typeof raw.subagents !== 'boolean') throw new Error(`角色 ${roleId} 的子代理开关须为布尔值。`)
+          override.subagents = raw.subagents
+        }
+        if (Object.keys(override).length) roleOverrides[roleId] = override
+      }
       const rawDefaults = settings.roleDefaultAccessModes ?? {}
       if (!rawDefaults || typeof rawDefaults !== 'object' || Array.isArray(rawDefaults)) throw new Error('角色默认访问配置无效。')
       const roleDefaultAccessModes = {}
@@ -584,10 +626,18 @@ window.__ModuleLoader__.load({
         if (mode !== 'read' && mode !== 'write') throw new Error(`角色 ${roleId} 的默认访问须为 read 或 write。`)
         roleDefaultAccessModes[roleId] = mode
       }
+      const rawRoutes = settings.roleModelRoutes ?? {}
+      if (!rawRoutes || typeof rawRoutes !== 'object' || Array.isArray(rawRoutes)) throw new Error('内置角色模型路由配置无效。')
+      const roleModelRoutes = {}
+      for (const [roleId, route] of Object.entries(rawRoutes)) {
+        if (!COLLAB_ROLE_OPTIONS.some(row => row.id === roleId)) throw new Error(`未知内置角色的模型路由：${roleId}`)
+        if (!route || typeof route !== 'object' || Array.isArray(route)) throw new Error(`角色 ${roleId} 的模型路由配置无效。`)
+        roleModelRoutes[roleId] = { ...route }
+      }
       const routePool = routePoolPatch(settings.routePool)
       const readOnlyReferenceRoots = readOnlyReferenceRootsPatch(settings.readOnlyReferenceRoots)
       const workspacePolicies = workspacePoliciesPatch(settings.workspacePolicies)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, workspacePolicies, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), spawnPermissionPreset: settings.spawnPermissionPreset, roleDefaultAccessModes, defaultView: settings.defaultView, ...booleans, ...numbers }
+      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, workspacePolicies, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), sessionDefaults, roleOverrides, roleDefaultAccessModes, roleModelRoutes, defaultView: settings.defaultView, ...booleans, ...numbers }
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -1361,8 +1411,8 @@ window.__ModuleLoader__.load({
             h('label', null, '协作任务', h('textarea', { id: 'ty-collab-task', required: true, maxLength: 24000, value: form.task, disabled: busy || locked, onChange: event => update('task', event.target.value), placeholder: '说明需要审查、实现或调研的范围与关注点' })),
             h('label', null, '验收标准', h('textarea', { id: 'ty-collab-acceptance', required: true, maxLength: 24000, value: form.acceptance, disabled: busy || locked, onChange: event => update('acceptance', event.target.value), placeholder: '例如：指出可复现问题并附文件位置、验证命令，或说明完成的改动与实测结果' })),
             h('label', null, '访问模式', h('select', { id: 'ty-collab-access', value: form.accessMode, disabled: busy || locked, onChange: event => update('accessMode', event.target.value) }, h('option', { value: 'read' }, '只读（read）'), h('option', { value: 'write' }, '可写（write，需显式仓库与写入范围）'))),
-            h('p', { className: 'ty-note' }, explicitOverride ? `已偏离角色默认权限（默认 ${roleOption.defaultAccessMode}）；显式任务权限优先，但 write 仍须合法 repoPath/writeScopes，不继承 reviewFullAccess。` : `角色只提供默认值，任务显式权限决定最终授权。`),
-            write && h('p', { className: 'ty-form-error' }, form.collabRoleId === 'review' ? '显式 write 的 review 会偏离独立审查性；仍按 writeScopes 授权且不继承 reviewFullAccess。' : form.collabRoleId === 'research' ? '显式 write 的 research 会偏离只读调研；仍按 writeScopes 授权。' : form.collabRoleId === 'verify' ? '显式 write 的 verify 可修改授权范围内的必要测试/文件；仍按 writeScopes 授权且不自动 commit/push。' : ''),
+            h('p', { className: 'ty-note' }, explicitOverride ? `已偏离角色默认权限（默认 ${roleOption.defaultAccessMode}）；显式任务权限优先，但 write 仍须合法 repoPath/writeScopes，不继承会话运行时权限预设。` : `角色只提供默认值，任务显式权限决定最终授权。`),
+            write && h('p', { className: 'ty-form-error' }, form.collabRoleId === 'review' ? '显式 write 的 review 会偏离独立审查性；仍按 writeScopes 授权且不继承会话运行时权限预设。' : form.collabRoleId === 'research' ? '显式 write 的 research 会偏离只读调研；仍按 writeScopes 授权。' : form.collabRoleId === 'verify' ? '显式 write 的 verify 可修改授权范围内的必要测试/文件；仍按 writeScopes 授权且不自动 commit/push。' : ''),
             !write && form.collabRoleId === 'docs' && h('p', { className: 'ty-form-error' }, '显式 read 的 docs 会偏离默认写文档；仍按只读执行。'),
             h('label', null, write ? '任务仓库（write 必填，绝对路径）' : '任务仓库（可选，绝对路径）', h('input', { id: 'ty-collab-repo', value: form.repoPath, disabled: busy || locked, onChange: event => update('repoPath', event.target.value), placeholder: write ? '例如 D:\\repo' : '留空时按被协作会话的工作目录解析' })),
             write && h('label', null, '写入范围（每行或逗号一个，相对于 repoPath）', h('textarea', { id: 'ty-collab-scopes', value: form.writeScopes, disabled: busy || locked, onChange: event => update('writeScopes', event.target.value), placeholder: '例如：src\n docs' })),
@@ -1567,7 +1617,6 @@ window.__ModuleLoader__.load({
       const [createSeed, setCreateSeed] = useState(null)
       const [editingSettings, setEditingSettings] = useState(false)
       const [creatingCollab, setCreatingCollab] = useState(false)
-      const [managingRoles, setManagingRoles] = useState(false)
       const [cleanupBusy, setCleanupBusy] = useState(false)
       const [cleanupPreview, setCleanupPreview] = useState(null)
       const [pane, setPane] = useState('collab')
@@ -1598,7 +1647,6 @@ window.__ModuleLoader__.load({
       const select = id => { setSelected(id); setMobileSelected(true); setNotice(null) }
       const closeCreate = useCallback(() => { setCreating(false); setCreateSeed(null) }, [])
       const closeCollab = useCallback(() => setCreatingCollab(false), [])
-      const closeRoles = useCallback(() => setManagingRoles(false), [])
       const closeAction = useCallback(() => setAction(null), [])
       useEffect(() => { setSavedSettings(null) }, [data?.settings])
       function reset(patch = {}) { setFilters({ ...emptyFilters, ...patch }); setSelected(null); setMobileSelected(false); setNotice(null) }
@@ -1652,8 +1700,12 @@ window.__ModuleLoader__.load({
       if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
       return h(Shell, null,
         h(Header, { subtitle: observedSessionId ? '当前观察 · ' + sessionName(sessions, observedSessionId) : '跨会话协作' },
-          h(Button, { icon: 'settings', onClick: () => setManagingRoles(true) }, '角色管理'),
-          h(Button, { icon: 'settings', onClick: () => setEditingSettings(true) }, '协作设置'),
+          h('div', { className: 'ty-statusbar', 'aria-label': '当前会话运行时摘要' },
+            h('span', { className: 'ty-status-chip' }, '权限 ' + (settings.sessionDefaults.permissionPreset === 'workspace-write' ? '工作区写入' : '完全权限')),
+            h('span', { className: 'ty-status-chip' }, '子代理 ' + (settings.sessionDefaults.subagents ? '启用' : '关闭')),
+            h('span', { className: 'ty-status-chip' }, '角色覆盖 ' + Object.keys(settings.roleOverrides || {}).length),
+            h('span', { className: 'ty-status-chip' }, '热情度 ' + settings.collabProactivity)),
+          h(Button, { icon: 'settings', className: 'ty-button-primary ty-settings-entry', 'data-open-settings': 'true', onClick: () => setEditingSettings(true) }, '设置'),
           h(Button, { icon: 'refresh', onClick: () => { setNotice(null); refresh() }, disabled: loading, 'aria-label': '刷新协作关系' }, '刷新'),
           h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreating(false); setCreateSeed(null); setCreatingCollab(true) } }, '发起协作'),
           h(Button, { icon: 'plus', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreatingCollab(false); setCreating(true) } }, '发起审查')),
@@ -1678,7 +1730,6 @@ window.__ModuleLoader__.load({
             } : undefined })),
         creating && h(CreateReview, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCreate, onCreated: received }),
         creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCollab, onCreated: received }),
-        managingRoles && h(RoleManager, { api, onClose: closeRoles }),
         action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
     }
     function SettingsView({ api, sessionId, onBack, onSaved }) {
@@ -1692,6 +1743,10 @@ window.__ModuleLoader__.load({
       const [catalog, setCatalog] = useState({ workspaces: [], sessions: [] })
       const [workspacePolicyEditor, setWorkspacePolicyEditor] = useState(null)
       const [routePoolSelection, setRoutePoolSelection] = useState({ provider: '', model: '' })
+      const [expandedGroups, setExpandedGroups] = useState(() => Object.fromEntries(SETTINGS_GROUPS.map(group => [group.id, Boolean(group.defaultOpen)])))
+      const [managingRoles, setManagingRoles] = useState(false)
+      const [dirty, setDirty] = useState(false)
+      const formRef = useRef(null)
       useEffect(() => {
         let alive = true
         setError('')
@@ -1710,7 +1765,32 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
         return () => { alive = false }
       }, [api, revision])
-      function update(key, value) { setDraft(old => ({ ...old, [key]: value, ...(key === 'reviewProvider' ? { reviewModel: '' } : {}) })); setSaved(false); setError('') }
+      function update(key, value) { setDraft(old => ({ ...old, [key]: value, ...(key === 'reviewProvider' ? { reviewModel: '' } : {}) })); setSaved(false); setDirty(true); setError('') }
+      function toggleGroup(id) { setExpandedGroups(old => ({ ...old, [id]: !old?.[id] })) }
+      function jumpToGroup(id) {
+        setExpandedGroups(old => ({ ...old, [id]: true }))
+        const focusToggle = () => {
+          if (typeof document === 'undefined') return
+          const toggle = document.querySelector(`[data-group-toggle="${id}"]`)
+          toggle?.scrollIntoView?.({ block: 'start' })
+          toggle?.focus?.()
+        }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusToggle)
+        else setTimeout(focusToggle, 0)
+      }
+      function setSessionDefault(key, value) {
+        update('sessionDefaults', { ...(draft.sessionDefaults || DEFAULTS.sessionDefaults), [key]: value })
+      }
+      function setRoleOverride(roleId, key, rawValue) {
+        const current = { ...(draft.roleOverrides?.[roleId] || {}) }
+        if (rawValue === '' || rawValue === undefined) delete current[key]
+        else if (key === 'subagents') current.subagents = rawValue === 'true'
+        else current.permissionPreset = rawValue
+        const next = { ...(draft.roleOverrides || {}) }
+        if (Object.keys(current).length) next[roleId] = current
+        else delete next[roleId]
+        update('roleOverrides', next)
+      }
       function beginWorkspacePolicyEdit(workspaceId = '') {
         const policy = draft?.workspacePolicies?.[workspaceId] || {}
         setWorkspacePolicyEditor({
@@ -1745,13 +1825,24 @@ window.__ModuleLoader__.load({
       async function save(event) {
         event.preventDefault()
         if (busy) return
+        // noValidate lets submit reach us even while a collapsed group holds an invalid control, so we can reveal it first.
+        const form = event?.currentTarget || formRef.current
+        const invalid = form && typeof form.querySelector === 'function' ? form.querySelector(':invalid') : null
+        if (invalid) {
+          const groupId = invalid.closest?.('[data-group]')?.getAttribute('data-group')
+          if (groupId) setExpandedGroups(old => ({ ...old, [groupId]: true }))
+          setSaved(false); setDirty(true)
+          setError('有必填或无效的设置项，已展开并定位到第一个需要修改的控件。')
+          try { invalid.focus?.(); invalid.reportValidity?.() } catch {}
+          return
+        }
         try {
           const patch = settingsPatch(draft)
           setBusy(true); setError(''); setSaved(false)
           const value = await api.updateSettings(patch)
           const next = normalizeSettings(value)
           next.version = value.version || draft?.version || ''
-          setDraft(next); syncArchiveCollabVisibility(next.hideArchivedCollabSessions !== false); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); onSaved?.(value)
+          setDraft(next); syncArchiveCollabVisibility(next.hideArchivedCollabSessions !== false); setProviders(value.providers); setPresets(Array.isArray(value.presets) ? value.presets : []); setSaved(true); setDirty(false); onSaved?.(value)
         } catch (err) { setError(err?.message || '设置未保存，请重试。') }
         finally { setBusy(false) }
       }
@@ -1795,9 +1886,129 @@ window.__ModuleLoader__.load({
       const currentWorkspacePolicy = draft ? resolveWorkspacePolicy(draft, currentSession, workspaces) : undefined
       const currentWorkspace = workspaces.find(row => row.id === currentWorkspacePolicy?.workspaceId)
       const workspacePolicyRows = draft ? Object.entries(draft.workspacePolicies || {}) : []
+      const sessionDefaultsValue = draft?.sessionDefaults || DEFAULTS.sessionDefaults
+      const roleOverrideCount = draft ? Object.keys(draft.roleOverrides || {}).length : 0
+      const summaryCards = draft ? [
+        { id: 'session-runtime', title: '会话运行时', lines: [`默认权限：${sessionDefaultsValue.permissionPreset}`, `默认子代理：${sessionDefaultsValue.subagents ? '启用' : '关闭'}`, `角色覆盖：${roleOverrideCount} 个`] },
+        { id: 'collaboration-policy', title: '协作策略', lines: [`工作区策略：${Object.keys(draft.workspacePolicies || {}).length} 条`, `当前工作区来源：${currentWorkspacePolicy?.policySource === 'workspace' ? '本工作区覆盖' : '全局设置'}`, `热情度：${draft.collabProactivity || 'normal'}`] },
+        { id: 'review-model', title: '审查与模型', lines: [`审查预设：${draft.reviewPreset}`, `主模型：${draft.reviewProvider ? `${draft.reviewProvider}/${draft.reviewModel || '未指定'}` : '未指定（使用路由池）'}`] },
+        { id: 'history-runtime', title: '历史与运行', lines: [`刷新间隔：${Number(draft.pollIntervalMs) / 1000} 秒`, `历史保留：${Number(draft.historyRetentionDays) > 0 ? `${draft.historyRetentionDays} 天` : '永久展示'}`] },
+      ] : []
+      function renderGroup(id, children) {
+        const group = SETTINGS_GROUPS.find(row => row.id === id)
+        const expanded = Boolean(expandedGroups?.[id])
+        return h('section', { className: 'ty-settings-group', 'data-group': id, id: `ty-group-${id}`, 'data-expanded': expanded ? 'true' : 'false' },
+          h('div', { className: 'ty-settings-group-head' },
+            h('button', { type: 'button', className: 'ty-settings-group-toggle', 'data-group-toggle': id, 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': `ty-group-${id}`, onClick: () => toggleGroup(id) },
+              h('span', { className: 'ty-settings-group-title' }, group.title),
+              h('span', { className: 'ty-settings-group-hint' }, group.hint),
+              h('span', { className: 'ty-settings-group-chevron', 'aria-hidden': true }, expanded ? '收起' : '展开'))),
+          h('div', { className: 'ty-settings-group-body', 'data-group-body': id }, children))
+      }
+      const legacyRuntime = h('div', { className: 'ty-legacy-runtime', 'data-legacy-permissions': true },
+        h('h4', null, '旧权限字段（只读兼容）'),
+        h('p', { className: 'ty-note' }, '1.8.0 及更早版本的权限字段已迁移到新会话默认运行时；这里只读展示，不再作为新会话的生效来源，保存时不会写回。'),
+        h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewFullAccess', checked: draft?.reviewFullAccess === true, disabled: true, readOnly: true }), '审查会话使用完全权限（旧字段，只读）'),
+        h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewSubagents', checked: draft?.reviewSubagents !== false, disabled: true, readOnly: true }), '审查会话启用子代理（旧字段，只读）'),
+        h('label', null, '同砚发起会话默认权限（旧字段，只读）', h('select', { name: 'spawnPermissionPreset', value: draft?.spawnPermissionPreset || 'danger-full-access', disabled: true, 'aria-label': '旧同砚发起会话默认权限（只读）' },
+          h('option', { value: 'danger-full-access' }, '完全权限（danger-full-access）'),
+          h('option', { value: 'workspace-write' }, '工作区写入（workspace-write）'))))
+      const roleOverrideRows = COLLAB_ROLE_OPTIONS.map(role => {
+        const override = draft?.roleOverrides?.[role.id] || {}
+        const effectivePreset = override.permissionPreset || sessionDefaultsValue.permissionPreset
+        const effectiveSubagents = override.subagents === undefined ? sessionDefaultsValue.subagents : override.subagents
+        return h('div', { key: role.id, className: 'ty-role-override-row', 'data-role-override': role.id },
+          h('div', { className: 'ty-role-override-head' },
+            h('strong', null, `${role.label}（${role.id}）`),
+            h('span', { className: 'ty-role-override-effective' }, `生效：${effectivePreset} · 子代理${effectiveSubagents ? '启用' : '关闭'}`)),
+          h('div', { className: 'ty-form-row' },
+            h('label', null, '权限预设', h('select', { name: `roleOverridePermission:${role.id}`, value: override.permissionPreset ?? '', disabled: busy, onChange: event => setRoleOverride(role.id, 'permissionPreset', event.target.value) },
+              h('option', { value: '' }, `继承全局（${sessionDefaultsValue.permissionPreset}）`),
+              h('option', { value: 'danger-full-access' }, '覆盖：完全权限'),
+              h('option', { value: 'workspace-write' }, '覆盖：工作区写入'))),
+            h('label', null, '子代理', h('select', { name: `roleOverrideSubagents:${role.id}`, value: override.subagents === undefined ? '' : String(override.subagents), disabled: busy, onChange: event => setRoleOverride(role.id, 'subagents', event.target.value) },
+              h('option', { value: '' }, `继承全局（${sessionDefaultsValue.subagents ? '启用' : '关闭'}）`),
+              h('option', { value: 'true' }, '覆盖：启用'),
+              h('option', { value: 'false' }, '覆盖：关闭')))))
+      })
+      const sessionRuntimeSections = [
+        h('div', { className: 'ty-session-defaults', 'data-session-defaults': true },
+          h('h4', null, '新会话默认运行时'),
+          h('p', { className: 'ty-note' }, '只影响未来新建的独立会话：权限预设与子代理开关。修改设置不会改变已创建会话（按创建时固化的运行时运行），也不会改动任务授权 accessMode/writeScopes。'),
+          h('div', { className: 'ty-form-row' },
+            h('label', null, '默认权限预设', h('select', { name: 'sessionDefaultPermissionPreset', value: sessionDefaultsValue.permissionPreset, disabled: busy, onChange: event => setSessionDefault('permissionPreset', event.target.value) },
+              h('option', { value: 'danger-full-access' }, '完全权限（danger-full-access，无需审批）'),
+              h('option', { value: 'workspace-write' }, '工作区写入（workspace-write）'))),
+            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'sessionDefaultSubagents', checked: sessionDefaultsValue.subagents !== false, disabled: busy, onChange: event => setSessionDefault('subagents', event.target.checked) }), '新会话默认启用子代理'))),
+        h('div', { className: 'ty-role-overrides', 'data-role-overrides': true },
+          h('h4', null, '角色覆盖（只写差异）'),
+          h('p', { className: 'ty-note' }, '仅内置角色（审查/开发/调研/验证/文档）；每行只覆盖权限预设与子代理，留空即继承新会话默认值。任务默认读写授权仍由角色管理里的 roleDefaultAccessModes 单独管理；模型路由仍由 roleModelRoutes 管理。'),
+          roleOverrideRows,
+          h('div', { className: 'ty-role-override-actions' }, h(Button, { disabled: busy, onClick: () => setManagingRoles(true) }, '打开角色管理（任务默认授权与模型路由）'))),
+        legacyRuntime,
+      ]
       return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, !draft && h(Button, { onClick: () => setRevision(value => value + 1) }, '重试')),
-        !draft ? !error && h(Empty, { title: '正在读取设置', text: '连接同砚服务。', loading: true }) : h('div', { className: 'ty-settings-body' }, h('form', { className: 'ty-form', onSubmit: save },
+        !draft ? !error && h(Empty, { title: '正在读取设置', text: '连接同砚服务。', loading: true }) : h('div', { className: 'ty-settings-body' },
+          h('nav', { className: 'ty-settings-summary', 'aria-label': '设置分组摘要' },
+            summaryCards.map(card => h('button', { key: card.id, type: 'button', className: 'ty-summary-card', 'data-jump': card.id, disabled: busy, onClick: () => jumpToGroup(card.id) },
+              h('strong', null, card.title),
+              card.lines.map(line => h('span', { key: line, className: 'ty-summary-line' }, line))))),
+          h('p', { className: 'ty-note ty-settings-tip' }, '顶部摘要卡可直达对应分组；4 个分组依次是会话与角色、协作策略、审查与模型、历史与运行。旧权限字段只读保留、不再生效。'),
+          h('form', { className: 'ty-form', ref: formRef, noValidate: true, onSubmit: save },
+            renderGroup('session-runtime', sessionRuntimeSections),
+            renderGroup('collaboration-policy', [
+          h('section', { className: 'ty-settings-section' }, h('h3', null, '协作热情度'),
+            h('label', null, '主动使用同砚的程度',
+              h('select', { name: 'collabProactivity', value: draft.collabProactivity || 'normal', disabled: busy, onChange: event => update('collabProactivity', event.target.value) },
+                h('option', { value: 'manual' }, '最低：只在主人明确要求时使用'),
+                h('option', { value: 'low' }, '低：按需（明确要求或高风险阻塞才建议复核）'),
+                h('option', { value: 'normal' }, '中：平衡（默认，非平凡改动自测后主动复核）'),
+                h('option', { value: 'high' }, '高：积极（复杂任务先调研/验证，改动默认复核，次数按上限设置）'))),
+            h('label', null, '每任务自动协作上限（0 = 不限制）',
+              h('input', { type: 'number', min: 0, step: 1, name: 'maxAutoCollabPerTask', value: draft.maxAutoCollabPerTask ?? 0, disabled: busy, onChange: event => update('maxAutoCollabPerTask', event.target.value) })),
+             h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
+          h('section', { className: 'ty-settings-section', 'data-workspace-policies': true }, h('h3', null, '按工作区覆盖策略'),
+            sessionId && currentWorkspacePolicy && h('div', { className: 'ty-current-workspace-policy', 'data-current-workspace-policy': true },
+              h('div', { className: 'ty-current-policy-head' },
+                h('span', { className: 'ty-current-policy-label' }, '当前生效策略'),
+                h('strong', null, currentWorkspacePolicy.policySource === 'workspace' ? '本工作区覆盖' : '全局设置')),
+              h('span', { className: 'ty-current-policy-workspace' }, currentWorkspace ? workspaceLabel(currentWorkspace) : '未识别到当前对话的工作区'),
+              h('div', { className: 'ty-policy-tags' },
+                h('span', { className: 'ty-policy-chip' }, currentWorkspacePolicy.enabled === false ? '静默' : '启用'),
+                h('span', { className: 'ty-policy-chip' }, `热情度：${currentWorkspacePolicy.proactivity}`),
+                h('span', { className: 'ty-policy-chip' }, `自动协作上限：${currentWorkspacePolicy.maxAutoCollabPerTask === 0 ? '不限制' : currentWorkspacePolicy.maxAutoCollabPerTask}`))),
+            !sessionId && h('p', { className: 'ty-note' }, '当前从全局设置打开，没有绑定对话；请在下方按工作区名称选择要覆盖的工作区。'),
+            h('p', { className: 'ty-note' }, '字段留空或选择继承时沿用全局设置；未知工作区不会匹配其他工作区的覆盖策略。'),
+            workspacePolicyRows.length > 0 && h('div', { className: 'ty-workspace-policy-list' }, workspacePolicyRows.map(([workspaceId, policy]) => {
+              const workspace = workspaces.find(item => item.id === workspaceId)
+              return h('article', { key: workspaceId, className: 'ty-workspace-policy-card', 'data-workspace-policy': workspaceId },
+                h('div', { className: 'ty-workspace-policy-main' },
+                  h('strong', { className: 'ty-workspace-policy-title' }, workspace ? (workspace.title || (workspace.kind === 'unassigned' ? '未分配工作区' : '未命名工作区')) : '当前目录不可用'),
+                  h('span', { className: 'ty-workspace-policy-path' }, workspace ? (workspace.path || (workspace.kind === 'unassigned' ? '未登记' : '路径未记录')) : '已保存策略仍可编辑或删除')),
+                h('div', { className: 'ty-policy-tags' },
+                  h('span', { className: 'ty-policy-chip' }, policy.enabled === undefined ? '继承启用' : policy.enabled ? '启用' : '静默'),
+                  h('span', { className: 'ty-policy-chip' }, policy.proactivity ? `热情度：${policy.proactivity}` : '继承热情度'),
+                  h('span', { className: 'ty-policy-chip' }, policy.maxAutoCollabPerTask === undefined ? '继承上限' : policy.maxAutoCollabPerTask === 0 ? '不限制' : `上限 ${policy.maxAutoCollabPerTask}`)),
+                h('div', { className: 'ty-workspace-policy-actions' },
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet', disabled: busy, onClick: () => beginWorkspacePolicyEdit(workspaceId) }, '编辑'),
+                  h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-button-danger', disabled: busy, onClick: () => removeWorkspacePolicy(workspaceId) }, '删除')))
+            })),
+            !workspacePolicyEditor && h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-policy-add', disabled: busy, onClick: () => beginWorkspacePolicyEdit(currentWorkspacePolicy?.workspaceId || '') }, '新增工作区策略'),
+            workspacePolicyEditor && h('fieldset', { className: 'ty-policy-editor', 'data-workspace-policy-editor': true },
+              h('legend', null, workspacePolicyEditor.workspaceId ? '编辑工作区策略' : '新增工作区策略'),
+              h('label', null, '工作区', h('select', { name: 'workspacePolicyWorkspaceId', value: workspacePolicyEditor.workspaceId, disabled: busy || Boolean(draft.workspacePolicies?.[workspacePolicyEditor.workspaceId]), onChange: event => setWorkspacePolicyEditor(old => ({ ...old, workspaceId: event.target.value })) },
+                h('option', { value: '' }, '选择工作区…'),
+                workspaces.map(row => h('option', { key: row.id, value: row.id }, workspaceLabel(row))),
+                workspacePolicyEditor.workspaceId && !workspaces.some(row => row.id === workspacePolicyEditor.workspaceId) && h('option', { value: workspacePolicyEditor.workspaceId }, '未在当前工作区目录中的工作区'))),
+              h('label', null, '启用覆盖', h('select', { name: 'workspacePolicyEnabled', value: workspacePolicyEditor.enabled, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, enabled: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'true' }, '启用'), h('option', { value: 'false' }, '静默'))),
+              h('label', null, '热情度覆盖', h('select', { name: 'workspacePolicyProactivity', value: workspacePolicyEditor.proactivity, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, proactivity: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'manual' }, 'manual'), h('option', { value: 'low' }, 'low'), h('option', { value: 'normal' }, 'normal'), h('option', { value: 'high' }, 'high'))),
+              h('label', null, '自动协作上限覆盖（留空继承）', h('input', { type: 'number', min: 0, step: 1, name: 'workspacePolicyMaxAutoCollabPerTask', value: workspacePolicyEditor.maxAutoCollabPerTask, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, maxAutoCollabPerTask: event.target.value })) })),
+              h('div', { className: 'ty-policy-editor-actions' },
+                h('button', { type: 'button', disabled: busy, onClick: commitWorkspacePolicy }, '保存工作区策略'),
+                h('button', { type: 'button', disabled: busy, onClick: () => setWorkspacePolicyEditor(null) }, '取消')))),
+            ]),
+            renderGroup('review-model', [
           h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话'),
             h('label', null, '审查预设', h('select', { name: 'reviewPreset', value: draft.reviewPreset, disabled: busy, onChange: event => update('reviewPreset', event.target.value) },
               presets.length === 0 && h('option', { value: draft.reviewPreset }, draft.reviewPreset),
@@ -1854,69 +2065,14 @@ window.__ModuleLoader__.load({
               }),
               h('small', null, '读取/搜索工具可访问仓库与此处目录（排除 .git 和盘符根）；写入仍仅允许仓库内且受 writeScopes 约束，参考根永远不获得写权限。'))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '审查工作区'),
-            h('label', null, '默认工作区', h('input', { required: true, value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
+            h('label', null, '默认工作区', h('input', { required: true, name: 'defaultWorkspace', value: draft.defaultWorkspace, disabled: busy, onChange: event => update('defaultWorkspace', event.target.value), placeholder: 'D:\\code_review' }), h('small', null, '独立审查会话默认使用的工作目录。')),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.smartWorkspace, disabled: busy, onChange: event => update('smartWorkspace', event.target.checked) }), '智能选择工作区'), h('p', { className: 'ty-note' }, '开启时优先复用宿主识别到的合适工作区；无法匹配时使用默认工作区。')),
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '审查会话权限'),
-            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewFullAccess', checked: draft.reviewFullAccess, disabled: busy, onChange: event => update('reviewFullAccess', event.target.checked) }), '审查会话使用完全权限'),
-            h('p', { className: 'ty-note' }, '开启后新建或再次获取的审查会话使用 danger-full-access（完全文件访问、无需审批）；关闭则使用 workspace-write。'),
-            h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', name: 'reviewSubagents', checked: draft.reviewSubagents, disabled: busy, onChange: event => update('reviewSubagents', event.target.checked) }), '审查会话启用子代理'),
-            h('p', { className: 'ty-note' }, '开启后自动打开 DSH 的“启用智能体团队协作”，审查者可使用子代理协助；关闭时审查会话不启用团队协作。')),
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '同砚发起会话默认权限'),
-            h('label', null, '新建协作/角色会话权限', h('select', { name: 'spawnPermissionPreset', value: draft.spawnPermissionPreset, disabled: busy, onChange: event => update('spawnPermissionPreset', event.target.value) }, h('option', { value: 'danger-full-access' }, '完全权限（danger-full-access，无需审批）'), h('option', { value: 'workspace-write' }, '工作区写入（workspace-write）'))),
-            h('p', { className: 'ty-note' }, '默认完全权限，避免每个新会话逐次手动审批；任务最终读写范围仍由同砚写入守卫与 accessMode/writeScopes 执行。可在“角色管理”里分别调整每个内置角色的默认读/写。')),
-          h('section', { className: 'ty-settings-section' }, h('h3', null, '协作热情度'),
-            h('label', null, '主动使用同砚的程度',
-              h('select', { name: 'collabProactivity', value: draft.collabProactivity || 'normal', disabled: busy, onChange: event => update('collabProactivity', event.target.value) },
-                h('option', { value: 'manual' }, '最低：只在主人明确要求时使用'),
-                h('option', { value: 'low' }, '低：按需（明确要求或高风险阻塞才建议复核）'),
-                h('option', { value: 'normal' }, '中：平衡（默认，非平凡改动自测后主动复核）'),
-                h('option', { value: 'high' }, '高：积极（复杂任务先调研/验证，改动默认复核，次数按上限设置）'))),
-            h('label', null, '每任务自动协作上限（0 = 不限制）',
-              h('input', { type: 'number', min: 0, step: 1, name: 'maxAutoCollabPerTask', value: draft.maxAutoCollabPerTask ?? 0, disabled: busy, onChange: event => update('maxAutoCollabPerTask', event.target.value) })),
-             h('p', { className: 'ty-note' }, '四档只改变对话主动调用同砚的倾向：最低档仅主人明确点名才使用；上限 0 表示不限制，大于 0 时自动发起协作会受该次数约束；高热情也不绕过权限、写入范围或审查者不得再委派的底线。')),
-          h('section', { className: 'ty-settings-section', 'data-workspace-policies': true }, h('h3', null, '按工作区覆盖策略'),
-            sessionId && currentWorkspacePolicy && h('div', { className: 'ty-current-workspace-policy', 'data-current-workspace-policy': true },
-              h('div', { className: 'ty-current-policy-head' },
-                h('span', { className: 'ty-current-policy-label' }, '当前生效策略'),
-                h('strong', null, currentWorkspacePolicy.policySource === 'workspace' ? '本工作区覆盖' : '全局设置')),
-              h('span', { className: 'ty-current-policy-workspace' }, currentWorkspace ? workspaceLabel(currentWorkspace) : '未识别到当前对话的工作区'),
-              h('div', { className: 'ty-policy-tags' },
-                h('span', { className: 'ty-policy-chip' }, currentWorkspacePolicy.enabled === false ? '静默' : '启用'),
-                h('span', { className: 'ty-policy-chip' }, `热情度：${currentWorkspacePolicy.proactivity}`),
-                h('span', { className: 'ty-policy-chip' }, `自动协作上限：${currentWorkspacePolicy.maxAutoCollabPerTask === 0 ? '不限制' : currentWorkspacePolicy.maxAutoCollabPerTask}`))),
-            !sessionId && h('p', { className: 'ty-note' }, '当前从全局设置打开，没有绑定对话；请在下方按工作区名称选择要覆盖的工作区。'),
-            h('p', { className: 'ty-note' }, '字段留空或选择继承时沿用全局设置；未知工作区不会匹配其他工作区的覆盖策略。'),
-            workspacePolicyRows.length > 0 && h('div', { className: 'ty-workspace-policy-list' }, workspacePolicyRows.map(([workspaceId, policy]) => {
-              const workspace = workspaces.find(item => item.id === workspaceId)
-              return h('article', { key: workspaceId, className: 'ty-workspace-policy-card', 'data-workspace-policy': workspaceId },
-                h('div', { className: 'ty-workspace-policy-main' },
-                  h('strong', { className: 'ty-workspace-policy-title' }, workspace ? (workspace.title || (workspace.kind === 'unassigned' ? '未分配工作区' : '未命名工作区')) : '当前目录不可用'),
-                  h('span', { className: 'ty-workspace-policy-path' }, workspace ? (workspace.path || (workspace.kind === 'unassigned' ? '未登记' : '路径未记录')) : '已保存策略仍可编辑或删除')),
-                h('div', { className: 'ty-policy-tags' },
-                  h('span', { className: 'ty-policy-chip' }, policy.enabled === undefined ? '继承启用' : policy.enabled ? '启用' : '静默'),
-                  h('span', { className: 'ty-policy-chip' }, policy.proactivity ? `热情度：${policy.proactivity}` : '继承热情度'),
-                  h('span', { className: 'ty-policy-chip' }, policy.maxAutoCollabPerTask === undefined ? '继承上限' : policy.maxAutoCollabPerTask === 0 ? '不限制' : `上限 ${policy.maxAutoCollabPerTask}`)),
-                h('div', { className: 'ty-workspace-policy-actions' },
-                  h('button', { type: 'button', className: 'ty-button ty-button-quiet', disabled: busy, onClick: () => beginWorkspacePolicyEdit(workspaceId) }, '编辑'),
-                  h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-button-danger', disabled: busy, onClick: () => removeWorkspacePolicy(workspaceId) }, '删除')))
-            })),
-            !workspacePolicyEditor && h('button', { type: 'button', className: 'ty-button ty-button-quiet ty-policy-add', disabled: busy, onClick: () => beginWorkspacePolicyEdit(currentWorkspacePolicy?.workspaceId || '') }, '新增工作区策略'),
-            workspacePolicyEditor && h('fieldset', { className: 'ty-policy-editor', 'data-workspace-policy-editor': true },
-              h('legend', null, workspacePolicyEditor.workspaceId ? '编辑工作区策略' : '新增工作区策略'),
-              h('label', null, '工作区', h('select', { name: 'workspacePolicyWorkspaceId', value: workspacePolicyEditor.workspaceId, disabled: busy || Boolean(draft.workspacePolicies?.[workspacePolicyEditor.workspaceId]), onChange: event => setWorkspacePolicyEditor(old => ({ ...old, workspaceId: event.target.value })) },
-                h('option', { value: '' }, '选择工作区…'),
-                workspaces.map(row => h('option', { key: row.id, value: row.id }, workspaceLabel(row))),
-                workspacePolicyEditor.workspaceId && !workspaces.some(row => row.id === workspacePolicyEditor.workspaceId) && h('option', { value: workspacePolicyEditor.workspaceId }, '未在当前工作区目录中的工作区'))),
-              h('label', null, '启用覆盖', h('select', { name: 'workspacePolicyEnabled', value: workspacePolicyEditor.enabled, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, enabled: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'true' }, '启用'), h('option', { value: 'false' }, '静默'))),
-              h('label', null, '热情度覆盖', h('select', { name: 'workspacePolicyProactivity', value: workspacePolicyEditor.proactivity, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, proactivity: event.target.value })) }, h('option', { value: 'inherit' }, '继承全局'), h('option', { value: 'manual' }, 'manual'), h('option', { value: 'low' }, 'low'), h('option', { value: 'normal' }, 'normal'), h('option', { value: 'high' }, 'high'))),
-              h('label', null, '自动协作上限覆盖（留空继承）', h('input', { type: 'number', min: 0, step: 1, name: 'workspacePolicyMaxAutoCollabPerTask', value: workspacePolicyEditor.maxAutoCollabPerTask, disabled: busy, onChange: event => setWorkspacePolicyEditor(old => ({ ...old, maxAutoCollabPerTask: event.target.value })) })),
-              h('div', { className: 'ty-policy-editor-actions' },
-                h('button', { type: 'button', disabled: busy, onClick: commitWorkspacePolicy }, '保存工作区策略'),
-                h('button', { type: 'button', disabled: busy, onClick: () => setWorkspacePolicyEditor(null) }, '取消')))),
+            ]),
+            renderGroup('history-runtime', [
           h('section', { className: 'ty-settings-section' }, h('h3', null, '运行与刷新'), h('div', { className: 'ty-form-row' },
             h('label', null, '旧并发参数（只读）', h('input', { type: 'number', min: 0, step: 1, required: true, value: draft.maxConcurrent, disabled: busy, readOnly: true, name: 'legacyMaxConcurrent', 'aria-label': '旧并发参数（只读）' }), h('small', null, '历史任务门禁已停用；旧值仅供查看。审查仅同一审查对话串行。')),
             h('label', null, '后台归档并发', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'archiveConcurrency', value: draft.archiveConcurrency, disabled: busy, onChange: event => update('archiveConcurrency', event.target.value) }), h('small', null, '0 为不限制；仅控制后台归档候选数，不影响审查任务交接。')),
-             h('label', null, '页面刷新间隔（秒）', h('input', { type: 'number', min: 2, max: 60, step: 1, required: true, value: Number(draft.pollIntervalMs) / 1000, disabled: busy, onChange: event => update('pollIntervalMs', Number(event.target.value) * 1000) }), h('small', null, '2–60 秒；页面不可见时暂停自动读取。')))),
+             h('label', null, '页面刷新间隔（秒）', h('input', { type: 'number', min: 2, max: 60, step: 1, required: true, name: 'pollIntervalMs', value: Number(draft.pollIntervalMs) / 1000, disabled: busy, onChange: event => update('pollIntervalMs', Number(event.target.value) * 1000) }), h('small', null, '2–60 秒；页面不可见时暂停自动读取。')))),
           h('section', { className: 'ty-settings-section' }, h('h3', null, '默认展示'),
             h('label', null, '默认视角', h('select', { name: 'defaultView', value: draft.defaultView, disabled: busy, onChange: event => update('defaultView', event.target.value) }, h('option', { value: 'relationships' }, '按来源 → 审查者合并'), h('option', { value: 'tasks' }, '逐任务'))),
             h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked: draft.showStats, disabled: busy, onChange: event => update('showStats', event.target.checked) }), '显示全局统计'),
@@ -1932,7 +2088,16 @@ window.__ModuleLoader__.load({
               h('label', null, '旧复用等待（小时，只读）', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'reusedArchiveHours', value: draft.reusedArchiveHours, disabled: true, readOnly: true })), h('small', null, '已并入上方统一等待；此旧字段只读保留。')),
             h('p', { className: 'ty-note' }, '自动归档统一按“临时审查会话等待（分钟）”判断：最后任务完成、结果已消费且目标空闲后等待该分钟数；复用过的会话不再额外等小时数。0 表示零等待；长期固定或有待处理任务时仍保留。归档后的审查会话可在再委派时恢复。'),
             h('label', null, '历史默认展示天数', h('input', { type: 'number', min: 0, step: 1, required: true, name: 'historyRetentionDays', value: draft.historyRetentionDays, disabled: busy, onChange: event => update('historyRetentionDays', event.target.value) }), h('small', null, '0 永久展示；仅影响默认范围，不删除会话上下文与报告。历史入口可搜索或查看更早。'))),
-          h('div', { className: 'ty-savebar' }, h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存设置'), saved && h('span', { role: 'status' }, '设置已保存。')))))
+              h('div', { className: 'ty-legacy-runtime', 'data-legacy-runtime-note': true },
+                h('h4', null, '旧兼容只读区'),
+                h('p', { className: 'ty-note' }, 'maxConcurrent 与 reusedArchiveHours 只读保留（见上方只读输入框）；旧权限字段 reviewFullAccess / reviewSubagents / spawnPermissionPreset 只读保留在「会话与角色」分组，不再作为新会话的生效来源。')),
+            ]),
+            h('div', { className: 'ty-savebar' },
+              h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存设置'),
+              saved && !dirty && h('span', { role: 'status', 'data-saved': true }, '设置已保存。'),
+              dirty && !busy && h('span', { role: 'status', className: 'ty-unsaved', 'data-unsaved': true }, '有未保存的修改。'),
+              h('span', { className: 'ty-savebar-hint' }, '修改设置只影响未来新会话；已创建会话按固化运行时运行。')))),
+        managingRoles && h(RoleManager, { api, onClose: () => setManagingRoles(false), draft, onPatch: patch => { setDraft(old => ({ ...old, ...patch })); setSaved(false); setDirty(true); setError('') } }))
     }
     return {
       name: 'session-collab', inject: ['slots', 'connection', 'uiWorkspace'],

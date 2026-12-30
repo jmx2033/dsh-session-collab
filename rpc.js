@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
-import { COLLAB_PROACTIVITY_LEVELS, normalizeWorkspacePolicies } from './settings.js'
+import { COLLAB_PROACTIVITY_LEVELS, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies } from './settings.js'
 import { normalizeModelRoute } from './collab-role-config.js'
 
 function check(condition, message, code = 'invalid-input') {
@@ -29,8 +29,13 @@ function settingsPatch(patch) {
   if (patch && typeof patch === 'object' && Object.hasOwn(patch, 'pinnedCollaborations')) {
     check(false, '固定关系必须通过关系动作修改。')
   }
+  if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+    for (const legacy of ['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset']) {
+      check(!Object.hasOwn(patch, legacy), `${legacy} 为只读兼容字段，不再接受更新。`)
+    }
+  }
   fields(patch, [
-    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
+    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'sessionDefaults', 'roleOverrides', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
     'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
     'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'workspacePolicies', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
     'historyRetentionDays', 'schedulingPolicy',
@@ -40,13 +45,18 @@ function settingsPatch(patch) {
     if (key === 'reviewPreset') check(typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 64, '审查预设须为宿主预设 ID。')
     else if (key === 'schedulingPolicy') check(value === 'target-session', '调度策略固定为 target-session。')
     else if (key === 'defaultView') check(value === 'relationships' || value === 'tasks', '默认视图需为 relationships 或 tasks。')
-    else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'reviewFullAccess', 'reviewSubagents'].includes(key)) {
+    else if (['smartWorkspace', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions'].includes(key)) {
       check(typeof value === 'boolean', `${key} 需要布尔值。`)
     } else if (['maxAutoCollabPerTask', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays'].includes(key)) {
       check(Number.isSafeInteger(value) && value >= 0, `${key} 应为非负安全整数。`)
     } else if (key === 'pollIntervalMs') check(Number.isInteger(value) && value >= 2000 && value <= 60000, '刷新间隔应为 2–60 秒。')
     else if (key === 'defaultWorkspace') text(value, key, 4096)
-    else if (key === 'spawnPermissionPreset') check(value === 'danger-full-access' || value === 'workspace-write', '同砚发起会话默认权限须为 danger-full-access 或 workspace-write。')
+    else if (key === 'sessionDefaults') {
+      try { normalizeSessionDefaults(value) } catch (error) { check(false, error?.message || 'sessionDefaults 格式不正确。') }
+    }
+    else if (key === 'roleOverrides') {
+      try { normalizeRoleOverrides(value) } catch (error) { check(false, error?.message || 'roleOverrides 格式不正确。') }
+    }
     else if (key === 'roleDefaultAccessModes') {
       check(value && typeof value === 'object' && !Array.isArray(value), 'roleDefaultAccessModes 须为对象。')
       for (const [roleId, mode] of Object.entries(value)) {

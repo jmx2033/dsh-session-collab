@@ -218,10 +218,17 @@ test('collab/spawn forwards roleTag and snapshot exposes task roleTag', async t 
 
 test('role default access settings drive role list and spawn prevalidation', async t => {
   const { call } = await setup(t)
-  const saved = await call('settings/update', { patch: { roleDefaultAccessModes: { review: 'write' }, spawnPermissionPreset: 'workspace-write' } })
+  const saved = await call('settings/update', { patch: { roleDefaultAccessModes: { review: 'write' }, sessionDefaults: { permissionPreset: 'workspace-write' } } })
   assert.equal(saved.ok, true)
+  const override = await call('settings/update', { patch: { roleOverrides: { review: { permissionPreset: 'danger-full-access', subagents: false } } } })
+  assert.equal(override.ok, true)
   const listed = await call('collab/roles/list', {})
   assert.equal(listed.value.roles.find(role => role.id === 'review').defaultAccessMode, 'write')
+  const legacyWrite = await call('settings/update', { patch: { spawnPermissionPreset: 'danger-full-access' } })
+  assert.equal(legacyWrite.ok, false)
+  assert.equal(legacyWrite.error.code, 'invalid-input')
+  const listedAgain = await call('collab/roles/list', {})
+  assert.equal(listedAgain.value.roles.find(role => role.id === 'review').defaultAccessMode, 'write')
   const missingScope = await call('collab/spawn', {
     sourceSessionId: source, collabRoleId: 'review', task: '需要写范围', acceptance: '按默认写校验',
   })
@@ -996,18 +1003,36 @@ test('uncertain delivery needs confirmation before recover and cannot be cancell
 test('settings reject legacy dispatch-limit edits and invalid product values', async t => {
   const { call, calls, service } = await setup(t)
   service.pump = async () => { calls.push('pump') }
+  const before = (await call('settings/get', null)).value.settings
+  calls.length = 0
   for (const patch of [
     {}, { reviewPreset: ' ' }, { maxConcurrent: 4 }, { pollIntervalMs: 1 }, { unknown: 0 },
     { smartWorkspace: 'yes' }, { pinnedCollaborations: ['relation'] }, { defaultView: 'other' },
     { showStats: 'false' }, { reviewFullAccess: 'yes' }, { reviewSubagents: 0 }, { archiveConcurrency: -1 }, { temporaryArchiveMinutes: -1 },
     { historyRetentionDays: 0.5 }, { schedulingPolicy: 'global' },
+    { reviewFullAccess: false }, { reviewSubagents: false }, { spawnPermissionPreset: 'workspace-write' },
+    { sessionDefaults: null }, { sessionDefaults: { permissionPreset: 'turbo' } }, { sessionDefaults: { subagents: 'yes' } }, { sessionDefaults: { defaultAccessMode: 'write' } },
+    { roleOverrides: null }, { roleOverrides: { 'custom.architect': { permissionPreset: 'danger-full-access' } } }, { roleOverrides: { unknown: {} } },
+    { roleOverrides: { review: { defaultAccessMode: 'write' } } }, { roleOverrides: { review: { modelRoute: { provider: 'p', model: 'm' } } } },
+    { roleOverrides: { review: { permissionPreset: 'turbo' } } }, { roleOverrides: { review: { subagents: 'yes' } } },
   ]) {
     assert.equal((await call('settings/update', { patch })).error.code, 'invalid-input')
   }
-  const result = await call('settings/update', { patch: { archiveConcurrency: 4, reviewPreset: 'standard', reviewFullAccess: false, reviewSubagents: false } })
+  const unchanged = (await call('settings/get', null)).value.settings
+  assert.deepEqual(unchanged.sessionDefaults, before.sessionDefaults)
+  assert.deepEqual(unchanged.roleOverrides, before.roleOverrides)
+  calls.length = 0
+  const result = await call('settings/update', { patch: {
+    archiveConcurrency: 4, reviewPreset: 'standard',
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' } },
+  } })
   assert.equal(result.value.settings.reviewPreset, 'standard')
-  assert.equal(result.value.settings.reviewFullAccess, false)
-  assert.equal(result.value.settings.reviewSubagents, false)
+  assert.deepEqual(result.value.settings.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(result.value.settings.roleOverrides, { review: { permissionPreset: 'danger-full-access' } })
+  assert.equal(result.value.settings.reviewFullAccess, true)
+  assert.equal(result.value.settings.reviewSubagents, true)
+  assert.equal(result.value.settings.spawnPermissionPreset, 'danger-full-access')
   assert.equal(result.value.settings.maxConcurrent, 2)
   assert.equal(result.value.settings.archiveConcurrency, 4)
   assert.equal(result.value.settings.schedulingPolicy, 'target-session')

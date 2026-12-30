@@ -212,13 +212,36 @@ test('review preset defaults to dsh-stack and accepts selectable presets', () =>
   assert.equal(ui.normalizeSettings({ reviewPreset: 'standard' }).reviewPreset, 'standard')
   assert.equal(ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: 'standard' }).reviewPreset, 'standard')
   assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewPreset: ' ' }), /请选择审查预设/)
-  assert.equal(ui.DEFAULTS.reviewFullAccess, true)
-  assert.equal(ui.DEFAULTS.reviewSubagents, true)
-  const modes = ui.settingsPatch({ ...ui.DEFAULTS, reviewFullAccess: false, reviewSubagents: false })
-  assert.equal(modes.reviewFullAccess, false)
-  assert.equal(modes.reviewSubagents, false)
-  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewFullAccess: 'yes' }), /布尔/)
-  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, reviewSubagents: 1 }), /布尔/)
+  assert.deepEqual(plain(ui.DEFAULTS.sessionDefaults), { permissionPreset: 'danger-full-access', subagents: true })
+  assert.deepEqual(plain(ui.DEFAULTS.roleOverrides), {})
+  // Legacy permission fields stay readable but are never produced as a patch.
+  const legacy = ui.settingsPatch({ ...ui.DEFAULTS, reviewFullAccess: false, reviewSubagents: false, spawnPermissionPreset: 'workspace-write' })
+  assert.equal(Object.hasOwn(legacy, 'reviewFullAccess'), false)
+  assert.equal(Object.hasOwn(legacy, 'reviewSubagents'), false)
+  assert.equal(Object.hasOwn(legacy, 'spawnPermissionPreset'), false)
+  assert.deepEqual(plain(legacy.sessionDefaults), { permissionPreset: 'danger-full-access', subagents: true })
+})
+
+test('sessionDefaults and roleOverrides are the only writable session runtime patch fields', () => {
+  const patch = ui.settingsPatch({
+    ...ui.DEFAULTS,
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' }, develop: { subagents: false }, research: {} },
+  })
+  assert.deepEqual(plain(patch.sessionDefaults), { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(plain(patch.roleOverrides), { review: { permissionPreset: 'danger-full-access' }, develop: { subagents: false } })
+  assert.deepEqual(plain(patch.roleDefaultAccessModes), {})
+  assert.deepEqual(plain(patch.roleModelRoutes), {})
+  for (const value of [null, [], 'x']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, sessionDefaults: value }), /会话默认运行时/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, sessionDefaults: { permissionPreset: 'turbo' } }), /会话默认权限/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, sessionDefaults: { subagents: 'yes' } }), /子代理/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, sessionDefaults: { defaultAccessMode: 'write' } }), /未知字段/)
+  for (const value of [null, [], 'x']) assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: value }), /角色覆盖/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: { 'custom.architect': { permissionPreset: 'danger-full-access' } } }), /未知内置角色/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: { review: { defaultAccessMode: 'write' } } }), /未知字段/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: { review: { modelRoute: { provider: 'p', model: 'm' } } } }), /未知字段/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: { review: { permissionPreset: 'turbo' } } }), /权限预设/)
+  assert.throws(() => ui.settingsPatch({ ...ui.DEFAULTS, roleOverrides: { review: { subagents: 'yes' } } }), /子代理/)
 })
 
 test('settings accept nonnegative safe archive concurrency integers and a nonempty workspace', () => {
@@ -475,6 +498,37 @@ test('custom role options exclude disabled roles and selection resets previous w
   dialog = component(ui.CreateCollaboration, props, stateValues)
   assert.equal(find(dialog, node => node.props?.id === 'ty-collab-repo').props.value, 'D:\\repo-a')
   assert.equal(find(dialog, node => node.props?.id === 'ty-collab-scopes').props.value, 'src/a')
+})
+
+test('role manager routes built-in access and model route edits through onPatch without direct settings RPC', async () => {
+  const calls = []
+  const patches = []
+  const api = { updateSettings: async patch => { calls.push(plain(patch)); return { settings: ui.DEFAULTS, providers: [] } } }
+  const roles = [{ id: 'review', label: '审查', builtin: true, defaultAccessMode: 'read' }, { id: 'develop', label: '开发', builtin: true, defaultAccessMode: 'write' }]
+  const providers = [{ id: 'sample-local', name: 'A', models: [{ id: 'sample-review', name: 'M' }] }]
+  const states = [roles, false, false, '', { id: '', label: '', titlePrefix: '', defaultAccessMode: 'read', repoPath: '', suggestedWriteScopes: '', defaultAgentPreset: 'standard', modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '', systemPrompt: '', rules: '', enabled: true }, '', {}, {}, providers, '', { modelProvider: '', modelModel: '', modelEffort: '', routePool: '', fallback: '' }]
+  const props = { api, onClose() {}, draft: { roleDefaultAccessModes: {}, roleModelRoutes: {} }, onPatch: patch => patches.push(plain(patch)) }
+  let dialog = component(ui.RoleManager, props, states)
+  const access = find(dialog, node => node.props?.['data-role-default'] === 'review')
+  assert.ok(access)
+  await access.props.onChange({ target: { value: 'write' } })
+  assert.equal(calls.length, 0)
+  assert.deepEqual(patches.at(-1), { roleDefaultAccessModes: { review: 'write' } })
+  dialog = component(ui.RoleManager, props, states)
+  find(dialog, node => node.props?.['data-role-model'] === 'review').props.onClick()
+  dialog = component(ui.RoleManager, props, states)
+  const providerSelect = find(dialog, node => node.props?.id === 'ty-builtin-route-provider')
+  assert.ok(providerSelect, 'route editor opens with providers')
+  providerSelect.props.onChange({ target: { value: 'sample-local' } })
+  dialog = component(ui.RoleManager, props, states)
+  find(dialog, node => node.props?.id === 'ty-builtin-route-model').props.onChange({ target: { value: 'sample-review' } })
+  find(dialog, node => node.props?.id === 'ty-builtin-route-effort').props.onChange({ target: { value: 'xhigh' } })
+  dialog = component(ui.RoleManager, props, states)
+  const routeForm = find(dialog, node => String(node.props?.className || '').includes('ty-role-route-editor'))
+  assert.ok(routeForm)
+  await routeForm.props.onSubmit({ preventDefault() {} })
+  assert.equal(calls.length, 0, 'no direct settings RPC while editing inside the settings draft')
+  assert.deepEqual(patches.at(-1), { roleModelRoutes: { review: { provider: 'sample-local', model: 'sample-review', reasoningEffort: 'xhigh' } } })
 })
 
 test('role manager parses model routes and saves a custom role through the role API', async () => {
@@ -752,6 +806,81 @@ test('fixed model strategy is a read-only note and offers no reasoning-depth con
   assert.ok(!find(view, node=>['input','select'].includes(node.type)&&/reasoning|effort|depth/i.test(node.props?.name||'')))
 })
 
+
+test('settings page groups legacy sections into four accessible groups with summary jumps', () => {
+  const view = component(ui.SettingsView, { api: {} }, [{ ...ui.DEFAULTS, version: '1.0.8' }, [], '', false, false, 0])
+  const groups = []
+  const collect = node => { if (!node || typeof node !== 'object') return; if (node.props?.className === 'ty-settings-group') groups.push(node); for (const child of node.props?.children || []) collect(child) }
+  collect(view)
+  assert.deepEqual(groups.map(g => g.props['data-group']), ['session-runtime', 'collaboration-policy', 'review-model', 'history-runtime'])
+  for (const group of groups) {
+    const id = group.props['data-group']
+    assert.equal(group.props.id, 'ty-group-' + id)
+    const toggle = find(group, node => node.type === 'button' && node.props['data-group-toggle'] === id)
+    assert.ok(toggle, id)
+    assert.equal(toggle.props['aria-expanded'], ['session-runtime', 'collaboration-policy'].includes(id) ? 'true' : 'false')
+    assert.equal(toggle.props['aria-controls'], 'ty-group-' + id)
+    assert.equal(toggle.props.type, 'button')
+  }
+  const jumps = []
+  const collectJumps = node => { if (!node || typeof node !== 'object') return; if (node.props?.['data-jump']) jumps.push(node); for (const child of node.props?.children || []) collectJumps(child) }
+  collectJumps(view)
+  assert.deepEqual(jumps.map(j => j.props['data-jump']), ['session-runtime', 'collaboration-policy', 'review-model', 'history-runtime'])
+  assert.ok(jumps.every(j => j.type === 'button' && j.props.type === 'button' && typeof j.props.onClick === 'function'))
+  const output = text(view)
+  for (const label of ['会话与角色', '协作策略', '审查与模型', '历史与运行', '会话运行时', '审查预设：dsh-stack', '旧权限字段（只读兼容）']) assert.ok(output.includes(label), label)
+  const legacy = find(view, node => node.props?.['data-legacy-permissions'])
+  assert.ok(legacy)
+  for (const name of ['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset']) {
+    const control = find(legacy, node => node.props?.name === name)
+    assert.ok(control, name)
+    assert.equal(control.props.disabled, true, name)
+    assert.equal(control.props.onChange, undefined, name)
+  }
+  const sections = []
+  const collectSections = node => { if (!node || typeof node !== 'object') return; if (node.type === 'section' && String(node.props?.className || '').includes('ty-settings-section')) sections.push(node); for (const child of node.props?.children || []) collectSections(child) }
+  collectSections(view)
+  assert.deepEqual(sections.map(s => text(find(s, node => node.type === 'h3'))), ['协作热情度', '按工作区覆盖策略', '审查会话', '自动重跑兜底路由池', '只读参考根（外部参考资料）', '审查工作区', '运行与刷新', '默认展示', '会话归档与历史'])
+  const names = new Set()
+  const collectNames = node => { if (!node || typeof node !== 'object') return; if (node.props?.name) names.add(node.props.name); for (const child of node.props?.children || []) collectNames(child) }
+  collectNames(view)
+  for (const name of ['reviewPreset', 'reviewProvider', 'reviewModel', 'routePoolProvider', 'routePoolModel', 'routePool', 'readOnlyReferenceRoots', 'defaultWorkspace', 'collabProactivity', 'maxAutoCollabPerTask', 'legacyMaxConcurrent', 'archiveConcurrency', 'pollIntervalMs', 'defaultView', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays', 'sessionDefaultPermissionPreset', 'sessionDefaultSubagents', 'roleOverridePermission:review', 'roleOverrideSubagents:docs']) assert.ok(names.has(name), name)
+  assert.equal(find(view, node => node.type === 'form').props.noValidate, true)
+  assert.equal(find(view, node => node.props?.className === 'ty-savebar').props.children.length >= 2, true)
+})
+
+test('saving reveals the first invalid control inside a collapsed group without calling the API', async () => {
+  const calls = []
+  const api = { updateSettings: async patch => { calls.push(patch); return { settings: { ...ui.DEFAULTS, ...patch }, providers: [], presets: [] } } }
+  const states = [{ ...ui.DEFAULTS, version: '1.0.8' }, [], '', false, false, 0]
+  const view = component(ui.SettingsView, { api }, states)
+  const form = find(view, node => node.type === 'form')
+  let focused = 0, reported = 0
+  const control = { focus() { focused += 1 }, reportValidity() { reported += 1 }, closest(selector) { return selector === '[data-group]' ? { getAttribute: () => 'history-runtime' } : null } }
+  await form.props.onSubmit({ preventDefault() {}, currentTarget: { querySelector: selector => selector === ':invalid' ? control : null } })
+  assert.equal(calls.length, 0)
+  assert.equal(focused, 1)
+  assert.equal(reported, 1)
+  assert.equal(states[10]['history-runtime'], true, 'the collapsed group owning the invalid control is expanded')
+  assert.match(states[2], /有必填或无效的设置项/)
+  assert.equal(states[12], true, 'unsaved changes stay flagged')
+})
+
+test('saving a valid settings draft submits one whitelisted patch with session runtime fields', async () => {
+  const calls = []
+  const api = { updateSettings: async patch => { calls.push(patch); return { settings: { ...ui.DEFAULTS, ...patch }, providers: [], presets: [] } } }
+  const draft = { ...ui.DEFAULTS, sessionDefaults: { permissionPreset: 'workspace-write', subagents: false }, roleOverrides: { review: { permissionPreset: 'danger-full-access' } } }
+  const states = [{ ...draft, version: '1.0.8' }, [], '', false, false, 0]
+  const view = component(ui.SettingsView, { api }, states)
+  const form = find(view, node => node.type === 'form')
+  await form.props.onSubmit({ preventDefault() {}, currentTarget: { querySelector: () => null } })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(plain(calls[0].sessionDefaults), { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(plain(calls[0].roleOverrides), { review: { permissionPreset: 'danger-full-access' } })
+  for (const legacy of ['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset']) assert.equal(Object.hasOwn(calls[0], legacy), false)
+  assert.equal(states[4], true, 'saved acknowledgement is set')
+  assert.equal(states[12], false, 'dirty flag clears after a successful save')
+})
 
 test('relationship keys fold repeated reviews and isolate not-yet-assigned targets', () => {
   const one = { ...task, id: 'one' }, two = { ...task, id: 'two' }

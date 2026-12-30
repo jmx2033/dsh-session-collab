@@ -2575,3 +2575,42 @@ test('B1 unturned user/message never fabricates or overrides the claimed turn ow
   const finished = await service.tools.finish({ taskId: receipt.taskId, summary: 'claimed turn 3 finished' }, { agent: { id: 'session-worker' } })
   assert.equal(finished.status, 'completed')
 })
+
+test('peer_chat tools and RPC share the role session exclusion wired in index.js', async t => {
+  const f = await setup(t)
+  const ROLE = 'session-role-worker'
+  const followups = []
+  f.query.readSession = async id => ({ session: { id, cwd: f.repo }, events: [] })
+  f.live.set(ROLE, { id: ROLE, followup(message) { followups.push({ id: ROLE, message }) } })
+  f.live.set('session-worker', { id: 'session-worker', followup(message) { followups.push({ id: 'session-worker', message }) } })
+  f.service.roleSessions.list = async () => [{ roleId: 'jingwei-worker', sessionId: ROLE }]
+  const requester = { agent: { id: 'session-requester' } }
+  const sendTool = f.tools.get('peer_chat_send')
+  await assert.rejects(() => sendTool.execute({ to: ROLE, text: 'to role' }, requester), error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  await assert.rejects(() => sendTool.execute({ to: ROLE, text: 'to role', newThread: true }, requester), error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  await assert.rejects(() => f.tools.get('peer_chat_read').execute({ threadId: 'thread-any' }, { agent: { id: ROLE } }), error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  await assert.rejects(() => f.tools.get('peer_chat_threads').execute({}, { agent: { id: ROLE } }), error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  assert.equal(followups.length, 0)
+  const rpc = async (name, payload) => {
+    const route = f.routes.get(`/api/session-collab/${name}`)
+    assert.ok(route, `missing route ${name}`)
+    const response = await route.fetch(new Request(`http://127.0.0.1/api/session-collab/${name}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: `role-${name}`, method: `session-collab/${name}`, payload }),
+    }))
+    assert.equal(response.status, 200)
+    return (await response.json()).result
+  }
+  const deniedTarget = await rpc('peer_chat_send', { sessionId: 'session-requester', to: ROLE, text: 'via rpc' })
+  assert.equal(deniedTarget.ok, false)
+  assert.equal(deniedTarget.error.code, 'CHAT_ROLE_SESSION_FORBIDDEN')
+  const deniedActor = await rpc('peer_chat_read', { sessionId: ROLE, threadId: 'thread-any' })
+  assert.equal(deniedActor.ok, false)
+  assert.equal(deniedActor.error.code, 'CHAT_ROLE_SESSION_FORBIDDEN')
+  assert.equal(followups.length, 0)
+  // Normal primary-session peer chat keeps working through the same tool.
+  const ok = await sendTool.execute({ to: 'session-worker', text: 'normal chat' }, requester)
+  assert.equal(ok.ok, true)
+  assert.equal(followups.length, 1)
+  assert.equal(followups[0].id, 'session-worker')
+})

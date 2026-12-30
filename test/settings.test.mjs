@@ -1,9 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_REVIEW_SETTINGS, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveWorkspacePolicy, saveSettings, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
+import { DEFAULT_REVIEW_SETTINGS, loadReviewState, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveSessionRuntime, resolveWorkspacePolicy, saveSettings, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
+
+function countingIo({ readOnly = false } = {}) {
+  const counts = { read: 0, write: 0 }
+  const io = {
+    readOnly,
+    counts,
+    readFile: (...args) => { counts.read += 1; return readFile(...args) },
+    mkdir: (...args) => mkdir(...args),
+    writeFile: (...args) => writeFile(...args),
+    rm: (...args) => rm(...args),
+    rename: async (...args) => {
+      if (io.readOnly) throw Object.assign(new Error('read-only fixture'), { code: 'EROFS' })
+      counts.write += 1
+      return rename(...args)
+    },
+  }
+  return io
+}
 
 test('maxConcurrent defaults to unlimited and keeps historical finite values', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-settings-'))
@@ -56,15 +74,16 @@ test('new flat product settings persist while retaining the legacy concurrency v
 
   const saved = await saveSettings(config, {
     defaultView: 'tasks', showStats: false, hideArchivedCollabSessions: false, temporaryArchiveMinutes: 0, archiveConcurrency: 3,
-    reviewFullAccess: false, reviewSubagents: false,
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
     routePool: [' openminds-me/gpt-6.1-sol ', 'jarvisai/gpt-6.3-astra', 'openminds-me/gpt-6.1-sol', ''],
     pinnedCollaborations: ['["session-origin","session-review"]', '["session-origin","session-review"]'],
     historyRetentionDays: 7,
   })
   assert.equal(saved.maxConcurrent, 6)
   assert.equal(saved.defaultView, 'tasks')
-  assert.equal(saved.reviewFullAccess, false)
-  assert.equal(saved.reviewSubagents, false)
+  assert.equal(saved.reviewFullAccess, true)
+  assert.equal(saved.reviewSubagents, true)
+  assert.deepEqual(saved.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
   assert.equal(saved.hideArchivedCollabSessions, false)
   assert.equal(saved.collabProactivity, 'normal')
   for (const level of ['manual', 'low', 'normal', 'high']) {
@@ -171,4 +190,182 @@ test('archive provenance lists only persisted successful review creations', asyn
     )
   })
   assert.deepEqual(await listCreatedReviewSessionIds(config), ['session-plugin-created'])
+})
+
+test('legacy state migrates once with deterministic conflict priority and write-back', async t => {
+  const cases = [
+    { legacy: { reviewFullAccess: false }, permissionPreset: 'workspace-write', subagents: true },
+    { legacy: { reviewFullAccess: true }, permissionPreset: 'danger-full-access', subagents: true },
+    { legacy: { reviewFullAccess: false, spawnPermissionPreset: 'danger-full-access' }, permissionPreset: 'danger-full-access', subagents: true },
+    { legacy: { reviewFullAccess: true, spawnPermissionPreset: 'workspace-write' }, permissionPreset: 'workspace-write', subagents: true },
+    { legacy: { reviewSubagents: false }, permissionPreset: 'danger-full-access', subagents: false },
+  ]
+  for (const item of cases) {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-migration-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const file = path.join(root, 'reviews.json')
+    await writeFile(file, JSON.stringify({ version: 1, settings: item.legacy, requests: [] }))
+    const io = countingIo()
+    const config = { reviewStateFile: file, fileOps: io }
+
+    const first = await loadReviewState(config)
+    assert.equal(first.schemaVersion, 2)
+    assert.equal(first.settings.sessionDefaults.permissionPreset, item.permissionPreset)
+    assert.equal(first.settings.sessionDefaults.subagents, item.subagents)
+    assert.deepEqual(first.settings.roleOverrides, {})
+    assert.equal(io.counts.write, 1, 'first legacy load writes schemaVersion 2 once')
+    const disk = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal(disk.schemaVersion, 2)
+    assert.equal(disk.settings.sessionDefaults.permissionPreset, item.permissionPreset)
+    for (const [key, value] of Object.entries(item.legacy)) assert.equal(disk.settings[key], value)
+
+    const second = await loadReviewState(config)
+    assert.deepEqual(second, first)
+    assert.equal(io.counts.write, 1, 'repeated load does not write again')
+    assert.equal(io.counts.read, 2, 'persisted migration is re-read but never rewritten')
+
+    await saveSettings(config, { pollIntervalMs: 6000 })
+    assert.equal(io.counts.write, 2, 'later save writes exactly once')
+    const saved = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal(saved.schemaVersion, 2)
+    assert.equal(saved.settings.pollIntervalMs, 6000)
+    assert.equal(saved.settings.sessionDefaults.permissionPreset, item.permissionPreset)
+    for (const [key, value] of Object.entries(item.legacy)) assert.equal(saved.settings[key], value)
+  }
+})
+
+test('read-only migration uses an in-memory cache and the next update persists exactly once', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-migration-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = path.join(root, 'reviews.json')
+  await writeFile(file, JSON.stringify({ version: 1, settings: { reviewFullAccess: false }, requests: [] }))
+  const io = countingIo({ readOnly: true })
+  const warnings = []
+  const config = { reviewStateFile: file, fileOps: io, logger: { warn: message => warnings.push(message) } }
+
+  const migrated = await loadReviewState(config)
+  assert.equal(migrated.schemaVersion, 2)
+  assert.equal(migrated.settings.sessionDefaults.permissionPreset, 'workspace-write')
+  assert.equal(io.counts.read, 1)
+  assert.equal(io.counts.write, 0)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /could not be persisted yet/)
+
+  const cached = await loadReviewState(config)
+  assert.deepEqual(cached, migrated)
+  assert.equal(io.counts.read, 1, 'cached load does not read disk again')
+  assert.equal(io.counts.write, 0, 'cached load does not retry the write')
+  assert.equal(warnings.length, 1)
+
+  await assert.rejects(updateReviewState(config, state => {
+    state.settings.pollIntervalMs = 6500
+    return true
+  }), /read-only fixture/)
+  assert.equal(io.counts.read, 2, 'update always reads disk even when the cache is populated')
+  assert.equal(io.counts.write, 0)
+  assert.equal((await loadReviewState(config)).settings.pollIntervalMs, 5000, 'failed update does not mutate the cached state')
+  assert.equal(io.counts.read, 2, 'failed write keeps the cache marker')
+
+  io.readOnly = false
+  await assert.rejects(updateReviewState(config, () => { throw new Error('update callback failed') }), /update callback failed/)
+  assert.equal(io.counts.write, 0, 'callback failure writes nothing')
+  assert.equal((await loadReviewState(config)).schemaVersion, 2)
+  assert.equal(io.counts.read, 3, 'callback failure keeps the cache marker')
+
+  const result = await updateReviewState(config, state => {
+    state.settings.pollIntervalMs = 7000
+    return { seenSchemaVersion: state.schemaVersion }
+  })
+  assert.deepEqual(result, { seenSchemaVersion: 2 }, 'callback sees the migrated state')
+  assert.equal(io.counts.read, 4)
+  assert.equal(io.counts.write, 1, 'the first update after a read-only migration writes exactly once')
+  const disk = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(disk.schemaVersion, 2)
+  assert.equal(disk.settings.pollIntervalMs, 7000)
+  assert.equal(disk.settings.sessionDefaults.permissionPreset, 'workspace-write')
+
+  const reloaded = await loadReviewState(config)
+  assert.equal(reloaded.settings.pollIntervalMs, 7000)
+  assert.equal(io.counts.read, 5, 'successful write clears the cache marker')
+  assert.equal(io.counts.write, 1, 'persisted state never migrates or writes again on load')
+})
+
+test('sessionDefaults and roleOverrides validate strictly and keep legacy fields read-only', async t => {
+  const defaults = normalizeSettings({})
+  assert.deepEqual(defaults.sessionDefaults, { permissionPreset: 'danger-full-access', subagents: true })
+  assert.deepEqual(defaults.roleOverrides, {})
+  const normalized = normalizeSettings({
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access', subagents: false }, develop: {} },
+  })
+  assert.deepEqual(normalized.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(normalized.roleOverrides, { review: { permissionPreset: 'danger-full-access', subagents: false }, develop: {} })
+  for (const bad of [null, [], 'x', { permissionPreset: 'turbo' }, { subagents: 'yes' }, { defaultAccessMode: 'write' }, { modelRoute: { provider: 'a', model: 'b' } }, { permissionPreset: 'danger-full-access', unknown: 1 }]) {
+    assert.throws(() => normalizeSettings({ sessionDefaults: bad }), /sessionDefaults/)
+  }
+  for (const bad of [null, [], 'x', { 'custom.architect': { permissionPreset: 'danger-full-access' } }, { unknown: {} }, { review: { defaultAccessMode: 'write' } }, { review: { modelRoute: { provider: 'a', model: 'b' } } }, { review: { permissionPreset: 'turbo' } }, { review: { subagents: 'yes' } }, { review: { permissionPreset: 'danger-full-access', extra: true } }, { review: null }, { review: [] }]) {
+    assert.throws(() => normalizeSettings({ roleOverrides: bad }), /roleOverrides/)
+  }
+  for (const bad of [{ reviewFullAccess: 'yes' }, { reviewSubagents: 1 }, { spawnPermissionPreset: 'invalid' }]) {
+    assert.throws(() => normalizeSettings(bad), /reviewFullAccess|reviewSubagents|spawnPermissionPreset/)
+  }
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-legacy-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = { reviewStateFile: path.join(root, 'reviews.json') }
+  await loadSettings(config)
+  for (const patch of [{ reviewFullAccess: false }, { reviewSubagents: false }, { spawnPermissionPreset: 'workspace-write' }]) {
+    await assert.rejects(saveSettings(config, patch), /read-only/)
+  }
+  const saved = await saveSettings(config, {
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' } },
+  })
+  assert.deepEqual(saved.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(saved.roleOverrides, { review: { permissionPreset: 'danger-full-access' } })
+  assert.equal(saved.reviewFullAccess, true, 'legacy field keeps its value and is never rewritten')
+  assert.equal(saved.spawnPermissionPreset, 'danger-full-access')
+  const partial = await saveSettings(config, { sessionDefaults: { subagents: true } })
+  assert.deepEqual(partial.sessionDefaults, { permissionPreset: 'workspace-write', subagents: true }, 'a partial sessionDefaults patch keeps the other default')
+  await assert.rejects(saveSettings(config, { sessionDefaults: null }), /sessionDefaults must be an object/)
+})
+
+test('resolveSessionRuntime applies explicit > roleOverrides > sessionDefaults without task access fields', () => {
+  const settings = normalizeSettings({
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' }, develop: { subagents: true } },
+  })
+  assert.deepEqual(resolveSessionRuntime('review', settings), { permissionPreset: 'danger-full-access', subagents: false, roleId: 'review', source: 'roleOverrides' })
+  assert.deepEqual(resolveSessionRuntime('research', settings), { permissionPreset: 'workspace-write', subagents: false, roleId: 'research', source: 'sessionDefaults' })
+  assert.deepEqual(resolveSessionRuntime('develop', settings), { permissionPreset: 'workspace-write', subagents: true, roleId: 'develop', source: 'roleOverrides' })
+  assert.deepEqual(resolveSessionRuntime('review', settings, { permissionPreset: 'workspace-write', subagents: true }), { permissionPreset: 'workspace-write', subagents: true, roleId: 'review', source: 'explicit' })
+  assert.deepEqual(resolveSessionRuntime('custom.architect', settings), { permissionPreset: 'workspace-write', subagents: false, roleId: 'custom.architect', source: 'sessionDefaults' })
+  const resolved = resolveSessionRuntime('review', settings)
+  assert.equal(Object.hasOwn(resolved, 'accessMode'), false)
+  assert.equal(Object.hasOwn(resolved, 'writeScopes'), false)
+  assert.throws(() => resolveSessionRuntime('review', settings, { permissionPreset: 'turbo' }), /permissionPreset/)
+  assert.throws(() => resolveSessionRuntime('review', settings, { subagents: 'yes' }), /subagents/)
+})
+
+test('state schemaVersion accepts only undefined or 2 and explicit version 2 never migrates', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-schema-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = path.join(root, 'reviews.json')
+  const config = { reviewStateFile: file }
+  for (const bad of [1, 3, '2', null, {}]) {
+    await writeFile(file, JSON.stringify({ version: 1, schemaVersion: bad, settings: {}, requests: [] }))
+    await assert.rejects(loadReviewState(config), /schemaVersion/)
+  }
+  await writeFile(file, JSON.stringify({
+    version: 1,
+    schemaVersion: 2,
+    settings: { sessionDefaults: { permissionPreset: 'workspace-write', subagents: false }, roleOverrides: { review: { subagents: false } } },
+    requests: [],
+  }))
+  const io = countingIo()
+  const state = await loadReviewState({ reviewStateFile: file, fileOps: io })
+  assert.equal(state.schemaVersion, 2)
+  assert.deepEqual(state.settings.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
+  assert.deepEqual(state.settings.roleOverrides, { review: { subagents: false } })
+  assert.equal(io.counts.write, 0, 'an explicit version 2 state is never rewritten on load')
 })

@@ -21,6 +21,8 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   archiveConcurrency: 1,
   pollIntervalMs: 5000,
   reviewPreset: REVIEW_PRESET,
+  sessionDefaults: Object.freeze({ permissionPreset: 'danger-full-access', subagents: true }),
+  roleOverrides: Object.freeze({}),
   reviewFullAccess: true,
   reviewSubagents: true,
   spawnPermissionPreset: 'danger-full-access',
@@ -43,7 +45,15 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
 })
 
 const FORMAT_VERSION = 1
+const STATE_SCHEMA_VERSION = 2
 const SETTING_KEYS = new Set(Object.keys(DEFAULT_REVIEW_SETTINGS))
+const LEGACY_PERMISSION_SETTING_KEYS = new Set(['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset'])
+const SESSION_RUNTIME_PERMISSION_PRESETS = new Set(['danger-full-access', 'workspace-write'])
+const SESSION_RUNTIME_FIELDS = new Set(['permissionPreset', 'subagents'])
+const READ_ONLY_MIGRATION_ERROR_CODES = new Set(['EACCES', 'EROFS', 'EBUSY', 'EPERM', 'ETXTBSY', 'ELOCKED'])
+const LEGACY_STATE_MARKERS = Symbol('legacyStateMarkers')
+const DEFAULT_FILE_OPS = { readFile, writeFile, rename, rm, mkdir }
+const migratedStateCache = new Map()
 const MAX_PINNED_COLLABORATIONS = 256
 const MAX_RELATION_KEY_LENGTH = 600
 const MAX_WORKSPACE_POLICIES = 256
@@ -225,6 +235,86 @@ export function resolveWorkspacePolicy(settings = {}, context = {}) {
   }
 }
 
+export function normalizeSessionDefaults(value = {}) {
+  if (value === undefined) value = {}
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new TypeError('sessionDefaults must be an object')
+  }
+  for (const key of Object.keys(value)) {
+    if (!SESSION_RUNTIME_FIELDS.has(key)) throw new TypeError(`sessionDefaults has an unknown field: ${key}`)
+  }
+  const normalized = { ...DEFAULT_REVIEW_SETTINGS.sessionDefaults }
+  if (value.permissionPreset !== undefined) {
+    if (typeof value.permissionPreset !== 'string' || !SESSION_RUNTIME_PERMISSION_PRESETS.has(value.permissionPreset)) {
+      throw new TypeError('sessionDefaults.permissionPreset must be danger-full-access or workspace-write')
+    }
+    normalized.permissionPreset = value.permissionPreset
+  }
+  if (value.subagents !== undefined) {
+    if (typeof value.subagents !== 'boolean') throw new TypeError('sessionDefaults.subagents must be a boolean')
+    normalized.subagents = value.subagents
+  }
+  return normalized
+}
+
+export function normalizeRoleOverrides(value = {}) {
+  if (value === undefined) value = {}
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new TypeError('roleOverrides must be an object keyed by built-in collaboration role')
+  }
+  const overrides = {}
+  for (const [roleId, raw] of Object.entries(value)) {
+    if (!COLLAB_ROLE_IDS.includes(roleId)) throw new TypeError(`roleOverrides has unknown role: ${roleId}`)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
+      throw new TypeError(`roleOverrides.${roleId} must be an object`)
+    }
+    for (const key of Object.keys(raw)) {
+      if (!SESSION_RUNTIME_FIELDS.has(key)) throw new TypeError(`roleOverrides.${roleId} has an unknown field: ${key}`)
+    }
+    const override = {}
+    if (raw.permissionPreset !== undefined) {
+      if (typeof raw.permissionPreset !== 'string' || !SESSION_RUNTIME_PERMISSION_PRESETS.has(raw.permissionPreset)) {
+        throw new TypeError(`roleOverrides.${roleId}.permissionPreset must be danger-full-access or workspace-write`)
+      }
+      override.permissionPreset = raw.permissionPreset
+    }
+    if (raw.subagents !== undefined) {
+      if (typeof raw.subagents !== 'boolean') throw new TypeError(`roleOverrides.${roleId}.subagents must be a boolean`)
+      override.subagents = raw.subagents
+    }
+    overrides[roleId] = override
+  }
+  return overrides
+}
+
+// Only session runtime lives here: task accessMode/writeScopes stay with resolveCollabRoleAccess.
+export function resolveSessionRuntime(roleId, settings = {}, explicit) {
+  const defaults = normalizeSessionDefaults(settings?.sessionDefaults)
+  const overrides = normalizeRoleOverrides(settings?.roleOverrides)
+  const override = typeof roleId === 'string' && Object.hasOwn(overrides, roleId) ? overrides[roleId] : undefined
+  let explicitPermissionPreset
+  let explicitSubagents
+  if (explicit !== undefined) {
+    if (!explicit || typeof explicit !== 'object' || Array.isArray(explicit)) throw new TypeError('explicit session runtime must be an object')
+    if (explicit.permissionPreset !== undefined) {
+      if (typeof explicit.permissionPreset !== 'string' || !SESSION_RUNTIME_PERMISSION_PRESETS.has(explicit.permissionPreset)) {
+        throw new TypeError('explicit permissionPreset must be danger-full-access or workspace-write')
+      }
+      explicitPermissionPreset = explicit.permissionPreset
+    }
+    if (explicit.subagents !== undefined) {
+      if (typeof explicit.subagents !== 'boolean') throw new TypeError('explicit subagents must be a boolean')
+      explicitSubagents = explicit.subagents
+    }
+  }
+  const permissionPreset = explicitPermissionPreset ?? override?.permissionPreset ?? defaults.permissionPreset
+  const subagents = explicitSubagents ?? override?.subagents ?? defaults.subagents
+  const source = explicitPermissionPreset !== undefined || explicitSubagents !== undefined
+    ? 'explicit'
+    : override ? 'roleOverrides' : 'sessionDefaults'
+  return { permissionPreset, subagents, roleId, source }
+}
+
 export function normalizeSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('settings must be an object')
   const merged = { ...DEFAULT_REVIEW_SETTINGS, ...value, schedulingPolicy: SCHEDULING_POLICY }
@@ -250,6 +340,8 @@ export function normalizeSettings(value = {}) {
   if (!['danger-full-access', 'workspace-write'].includes(settings.spawnPermissionPreset)) {
     throw new TypeError('spawnPermissionPreset must be danger-full-access or workspace-write')
   }
+  settings.sessionDefaults = normalizeSessionDefaults(settings.sessionDefaults)
+  settings.roleOverrides = normalizeRoleOverrides(settings.roleOverrides)
   if (!settings.roleDefaultAccessModes || typeof settings.roleDefaultAccessModes !== 'object' || Array.isArray(settings.roleDefaultAccessModes)) {
     throw new TypeError('roleDefaultAccessModes must be an object')
   }
@@ -349,12 +441,20 @@ export function resolveReviewStateFile(config = {}) {
 }
 
 function blankState(config) {
-  return { version: FORMAT_VERSION, settings: initialSettings(config), requests: [] }
+  return { version: FORMAT_VERSION, schemaVersion: STATE_SCHEMA_VERSION, settings: initialSettings(config), requests: [] }
 }
 
 function validateState(value, config) {
   if (!value || typeof value !== 'object' || value.version !== FORMAT_VERSION || !Array.isArray(value.requests)) {
     throw new TypeError('review state has an unsupported or invalid format')
+  }
+  if (value.schemaVersion !== undefined && value.schemaVersion !== STATE_SCHEMA_VERSION) {
+    throw new TypeError('review state has an unsupported schemaVersion')
+  }
+  const rawSettings = value.settings && typeof value.settings === 'object' && !Array.isArray(value.settings) ? value.settings : {}
+  const markers = {
+    explicitSpawnPermissionPreset: Object.hasOwn(rawSettings, 'spawnPermissionPreset'),
+    explicitReviewFullAccess: Object.hasOwn(rawSettings, 'reviewFullAccess'),
   }
   const settings = normalizeSettings(value.settings)
   for (const request of value.requests) {
@@ -363,12 +463,42 @@ function validateState(value, config) {
       throw new TypeError('review state contains an invalid request record')
     }
   }
-  return { version: FORMAT_VERSION, settings, requests: value.requests }
+  const state = {
+    version: FORMAT_VERSION,
+    ...(value.schemaVersion === STATE_SCHEMA_VERSION ? { schemaVersion: STATE_SCHEMA_VERSION } : {}),
+    settings,
+    requests: value.requests,
+  }
+  Object.defineProperty(state, LEGACY_STATE_MARKERS, { value: markers, enumerable: false })
+  return state
+}
+
+export function migrateLegacyRuntimeSettings(state) {
+  if (!state || state.schemaVersion === STATE_SCHEMA_VERSION) return false
+  const settings = state.settings
+  const markers = state[LEGACY_STATE_MARKERS]
+  let permissionPreset
+  if (markers?.explicitSpawnPermissionPreset) {
+    permissionPreset = settings.spawnPermissionPreset === 'workspace-write' ? 'workspace-write' : 'danger-full-access'
+  } else if (markers?.explicitReviewFullAccess) {
+    permissionPreset = settings.reviewFullAccess === false ? 'workspace-write' : 'danger-full-access'
+  } else {
+    permissionPreset = settings.sessionDefaults?.permissionPreset || 'danger-full-access'
+  }
+  settings.sessionDefaults = normalizeSessionDefaults({ permissionPreset, subagents: settings.reviewSubagents })
+  settings.roleOverrides = {}
+  state.schemaVersion = STATE_SCHEMA_VERSION
+  return true
+}
+
+function fileOps(config) {
+  const custom = config?.fileOps
+  return custom ? { ...DEFAULT_FILE_OPS, ...custom } : DEFAULT_FILE_OPS
 }
 
 async function readState(file, config) {
   try {
-    return validateState(JSON.parse(await readFile(file, 'utf8')), config)
+    return validateState(JSON.parse(await fileOps(config).readFile(file, 'utf8')), config)
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
     return blankState(config)
@@ -385,21 +515,35 @@ function withFileLock(file, operation) {
   })
 }
 
-async function writeState(file, state) {
-  await mkdir(path.dirname(file), { recursive: true })
+async function writeState(file, state, config) {
+  const io = fileOps(config)
+  await io.mkdir(path.dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
-    await rename(temporary, file)
+    await io.writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+    await io.rename(temporary, file)
   } catch (error) {
-    await rm(temporary, { force: true }).catch(() => {})
+    await io.rm(temporary, { force: true }).catch(() => {})
     throw error
   }
 }
 
 export async function loadReviewState(config = {}) {
   const file = resolveReviewStateFile(config)
-  return withFileLock(file, async () => structuredClone(await readState(file, config)))
+  return withFileLock(file, async () => {
+    if (migratedStateCache.has(file)) return structuredClone(migratedStateCache.get(file))
+    const state = await readState(file, config)
+    if (migrateLegacyRuntimeSettings(state)) {
+      try {
+        await writeState(file, state, config)
+      } catch (error) {
+        if (!READ_ONLY_MIGRATION_ERROR_CODES.has(error?.code)) throw error
+        config.logger?.warn?.(`session-collab: settings migration could not be persisted yet: ${error?.message || error}`)
+        migratedStateCache.set(file, structuredClone(state))
+      }
+    }
+    return structuredClone(state)
+  })
 }
 
 export async function updateReviewState(config = {}, update) {
@@ -407,9 +551,11 @@ export async function updateReviewState(config = {}, update) {
   const file = resolveReviewStateFile(config)
   return withFileLock(file, async () => {
     const state = await readState(file, config)
+    migrateLegacyRuntimeSettings(state)
     const result = update(state)
     state.settings = normalizeSettings(state.settings)
-    await writeState(file, state)
+    await writeState(file, state, config)
+    migratedStateCache.delete(file)
     return structuredClone(result)
   })
 }
@@ -430,9 +576,16 @@ export async function saveSettings(config = {}, patch = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new TypeError('settings patch must be an object')
   for (const key of Object.keys(patch)) {
     if (!SETTING_KEYS.has(key)) throw new TypeError(`unknown review setting: ${key}`)
+    if (LEGACY_PERMISSION_SETTING_KEYS.has(key)) throw new TypeError(`legacy review permission setting is read-only: ${key}`)
   }
   return updateReviewState(config, (state) => {
-    state.settings = normalizeSettings({ ...state.settings, ...patch })
+    const next = { ...patch }
+    if (Object.hasOwn(next, 'sessionDefaults')) {
+      if (!next.sessionDefaults || typeof next.sessionDefaults !== 'object' || Array.isArray(next.sessionDefaults)) throw new TypeError('sessionDefaults must be an object')
+      // A partial runtime patch updates only the named defaults; it must not silently reset the other field.
+      next.sessionDefaults = { ...state.settings.sessionDefaults, ...next.sessionDefaults }
+    }
+    state.settings = normalizeSettings({ ...state.settings, ...next })
     return state.settings
   })
 }

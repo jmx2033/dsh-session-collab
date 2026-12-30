@@ -169,7 +169,7 @@ export function apply(ctx, config = {}) {
     chatServiceAvailable = false
   }
   const chatStore = new ChatStore({ filePath: resolveChatFile({ stateFile: service.store.filePath }) })
-  const chats = createChatService({ ctx, store: chatStore, registerChatMessage: service.registerChatMessage })
+  const chats = createChatService({ ctx, store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions })
   service.chats = chats
   service.chatStore = chatStore
   service.sessionApi = {
@@ -453,7 +453,7 @@ export function apply(ctx, config = {}) {
   if (chatServiceAvailable) {
   register(ctx, service, {
     name: 'peer_chat_send',
-    description: '发送一条同砚对等对话消息（非协作任务消息，不改变任务状态、不需要 collab_finish）。to 为目标主会话 ID，必须在线且与当前会话同工作区；支持 threadId/replyTo/requestId/newThread。',
+    description: '发送一条同砚对等对话消息（非协作任务消息，不改变任务状态、不需要 collab_finish）。to 为目标主会话 ID，必须在线且与当前会话同工作区；roleSessions 创建的 role session 不可作为 from 或 to；支持 threadId/replyTo/requestId/newThread。',
     parameters: {
       type: 'object',
       properties: {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, listCreatedReviewSessionIds, loadReviewState, loadSettings, saveSettings, updateReviewState } from './settings.js'
+import { REVIEW_PRESET, FALLBACK_REVIEW_PRESET, DEFAULT_REVIEW_SETTINGS, listCreatedReviewSessionIds, loadReviewState, loadSettings, resolveSessionRuntime, saveSettings, updateReviewState } from './settings.js'
 import { normalizeAccessControl } from './collaboration.js'
 import { buildCollabSessionTitleForRole, collabRolePolicyForDefinition, getBuiltinCollabRole, resolveCollabRoleAccess } from './collab-roles.js'
 import { listCustomRoles, normalizeModelRoute, resolveConfiguredCollabRole, saveCustomRole, softDeleteCustomRole } from './collab-role-config.js'
@@ -138,10 +138,10 @@ async function enableReviewTeamMode(ctx, agent, sessionId, enabled = true) {
   }
 }
 
-async function applyReviewPermissionMode(ctx, agent, sessionId, fullAccess = true) {
+async function applyReviewPermissionMode(ctx, agent, sessionId, preset = 'danger-full-access') {
   const permissionPresets = hostService(ctx, 'permissionPresets')
   if (typeof permissionPresets?.set !== 'function') return false
-  let name = fullAccess === false ? 'workspace-write' : 'danger-full-access'
+  let name = preset === 'workspace-write' ? 'workspace-write' : 'danger-full-access'
   try {
     if (typeof permissionPresets.resolve === 'function') {
       try {
@@ -163,9 +163,25 @@ async function applyReviewPermissionMode(ctx, agent, sessionId, fullAccess = tru
   }
 }
 
-async function applyReviewSessionModes(ctx, agent, sessionId, settings) {
-  await enableReviewTeamMode(ctx, agent, sessionId, settings?.reviewSubagents !== false)
-  await applyReviewPermissionMode(ctx, agent, sessionId, settings?.reviewFullAccess !== false)
+async function applySessionRuntimeMode(ctx, agent, sessionId, effective) {
+  await enableReviewTeamMode(ctx, agent, sessionId, effective?.subagents !== false)
+  await applyReviewPermissionMode(ctx, agent, sessionId, effective?.permissionPreset)
+}
+
+function isCompleteSessionRuntime(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value)
+    && (value.permissionPreset === 'danger-full-access' || value.permissionPreset === 'workspace-write')
+    && typeof value.subagents === 'boolean')
+}
+
+function sessionRuntimeSnapshot(roleId, settings) {
+  const effective = resolveSessionRuntime(roleId, settings)
+  return {
+    permissionPreset: effective.permissionPreset,
+    subagents: effective.subagents,
+    roleId,
+    source: effective.source === 'roleOverrides' ? 'roleOverrides' : 'sessionDefaults',
+  }
 }
 
 function modelIdentity(value) {
@@ -532,10 +548,23 @@ export async function acquireReviewAgent(ctx, id, review, config) {
       ctx.logger?.warn?.(`review session ${id} could not persist its model selection (${error.message}); using its live route ${after.provider}/${after.model}`)
     }
   }
-  const reviewSettings = config === undefined
-    ? { reviewFullAccess: true, reviewSubagents: true }
-    : await loadSettings(config)
-  await applyReviewSessionModes(ctx, agent, id, reviewSettings)
+  let effective
+  if (config === undefined) {
+    // Without config we must not read the host's real reviews.json; only the safe defaults apply.
+    effective = resolveSessionRuntime('review', DEFAULT_REVIEW_SETTINGS)
+    ctx.logger?.warn?.(`session-collab: sessionRuntime missing for ${id}; falling back to current settings`)
+  } else {
+    const state = await loadReviewState({ ...config, logger: config.logger || ctx.logger })
+    const record = state.requests.filter(row => row && row.sessionId === id && row.status === 'delegated').at(-1)
+    if (isCompleteSessionRuntime(record?.sessionRuntime)) {
+      effective = record.sessionRuntime
+    } else {
+      const roleId = record ? (record.origin === 'spawn' ? (record.collabRoleId || 'review') : 'review') : 'review'
+      effective = resolveSessionRuntime(roleId, state.settings)
+      ctx.logger?.warn?.(`session-collab: sessionRuntime missing for ${id}; falling back to current settings`)
+    }
+  }
+  await applySessionRuntimeMode(ctx, agent, id, effective)
   return agent
 }
 
@@ -582,6 +611,25 @@ function requestRecord(state, requesterId, requestId) {
 }
 
 export function createReviewService(ctx, config = {}, service, archiver) {
+  const settingsConfig = { ...config, logger: config.logger || ctx.logger }
+
+  async function persistSessionRuntime(record, roleId) {
+    if (isCompleteSessionRuntime(record.sessionRuntime)) return record.sessionRuntime
+    const snapshot = sessionRuntimeSnapshot(roleId, await loadSettings(settingsConfig))
+    record.sessionRuntime = snapshot
+    try {
+      await updateReviewState(settingsConfig, next => {
+        const stored = requestRecord(next, record.requesterId, record.requestId)
+        if (!stored) return false
+        if (!isCompleteSessionRuntime(stored.sessionRuntime)) stored.sessionRuntime = snapshot
+        return true
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: sessionRuntime could not be persisted for ${record.sessionId}: ${error?.message || error}`)
+    }
+    return snapshot
+  }
+
   function failureText(error) {
     return error instanceof Error ? `${error.name || 'Error'}: ${error.message}` : String(error)
   }
@@ -589,7 +637,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
   async function getSettings() {
     const started = Date.now()
     const [settingsResult, providersResult, presetsResult] = await Promise.allSettled([
-      loadSettings(config), providerCatalog(ctx), availablePresets(ctx),
+      loadSettings(settingsConfig), providerCatalog(ctx), availablePresets(ctx),
     ])
     for (const [label, result] of [['settings', settingsResult], ['providers', providersResult], ['presets', presetsResult]]) {
       if (result.status === 'rejected') {
@@ -608,7 +656,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   async function updateSettings(patch) {
     const [settingsResult, providersResult, presetsResult] = await Promise.allSettled([
-      saveSettings(config, patch), providerCatalog(ctx), availablePresets(ctx),
+      saveSettings(settingsConfig, patch), providerCatalog(ctx), availablePresets(ctx),
     ])
     if (settingsResult.status !== 'fulfilled') {
       ctx.logger?.warn?.(`session-collab: updateSettings save failed: ${failureText(settingsResult.reason)}`)
@@ -642,7 +690,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       effectivePreset = await resolveReviewPreset(ctx, role.defaultAgentPreset)
       record.preset = effectivePreset
       record.agentPresetId = effectivePreset
-      await updateReviewState(config, next => {
+      await updateReviewState(settingsConfig, next => {
         const stored = requestRecord(next, requesterId, requestId)
         if (!stored) return false
         stored.preset = effectivePreset
@@ -704,7 +752,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           && EFFORT_PRIORITY.includes(current.reasoningEffort)) {
           record.modelRoute = { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort }
           record.modelRouteExplicit = false
-          await updateReviewState(config, next => {
+          await updateReviewState(settingsConfig, next => {
             const stored = requestRecord(next, requesterId, requestId)
             if (!stored) return false
             stored.modelRoute = record.modelRoute
@@ -714,8 +762,8 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
       } catch {}
     }
-    const spawnSettings = await loadSettings(config)
-    await applyReviewPermissionMode(ctx, targetAgent, record.sessionId, spawnSettings.spawnPermissionPreset !== 'workspace-write')
+    const effectiveRuntime = await persistSessionRuntime(record, record.collabRoleId || 'review')
+    await applySessionRuntimeMode(ctx, targetAgent, record.sessionId, effectiveRuntime)
     await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
     await service.initialize?.()
 
@@ -759,7 +807,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       ...(record.modelRoute ? { modelRoute: record.modelRoute } : {}),
       duplicateRequest: Boolean(receipt.duplicateRequest),
     }
-    await updateReviewState(config, next => {
+    await updateReviewState(settingsConfig, next => {
       const stored = requestRecord(next, requesterId, requestId)
       if (!stored) throw new Error('collaboration request record disappeared before receipt persistence')
       stored.status = 'delegated'
@@ -784,7 +832,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
     return requestLock(lockKey, async () => {
       await service?.assertAutonomyBudget?.({ requestId }, exec)
-      let state = await loadReviewState(config)
+      let state = await loadReviewState(settingsConfig)
       let record = requestRecord(state, requesterId, requestId)
       if (record && record.fingerprint !== fingerprint) {
         throw new Error('requestId was already used for a different review request')
@@ -794,6 +842,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
           await archiver.restore(record.sessionId)
         }
+        await persistSessionRuntime(record, record.origin === 'spawn' ? (record.collabRoleId || 'review') : 'review')
         return { ...record.receipt, duplicateRequest: true }
       }
       if (record && record.origin === 'spawn') {
@@ -801,7 +850,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       }
       if (record && !record.sessionTitle) {
         record.sessionTitle = reviewSessionTitle(await sourceSessionTitle(ctx, sourceSessionId), sourceSessionId, record.review?.repoPath)
-        await updateReviewState(config, next => {
+        await updateReviewState(settingsConfig, next => {
           const stored = requestRecord(next, requesterId, requestId)
           if (!stored || stored.sessionTitle) return false
           stored.sessionTitle = record.sessionTitle
@@ -810,7 +859,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       }
 
       if (!record) {
-        const settings = await loadSettings(config)
+        const settings = await loadSettings(settingsConfig)
         const workspace = await resolveReviewWorkspace(ctx, { ...args, sourceSessionId }, settings, exec)
         const catalog = await providerCatalog(ctx)
         const route = await chooseRoutePlan(ctx, catalog, settings)
@@ -839,10 +888,11 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           workspaceId: workspace.workspaceId,
           review,
           sessionTitle,
+          sessionRuntime: sessionRuntimeSnapshot('review', settings),
           status: 'creating',
           createdAt: new Date().toISOString(),
         }
-        await updateReviewState(config, next => {
+        await updateReviewState(settingsConfig, next => {
           const raced = requestRecord(next, requesterId, requestId)
           if (raced) throw new Error('review request reservation changed unexpectedly')
           next.requests.push(record)
@@ -857,7 +907,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       const effectivePreset = await resolveReviewPreset(ctx, reviewPresetOf(record.review))
       if (record.review.preset !== effectivePreset) {
         record.review = { ...record.review, preset: effectivePreset }
-        await updateReviewState(config, next => {
+        await updateReviewState(settingsConfig, next => {
           const stored = requestRecord(next, requesterId, requestId)
           if (!stored) return false
           stored.review = { ...stored.review, preset: effectivePreset }
@@ -906,7 +956,8 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
       }
       await applyReviewSessionTitle(ctx, controller, record.sessionId, record.sessionTitle)
-      await applyReviewSessionModes(ctx, agent, record.sessionId, await loadSettings(config))
+      const effectiveRuntime = await persistSessionRuntime(record, 'review')
+      await applySessionRuntimeMode(ctx, agent, record.sessionId, effectiveRuntime)
       await service.initialize?.()
       const previous = service.store && (await service.store.list()).find(row => row.requesterId === requesterId && row.requestId === requestId)
       if (previous) record.review = previous.review || record.review
@@ -932,7 +983,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         review: record.review,
         duplicateRequest: Boolean(receipt.duplicateRequest),
       }
-      await updateReviewState(config, next => {
+      await updateReviewState(settingsConfig, next => {
         const stored = requestRecord(next, requesterId, requestId)
         if (!stored) throw new Error('review request record disappeared before receipt persistence')
         stored.status = 'delegated'
@@ -971,7 +1022,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
     let resumeLegacy = false
     const outcome = await requestLock(lockKey, async () => {
       await service?.assertAutonomyBudget?.({ requestId }, exec)
-      let state = await loadReviewState(config)
+      let state = await loadReviewState(settingsConfig)
       let record = requestRecord(state, requesterId, requestId)
       if (record) {
         const recordRoleId = record.collabRoleId || 'review'
@@ -1006,6 +1057,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
             if (typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
             await archiver.restore(record.sessionId)
           }
+          await persistSessionRuntime(record, record.collabRoleId || 'review')
           return { ...record.receipt, ...(record.roleTag !== undefined ? { roleTag: record.roleTag } : {}), duplicateRequest: true }
         }
         if (record.origin !== 'spawn') {
@@ -1021,7 +1073,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       let requestedModelRoute
       let resolvedModelRoute
       let fingerprint
-      const spawnSettings = await loadSettings(config)
+      const spawnSettings = await loadSettings(settingsConfig)
       try {
         role = await resolveConfiguredCollabRole(config, args?.collabRoleId)
         if (!role.custom && spawnSettings.roleDefaultAccessModes?.[role.id]) {
@@ -1076,12 +1128,13 @@ export function createReviewService(ctx, config = {}, service, archiver) {
           accessMode: access.accessMode,
           writeScopes: access.writeScopes,
           sessionTitle,
+          sessionRuntime: sessionRuntimeSnapshot(role.id, spawnSettings),
           preset: effectivePreset,
           agentPresetId: effectivePreset,
           status: 'creating',
           createdAt: new Date().toISOString(),
         }
-        await updateReviewState(config, next => {
+        await updateReviewState(settingsConfig, next => {
           const raced = requestRecord(next, requesterId, requestId)
           if (raced) throw new Error('collaboration request reservation changed unexpectedly')
           next.requests.push(record)
@@ -1097,7 +1150,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
   async function backfillReviewTitles() {
     const controller = hostService(ctx, 'sessionController')
     if (typeof controller?.rename !== 'function') return { renamed: 0, failed: 0 }
-    const state = await loadReviewState(config)
+    const state = await loadReviewState(settingsConfig)
     const delegated = state.requests.filter(record => record && typeof record.sessionId === 'string' && record.status === 'delegated' && record.origin !== 'spawn')
     // 已记录过 sessionTitle 的请求无需每次启动复核：回填只为补历史上缺失的标题。
     // 每条记录都要查一次会话投影，量大且老会话会触发宿主冷读，所以只处理真正缺标题的记录。
@@ -1167,7 +1220,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
       }
       renamed += 1
       try {
-        await updateReviewState(config, next => {
+        await updateReviewState(settingsConfig, next => {
           const stored = next.requests.find(row => row.sessionId === record.sessionId)
           if (!stored || stored.sessionTitle === title) return false
           stored.sessionTitle = title
@@ -1181,7 +1234,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
   async function refreshReviewRoutes(review) {
     if (!review || !review.provider || !review.model || !EFFORT_PRIORITY.includes(review.reasoningEffort)) return undefined
     const catalog = await providerCatalog(ctx)
-    const settings = await loadSettings(config)
+    const settings = await loadSettings(settingsConfig)
     const pool = await routePool(ctx, catalog, fallbackCandidates(settings))
     const primary = { provider: review.provider, model: review.model, reasoningEffort: review.reasoningEffort }
     return fallbackFields(orderedFallbackRoutes(pool, primary))
@@ -1189,19 +1242,19 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   return {
     getSettings,
-    getSnapshotSettings: async () => ({ settings: await loadSettings(config) }),
+    getSnapshotSettings: async () => ({ settings: await loadSettings(settingsConfig) }),
     updateSettings,
     create,
     spawn,
     refreshReviewRoutes,
     backfillReviewTitles,
-    listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(config),
+    listCreatedReviewSessionIds: () => listCreatedReviewSessionIds(settingsConfig),
     listCustomCollabRoles: () => listCustomRoles(config),
     saveCustomCollabRole: input => saveCustomRole(config, input),
     deleteCustomCollabRole: id => softDeleteCustomRole(config, id),
     restoreReviewTarget: async (sessionId, afterRestore, options) => {
       if (!archiver || typeof archiver.restore !== 'function') throw new Error('review archive restore API is unavailable')
-      const created = await listCreatedReviewSessionIds(config)
+      const created = await listCreatedReviewSessionIds(settingsConfig)
       if (!created.includes(sessionId)) throw new Error(`session ${sessionId} has no verified review provenance`)
       return archiver.restore(sessionId, afterRestore, options)
     },

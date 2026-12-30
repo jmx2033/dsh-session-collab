@@ -47,7 +47,7 @@ function primaryHeader(snapshot, id) {
   return header
 }
 
-export function createChatService({ ctx, store, getService, registerChatMessage } = {}) {
+export function createChatService({ ctx, store, getService, registerChatMessage, roleSessions } = {}) {
   const chatStore = store ?? new ChatStore({ filePath: resolveChatFile({ stateFile: ctx?.config?.stateFile }) })
   const get = key => {
     try {
@@ -60,6 +60,34 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
   const registry = () => get('workspaceRegistry')
   const query = () => get('sessionQuery')
 
+  // Role sessions (router/worker created by roleSessions.ensure) must never be
+  // addressed by peer chat: a chat turn there would collide with their task loop.
+  async function roleSessionIds() {
+    const source = roleSessions ?? get('roleSessions')
+    if (typeof source?.list !== 'function') return new Set()
+    let records
+    try {
+      records = await source.list()
+    } catch {
+      throw chatError('CHAT_ROLE_STATE_UNAVAILABLE', 'role session state is unavailable')
+    }
+    const ids = new Set()
+    for (const record of Array.isArray(records) ? records : []) {
+      if (typeof record?.sessionId === 'string') ids.add(record.sessionId)
+      for (const retired of Array.isArray(record?.retiredSessions) ? record.retiredSessions : []) {
+        if (typeof retired?.sessionId === 'string') ids.add(retired.sessionId)
+      }
+    }
+    return ids
+  }
+
+  function withoutRoleThreads(summary, roleIds) {
+    if (!roleIds.size) return summary
+    const threads = summary.threads.filter(thread => !roleIds.has(thread.a) && !roleIds.has(thread.b))
+    if (threads.length === summary.threads.length) return summary
+    return { threads, unreadTotal: threads.reduce((total, thread) => total + thread.unread, 0) }
+  }
+
   async function readHeader(id) {
     if (typeof id !== 'string' || !SESSION_ID.test(id)) return undefined
     const reader = query()
@@ -71,8 +99,11 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
     }
   }
 
-  async function verifyPrimarySession(id) {
+  async function verifyPrimarySession(id, knownRoleIds) {
     if (typeof id !== 'string' || !SESSION_ID.test(id)) throw chatError('CHAT_NOT_PRIMARY', 'session must be a primary session id')
+    if ((knownRoleIds ?? await roleSessionIds()).has(id)) {
+      throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'role sessions created by roleSessions cannot use peer chat')
+    }
     const header = await readHeader(id)
     if (!header) throw chatError('CHAT_NOT_PRIMARY', 'session must exist and be a primary session, not a subagent')
     return header
@@ -113,7 +144,10 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
 
   async function send(from, args) {
     if (typeof from !== 'string' || !SESSION_ID.test(from)) throw chatError('CHAT_NOT_PRIMARY', 'sender must be a primary session')
+    const roleIds = await roleSessionIds()
+    if (roleIds.has(from)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'role sessions created by roleSessions cannot use peer chat')
     const input = normalizeSendArgs(from, args)
+    if (roleIds.has(input.to)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'peer chat cannot target a role session')
     const fingerprint = requestFingerprint(input)
 
     // Idempotency is checked before any target-state validation so a retry after
@@ -133,7 +167,7 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
     if (!archivedBefore) throw chatError('CHAT_ARCHIVE_STATE_UNAVAILABLE', 'archived session state is unavailable')
     if (archivedBefore.includes(input.to)) throw chatError('CHAT_TARGET_ARCHIVED', 'target session is archived')
 
-    const fromHeader = await verifyPrimarySession(from)
+    const fromHeader = await verifyPrimarySession(from, roleIds)
     const toHeader = await readHeader(input.to)
     if (!toHeader) throw chatError('CHAT_TARGET_NOT_FOUND', 'target session does not exist or is not a primary session')
     const fromCwd = normalizeCwd(fromHeader.cwd)
@@ -267,6 +301,8 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
 
   async function read(from, args = {}) {
     if (typeof from !== 'string' || !SESSION_ID.test(from)) throw chatError('CHAT_NOT_PRIMARY', 'reader must be a primary session')
+    const roleIds = await roleSessionIds()
+    if (roleIds.has(from)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'role sessions created by roleSessions cannot use peer chat')
     const threadId = typeof args.threadId === 'string' ? args.threadId.trim() : ''
     if (!threadId) throw chatError('CHAT_THREAD_NOT_FOUND', 'threadId is required')
     const after = args.after === undefined ? 0 : args.after
@@ -274,25 +310,37 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
     const limit = args.limit === undefined ? CHAT_LIMITS.READ_DEFAULT_LIMIT : args.limit
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > CHAT_LIMITS.READ_MAX_LIMIT) throw chatError('CHAT_READ_INVALID', 'limit must be between 1 and 200')
     try {
+      const thread = await chatStore.read(state => state.threads[threadId])
+      if (thread && (roleIds.has(thread.a) || roleIds.has(thread.b))) {
+        throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'thread involves a role session')
+      }
       return await chatStore.readThread({ threadId, sessionId: from, after, limit })
     } catch (error) {
       if (error instanceof ChatStoreError) throw chatError(error.code, error.message)
+      if (error?.name === 'ChatError') throw error
       throw chatError('CHAT_STORE_WRITE_FAILED', error instanceof Error ? error.message : String(error))
     }
   }
 
   async function threads(from) {
     if (typeof from !== 'string' || !SESSION_ID.test(from)) throw chatError('CHAT_NOT_PRIMARY', 'reader must be a primary session')
-    const summary = await chatStore.summaryFor(from)
-    return { ok: true, ...summary }
+    const roleIds = await roleSessionIds()
+    if (roleIds.has(from)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'role sessions created by roleSessions cannot use peer chat')
+    return { ok: true, ...withoutRoleThreads(await chatStore.summaryFor(from), roleIds) }
   }
 
   async function threadDelete(from, args = {}) {
     if (typeof from !== 'string' || !SESSION_ID.test(from)) throw chatError('CHAT_NOT_PRIMARY', 'actor must be a primary session')
+    const roleIds = await roleSessionIds()
+    if (roleIds.has(from)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'role sessions created by roleSessions cannot use peer chat')
     if (args.confirm !== true) throw chatError('CHAT_CONFIRM_REQUIRED', 'deleting a chat thread requires confirm: true')
     const threadId = typeof args.threadId === 'string' ? args.threadId.trim() : ''
     if (!threadId) throw chatError('CHAT_THREAD_NOT_FOUND', 'threadId is required')
     try {
+      const thread = await chatStore.read(state => state.threads[threadId])
+      if (thread && (roleIds.has(thread.a) || roleIds.has(thread.b))) {
+        throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'thread involves a role session')
+      }
       const result = await chatStore.deleteThread({ threadId, sessionId: from, confirm: true })
       if (!result?.deleted) throw chatError('CHAT_THREAD_NOT_FOUND', 'thread does not exist')
       return { ok: true, deleted: true, threadId }
@@ -302,5 +350,11 @@ export function createChatService({ ctx, store, getService, registerChatMessage 
     }
   }
 
-  return { store: chatStore, send, read, threads, threadDelete, verifyPrimarySession, summaryFor: from => chatStore.summaryFor(from) }
+  async function summaryFor(from) {
+    const roleIds = await roleSessionIds()
+    if (roleIds.has(from)) return { threads: [], unreadTotal: 0 }
+    return withoutRoleThreads(await chatStore.summaryFor(from), roleIds)
+  }
+
+  return { store: chatStore, send, read, threads, threadDelete, verifyPrimarySession, summaryFor }
 }

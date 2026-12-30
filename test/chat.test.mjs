@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ChatStore } from '../chat-store.js'
@@ -9,7 +9,7 @@ import { createChatService } from '../chat.js'
 const ALICE = 'session-alice'
 const BOB = 'session-bob'
 
-async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl } = {}) {
+async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl, roleSessions } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-chat-'))
   t.after(async () => {
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -36,6 +36,7 @@ async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/re
   const service = createChatService({
     store,
     registerChatMessage: (messageId, info) => registered.push({ messageId, ...info }),
+    roleSessions,
     getService: key => {
       if (key === 'agents') return agentsImpl ?? { get: id => liveAgents.get(id) }
       if (key === 'workspaceRegistry') return archiveState.available ? { archivedSessionIds: archiveState.ids } : undefined
@@ -216,4 +217,87 @@ test('chat thread delete requires confirm, forbids non-participants and removes 
   assert.equal(state.threads[first.thread.id], undefined)
   assert.equal(Object.keys(state.messages).length, 0)
   await assert.rejects(() => service.threadDelete(ALICE, { threadId: first.thread.id, confirm: true }), error => error?.code === 'CHAT_THREAD_NOT_FOUND')
+})
+
+const ROLE = 'session-role-worker'
+const ROLE_RETIRED = 'session-role-retired'
+const roleForbidden = error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN'
+
+test('chat rejects role session as target without persisting, followup or agent acquire', async t => {
+  // ROLE is not live and not archived: the role check must win before live/archive state.
+  const roleSessions = { list: async () => [{ roleId: 'jingwei-worker', sessionId: ROLE, retiredSessions: [{ sessionId: ROLE_RETIRED }] }] }
+  const { service, followups, registered, store, file } = await setup(t, { live: [ALICE, BOB], roleSessions })
+  await assert.rejects(() => service.send(ALICE, sendArgs(ROLE, 'to role')), roleForbidden)
+  await assert.rejects(() => service.send(ALICE, sendArgs(ROLE, 'to role', { requestId: 'req-role' })), roleForbidden)
+  await assert.rejects(() => service.send(ALICE, sendArgs(ROLE_RETIRED, 'to retired role')), roleForbidden)
+  await assert.rejects(() => service.send(ALICE, sendArgs(ROLE, 'to role', { newThread: true })), roleForbidden)
+  assert.equal(followups.length, 0)
+  assert.equal(registered.length, 0)
+  const exists = await stat(file).then(() => true, () => false)
+  assert.equal(exists, false, 'chats.json must not be written when a role target is rejected')
+  const state = await store.read(state => state)
+  assert.equal(Object.keys(state.messages).length, 0)
+  assert.equal(Object.keys(state.threads).length, 0)
+})
+
+test('chat rejects role session as sender, reader and thread actor', async t => {
+  const roleSessions = { list: async () => [{ roleId: 'jingwei-worker', sessionId: ROLE }] }
+  const { service, followups, registered, store } = await setup(t, { live: [ALICE, BOB, ROLE], roleSessions })
+  await assert.rejects(() => service.send(ROLE, sendArgs(ALICE, 'from role')), roleForbidden)
+  await assert.rejects(() => service.send(ROLE, sendArgs(BOB, 'from role', { requestId: 'req-from-role' })), roleForbidden)
+  await assert.rejects(() => service.read(ROLE, { threadId: 'thread-any' }), roleForbidden)
+  await assert.rejects(() => service.threads(ROLE), roleForbidden)
+  await assert.rejects(() => service.threadDelete(ROLE, { threadId: 'thread-any', confirm: true }), roleForbidden)
+  await assert.rejects(() => service.verifyPrimarySession(ROLE), roleForbidden)
+  assert.equal(followups.length, 0)
+  assert.equal(registered.length, 0)
+  const state = await store.read(state => state)
+  assert.equal(Object.keys(state.messages).length, 0)
+  assert.equal(Object.keys(state.threads).length, 0)
+})
+
+test('chat hides and refuses threads that involve a role session while normal peer chat keeps working', async t => {
+  const roleState = { records: [] }
+  const roleSessions = { list: async () => roleState.records }
+  const { service, followups, store, file } = await setup(t, {
+    live: [ALICE, BOB, ROLE], roleSessions,
+    cwd: { [ALICE]: 'D:/repo', [BOB]: 'D:/repo', [ROLE]: 'D:/repo' },
+  })
+  // Threads persisted before the role record existed (the 1.8.0 leak) stay in the store.
+  const legacy = await service.send(ALICE, sendArgs(ROLE, 'legacy to role'))
+  await service.send(ROLE, sendArgs(ALICE, 'legacy from role', { threadId: legacy.thread.id }))
+  const normal = await service.send(ALICE, sendArgs(BOB, 'normal peer'))
+  roleState.records = [{ roleId: 'jingwei-worker', sessionId: ROLE }]
+  const fileBefore = await readFile(file, 'utf8')
+  await assert.rejects(() => service.read(ALICE, { threadId: legacy.thread.id }), roleForbidden)
+  await assert.rejects(() => service.send(ALICE, sendArgs(ROLE, 'again', { threadId: legacy.thread.id })), roleForbidden)
+  await assert.rejects(() => service.send(ROLE, sendArgs(ALICE, 'again')), roleForbidden)
+  await assert.rejects(() => service.threadDelete(ALICE, { threadId: legacy.thread.id, confirm: true }), roleForbidden)
+  assert.equal(await readFile(file, 'utf8'), fileBefore, 'rejected role reads/sends/deletes must not touch chats.json')
+  const list = await service.threads(ALICE)
+  assert.deepEqual(list.threads.map(thread => thread.id), [normal.thread.id])
+  assert.equal(list.unreadTotal, 1)
+  const summary = await service.summaryFor(ALICE)
+  assert.deepEqual(summary.threads.map(thread => thread.id), [normal.thread.id])
+  assert.equal(summary.unreadTotal, 1)
+  assert.deepEqual(await service.summaryFor(ROLE), { threads: [], unreadTotal: 0 })
+  const state = await store.read(state => state)
+  assert.equal(state.threads[legacy.thread.id].readBy[ALICE], undefined, 'refused read must not advance readBy')
+  assert.equal(state.threads[legacy.thread.id].lastSeq, 2)
+  // Normal primary-session chat is unaffected.
+  const ok = await service.send(ALICE, sendArgs(BOB, 'still works'))
+  assert.equal(ok.ok, true)
+  const page = await service.read(ALICE, { threadId: normal.thread.id })
+  assert.deepEqual(page.messages.map(message => message.seq), [1, 2])
+  assert.equal(followups.length, 4, 'only the legacy sends and the normal sends reached followup')
+})
+
+test('chat fails closed when role session state is unavailable', async t => {
+  const roleSessions = { list: async () => { throw new Error('role state broken') } }
+  const { service, followups } = await setup(t, { roleSessions })
+  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.read(ALICE, { threadId: 'thread-any' }), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.threads(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.summaryFor(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  assert.equal(followups.length, 0)
 })

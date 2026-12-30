@@ -156,6 +156,8 @@ try {
     autoArchiveEnabled: false, archiveConcurrency: 0,
     temporaryArchiveMinutes: 0, reusedArchiveHours: 0, historyRetentionDays: 7,
     schedulingPolicy: 'target-session',
+    sessionDefaults: { permissionPreset: 'workspace-write', subagents: false },
+    roleOverrides: { review: { permissionPreset: 'danger-full-access' }, develop: { subagents: false } },
   }
   const saveResponse = await post('/api/session-collab/settings/update', envelope('session-collab/settings/update', { patch: productPatch }, 'product-save'))
   assert.equal(saveResponse.status, 200)
@@ -170,11 +172,33 @@ try {
     return packet.result.value.settings
   }
   const persisted = await readSettings()
-  for (const [key, value] of Object.entries(productPatch)) assert.equal(persisted[key], value, key)
+  for (const [key, value] of Object.entries(productPatch)) {
+    if (value && typeof value === 'object') assert.deepEqual(persisted[key], value, key)
+    else assert.equal(persisted[key], value, key)
+  }
+  // Legacy permission fields stay readable and untouched by the new session runtime write.
+  assert.equal(persisted.reviewFullAccess, true)
+  assert.equal(persisted.reviewSubagents, true)
+  assert.equal(persisted.spawnPermissionPreset, 'danger-full-access')
+  // The runtime effective for future sessions resolves from the persisted RPC packet only.
+  const { resolveSessionRuntime } = await import('../settings.js')
+  assert.deepEqual(resolveSessionRuntime('review', persisted), { permissionPreset: 'danger-full-access', subagents: false, roleId: 'review', source: 'roleOverrides' })
+  assert.deepEqual(resolveSessionRuntime('develop', persisted), { permissionPreset: 'workspace-write', subagents: false, roleId: 'develop', source: 'roleOverrides' })
+  assert.deepEqual(resolveSessionRuntime('research', persisted), { permissionPreset: 'workspace-write', subagents: false, roleId: 'research', source: 'sessionDefaults' })
+  const serviceSettings = (await service.reviews.getSettings()).settings
+  assert.deepEqual(serviceSettings.sessionDefaults, persisted.sessionDefaults, 'review service reads the same runtime defaults')
+  assert.deepEqual(serviceSettings.roleOverrides, persisted.roleOverrides, 'review service reads the same role overrides')
   for (const patch of [
     { archiveConcurrency: -1 }, { archiveConcurrency: Number.MAX_SAFE_INTEGER + 1 },
     { temporaryArchiveMinutes: 0.5 }, { reusedArchiveHours: '1' },
     { showStats: 'false' }, { maxConcurrent: 2 }, { pinnedCollaborations: [] },
+    { reviewFullAccess: false }, { reviewSubagents: false }, { spawnPermissionPreset: 'workspace-write' },
+    { sessionDefaults: null }, { sessionDefaults: { permissionPreset: 'turbo' } }, { sessionDefaults: { subagents: 'yes' } },
+    { sessionDefaults: { defaultAccessMode: 'write' } }, { roleOverrides: null },
+    { roleOverrides: { 'custom.architect': { permissionPreset: 'danger-full-access' } } }, { roleOverrides: { unknown: {} } },
+    { roleOverrides: { review: { defaultAccessMode: 'write' } } },
+    { roleOverrides: { review: { modelRoute: { provider: 'p', model: 'm' } } } },
+    { roleOverrides: { review: { permissionPreset: 'turbo' } } }, { roleOverrides: { review: { subagents: 'yes' } } },
   ]) {
     const response = await post('/api/session-collab/settings/update', envelope('session-collab/settings/update', { patch }))
     assert.equal(response.status, 200)
