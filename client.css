@@ -426,3 +426,27 @@
 @media (max-width: 390px) {
   .ty-settings-summary { grid-template-columns: 1fr; }
 }
+
+/* 1.8.2 历史档案清理与回收站（颜色全部走主题变量，三主题共用） */
+.ty-history-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ty-archive-cleanup { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 16px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); }
+.ty-archive-cleanup h3, .ty-archive-cleanup h4 { margin: 0; font-size: 15px; }
+.ty-archive-cleanup .ty-note { flex: none; margin: 0; color: var(--ty-muted); font-size: 13px; overflow-wrap: anywhere; }
+.ty-archive-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; margin: 0; padding: 10px 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); }
+.ty-archive-scope legend { padding: 0 4px; font-size: 13px; color: var(--ty-muted); }
+.ty-archive-scope input[type="number"] { width: 96px; min-height: 36px; padding: 6px 8px; color: var(--ty-ink); background: var(--ty-paper); border: 1px solid var(--ty-line); border-radius: var(--ty-radius); font-size: 14px; }
+.ty-archive-statuses { display: flex; flex-wrap: wrap; gap: 8px 16px; flex: 1 1 100%; }
+.ty-archive-actions, .ty-trash-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ty-archive-preview, .ty-archive-result { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-paper); font-size: 13px; overflow-wrap: anywhere; }
+.ty-archive-result { border-color: var(--ty-jade); }
+.ty-trash { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--ty-line); }
+.ty-trash-head { justify-content: space-between; }
+.ty-trash-batch { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-paper); }
+.ty-trash-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; font-size: 13px; }
+.ty-trash-item > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.ty-trash-item .ty-button, .ty-archive-actions .ty-button, .ty-trash-head .ty-button, .ty-history-actions .ty-button { min-height: 44px; }
+@media (max-width: 700px) {
+  .ty-archive-cleanup { padding: 12px; }
+  .ty-archive-cleanup .ty-archive-actions .ty-button, .ty-trash-head .ty-button, .ty-trash-item .ty-button, .ty-history-actions .ty-button { flex: 1 1 auto; }
+  .ty-trash-item > span { flex-basis: 100%; }
+}

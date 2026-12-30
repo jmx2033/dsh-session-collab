@@ -322,8 +322,9 @@ export function describeSessionApi() {
       eventTypes: TASK_EVENT_TYPES,
       eventShape: ['seq (global monotonic integer, starts at 1)', 'taskId', 'type', 'at (ISO-8601)', 'data (type-specific JSON)'],
       replayOptions: { after: 'cursor seq (default 0, returns events with seq > after)', limit: `1..${TASK_EVENT_REPLAY_MAX_LIMIT} (default ${TASK_EVENT_REPLAY_DEFAULT_LIMIT})`, taskId: 'optional task filter' },
-      replayReturns: ['version', 'events', 'after', 'nextCursor', 'latestSeq', 'hasMore'],
+      replayReturns: ['version', 'events', 'after', 'nextCursor', 'latestSeq', 'hasMore', 'deletedTaskIds?'],
       cursorSemantics: 'Pass nextCursor as the next after value. When hasMore is false, nextCursor equals latestSeq (including events skipped by a taskId filter).',
+      deletedTaskIdsSemantics: 'Optional top-level array on replay: taskIds touched by the events in THIS returned window whose task row is currently absent from tasks (e.g. removed by archive cleanup). Omitted when empty. Events keep their original data/seq; no generation/epoch is introduced. Orchestrators must absorb deletedTaskIds before consuming the page: every event of those taskIds (including linked task.completed) is recorded as task.event.skipped without reading results or advancing node state, only the cursor advances. After archive-restore returns restoredTaskIds, ignore that taskId\'s old events through the orchestrator\'s recovery generation; the store never replays old events or rewinds the global seq.',
     },
     finish: {
       extensionVersion: RESULT_EXTENSION_VERSION,

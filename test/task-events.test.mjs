@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { TaskStore } from '../store.js'
 import { TASK_EVENT_TYPES, describeSessionApi } from '../session-api.js'
+import { planArchiveCleanup } from '../archive-cleanup.js'
 
 async function storeAt(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-task-events-'))
@@ -279,4 +280,73 @@ test('public adapter contract is versioned and lists lifecycle event types', () 
   assert.ok(described.roleSessions.snapshotFields.includes('systemPrompt'))
   assert.equal(described.roleSessions.configPolicy.id, 'versioned-reuse-structural-rollover')
   assert.deepEqual(described.finish.checks.statuses, ['passed', 'failed', 'skipped', 'unknown'])
+})
+
+test('archive cleanup keeps the event log append-only and replay reports deletedTaskIds per window', async (t) => {
+  const { store } = await storeAt(t)
+  const created = []
+  for (const name of ['a', 'b', 'c']) created.push((await store.create(task({ requestId: `events-${name}`, task: `payload-${name}` }))).task)
+  for (const row of created.slice(0, 2)) {
+    await store.update(row.id, { status: 'completed', notificationStatus: 'consumed', result: { summary: `summary-${row.id}` } })
+  }
+  const before = await store.replayTaskEvents({ limit: 500 })
+  const seqBefore = before.latestSeq
+  const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: Date.now() })
+  assert.equal(plan.expectedCount, 2)
+  const receipt = await store.cleanupArchiveTasks(plan)
+  assert.equal(receipt.removed, 2)
+  const removedIds = new Set(receipt.removedTaskIds)
+
+  // 分页 replay：每页的 deletedTaskIds 只来自该页窗口内的事件，且只含当前 tasks 不存在的任务。
+  const seenDeleted = new Set()
+  const allEvents = []
+  let after = 0
+  let pages = 0
+  for (;;) {
+    const page = await store.replayTaskEvents({ after, limit: 3 })
+    pages += 1
+    const windowTaskIds = new Set(page.events.map(event => event.taskId))
+    for (const id of page.deletedTaskIds || []) {
+      assert.ok(windowTaskIds.has(id), 'deletedTaskIds must come from this window')
+      assert.ok(removedIds.has(id), 'only removed tasks are reported deleted')
+      seenDeleted.add(id)
+    }
+    for (const event of page.events) {
+      if (removedIds.has(event.taskId)) assert.ok((page.deletedTaskIds || []).includes(event.taskId))
+      if (event.taskId === created[2].id) assert.equal((page.deletedTaskIds || []).includes(event.taskId), false)
+    }
+    assert.equal(page.latestSeq, seqBefore)
+    assert.equal(page.version, before.version)
+    allEvents.push(...page.events)
+    after = page.nextCursor
+    if (!page.hasMore) break
+  }
+  assert.ok(pages > 1)
+  assert.deepEqual([...seenDeleted].sort(), [...removedIds].sort())
+  assert.deepEqual(allEvents, before.events)
+  assert.deepEqual(allEvents.map(event => event.seq), Array.from({ length: allEvents.length }, (_, index) => index + 1))
+  assert.equal(after, seqBefore)
+  // 旧事件 data 原样保留：task.completed 仍带原 summary。
+  const completedEvent = allEvents.find(event => event.taskId === created[0].id && event.type === 'task.completed')
+  assert.equal(completedEvent.data.summary, `summary-${created[0].id}`)
+
+  // 恢复一个任务后，只有另一个仍在 deletedTaskIds 中；事件与 seq 不变。
+  const restored = await store.restoreArchiveTasks({ taskId: created[0].id })
+  assert.deepEqual(restored.restoredTaskIds, [created[0].id])
+  const pageAfterRestore = await store.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(pageAfterRestore.deletedTaskIds, [created[1].id])
+  assert.deepEqual(pageAfterRestore.events, before.events)
+  assert.equal(pageAfterRestore.latestSeq, seqBefore)
+  // taskId 过滤时只报告该窗口内、且已不存在的那个任务。
+  const filteredRestored = await store.replayTaskEvents({ taskId: created[0].id, limit: 500 })
+  assert.equal(filteredRestored.deletedTaskIds, undefined)
+  const filteredDeleted = await store.replayTaskEvents({ taskId: created[1].id, limit: 500 })
+  assert.deepEqual(filteredDeleted.deletedTaskIds, [created[1].id])
+})
+
+test('public adapter contract documents replay deletedTaskIds window semantics', () => {
+  const described = describeSessionApi().taskEvents
+  assert.ok(described.replayReturns.includes('deletedTaskIds?'))
+  for (const token of ['deletedTaskIds', 'window', 'restoredTaskIds', 'skipped']) assert.ok(described.deletedTaskIdsSemantics.includes(token), token)
+  assert.ok(described.cursorSemantics.includes('nextCursor'))
 })

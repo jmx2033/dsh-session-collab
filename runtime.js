@@ -9,6 +9,9 @@ import { withTargetSessionLease } from './archive.js'
 import { normalizeTaskArtifacts, normalizeTaskChecks } from './session-api.js'
 import { PLUGIN_VERSION } from './version.js'
 import { resolveWorkspacePolicy } from './settings.js'
+import {
+  TRASH_MAX_ITEMS_PER_BATCH, classifyStaleFailure, normalizeCleanupScope, planArchiveCleanup,
+} from './archive-cleanup.js'
 
 function currentPluginVersion() {
   try {
@@ -213,6 +216,7 @@ export function createCollaborationService(ctx, config = {}) {
   const ownedAgents = new Map()
   let injectedQuery
   let disposed = false
+  let trashGcTimer
   let drainExpired = false
   let pumpPromise
   let pumpRequested = false
@@ -1084,6 +1088,7 @@ export function createCollaborationService(ctx, config = {}) {
         await refreshReadOnlyRoots()
         const state = await store.init()
         if (disposed) return state
+        scheduleTrashGc()
         for (const task of state.tasks) {
           for (const id of [task.deliveryMessageId, task.restartContinuationPendingMessageId,
             ...(Array.isArray(task.review?.fallbackRouteAttempts) ? task.review.fallbackRouteAttempts.map(attempt => attempt?.messageId) : [])]) {
@@ -1892,42 +1897,61 @@ export function createCollaborationService(ctx, config = {}) {
     }
   }
 
-  function isStaleUnresolvedTask(task, now = Date.now()) {
-    if (!task || !['failed', 'delivery-unknown'].includes(task.status)) return false
-    if (['pending', 'sending', 'sent', 'unknown', 'failed'].includes(task.notificationStatus)) return false
-    const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
-    return Number.isFinite(at) && now - at >= 24 * 60 * 60 * 1000
+  // cleanup-stale 判据与历史档案清理共用保护项；通知状态改白名单（none/consumed），
+  // 未知/缺失一律跳过；stopRequestedAt 未终结一律保护。
+  function staleProtection(protection) {
+    return {
+      pins: protection?.pins instanceof Set ? [...protection.pins] : (protection?.pins || []),
+      roleSessionIds: protection?.roleSessionIds instanceof Set ? [...protection.roleSessionIds] : (protection?.roleSessionIds || []),
+    }
+  }
+
+  function staleVerdict(task, now, protection) {
+    const snapshot = staleProtection(protection)
+    return classifyStaleFailure(task, { now, pins: snapshot.pins, roleSessionIds: snapshot.roleSessionIds })
+  }
+
+  function isStaleUnresolvedTask(task, now = Date.now(), protection) {
+    return staleVerdict(task, now, protection).candidate
+  }
+
+  function staleCandidateSnapshot(task) {
+    return {
+      id: task.id,
+      expectedUpdatedAt: task.updatedAt,
+      expectedStatus: task.status,
+      expectedNotificationStatus: task.notificationStatus,
+      expectedStopRequestedAt: task.stopRequestedAt ?? null,
+    }
   }
 
   async function cleanupStaleFailures(options = {}) {
     await initialize()
     const now = Number.isFinite(options.now) ? options.now : Date.now()
-    const tasks = await store.list()
-    const removed = []
-    for (const task of tasks.filter(task => isStaleUnresolvedTask(task, now))) {
-      const result = await store.remove(task.id, [task.status], task.updatedAt)
-      if (result?.changed) removed.push(task.id)
-    }
-    return { removed: removed.length, ids: removed }
+    const protection = options.protection || await archiveProtectionSnapshot()
+    const snapshot = staleProtection(protection)
+    const candidates = (await store.list())
+      .filter(task => isStaleUnresolvedTask(task, now, protection))
+      .map(staleCandidateSnapshot)
+    if (!candidates.length) return { removed: 0, ids: [] }
+    const refreshProtection = options.protection ? undefined : () => archiveProtectionSnapshot()
+    const result = await store.cleanupStaleTasks(candidates, { now, ...snapshot, refreshProtection })
+    return { removed: result.removed, ids: result.ids }
   }
 
   async function previewStaleFailures(options = {}) {
     await initialize()
     const now = Number.isFinite(options.now) ? options.now : Date.now()
+    const protection = options.protection || await archiveProtectionSnapshot()
     const candidates = []
     const skipped = {}
     for (const task of await store.list()) {
-      const at = new Date(task.updatedAt || task.completedAt || task.cancelledAt || task.createdAt).getTime()
-      let reason = 'not-eligible'
-      if (isStaleUnresolvedTask(task, now)) {
-        candidates.push({ id: task.id, status: task.status, ageMs: Math.max(0, now - at), updatedAt: task.updatedAt })
+      const verdict = staleVerdict(task, now, protection)
+      if (verdict.candidate) {
+        candidates.push({ id: task.id, status: task.status, ageMs: Math.max(0, now - verdict.at), updatedAt: task.updatedAt })
         continue
       }
-      if (!['failed', 'delivery-unknown'].includes(task.status)) reason = 'status:' + (task.status || 'unknown')
-      else if (['pending', 'sending', 'sent', 'unknown', 'failed'].includes(task.notificationStatus)) reason = 'notification:' + task.notificationStatus
-      else if (!Number.isFinite(at)) reason = 'invalid-time'
-      else reason = 'younger-than-24-hours'
-      skipped[reason] = (skipped[reason] || 0) + 1
+      skipped[verdict.reason] = (skipped[verdict.reason] || 0) + 1
     }
     return { dryRun: true, candidateCount: candidates.length, candidates, skipped }
   }
@@ -1936,13 +1960,200 @@ export function createCollaborationService(ctx, config = {}) {
     await initialize()
     if (!Array.isArray(candidateIds)) throw new TypeError('candidateIds must be an array')
     const now = Number.isFinite(options.now) ? options.now : Date.now()
+    const protection = options.protection || await archiveProtectionSnapshot()
+    const snapshot = staleProtection(protection)
     const byId = new Set(candidateIds.filter(id => typeof id === 'string'))
-    const removed = []
-    for (const task of (await store.list()).filter(row => byId.has(row.id) && isStaleUnresolvedTask(row, now))) {
-      const result = await store.remove(task.id, [task.status], task.updatedAt)
-      if (result?.changed) removed.push(task.id)
+    const candidates = (await store.list())
+      .filter(row => byId.has(row.id) && isStaleUnresolvedTask(row, now, protection))
+      .map(staleCandidateSnapshot)
+    const refreshProtection = options.protection ? undefined : () => archiveProtectionSnapshot()
+    const result = await store.cleanupStaleTasks(candidates, { now, ...snapshot, refreshProtection })
+    return { removed: result.removed, ids: result.ids, retained: Math.max(0, byId.size - result.removed) }
+  }
+
+  // 预览与执行共用的保护快照：pinnedCollaborations + 全部 role session 目标（含 retiredSessions）。
+  // 设置或角色列表读不出来时 fail closed（抛出），宁可不清理也不误删受保护任务。
+  async function archiveProtectionSnapshot() {
+    let pins = []
+    let roleSessionIds = []
+    if (typeof service?.reviews?.getSettings === 'function') {
+      const state = await service.reviews.getSettings()
+      const settings = state?.settings ?? state ?? {}
+      if (Array.isArray(settings.pinnedCollaborations)) pins = settings.pinnedCollaborations.filter(key => typeof key === 'string' && key)
     }
-    return { removed: removed.length, ids: removed, retained: Math.max(0, byId.size - removed.length) }
+    if (typeof service?.roleSessions?.list === 'function') {
+      const roles = await service.roleSessions.list()
+      if (Array.isArray(roles)) {
+        for (const record of roles) {
+          if (typeof record?.sessionId === 'string' && record.sessionId) roleSessionIds.push(record.sessionId)
+          if (Array.isArray(record?.retiredSessions)) {
+            for (const retired of record.retiredSessions) {
+              if (typeof retired?.sessionId === 'string' && retired.sessionId) roleSessionIds.push(retired.sessionId)
+            }
+          }
+        }
+      }
+    }
+    return { pins: [...new Set(pins)], roleSessionIds: [...new Set(roleSessionIds)] }
+  }
+
+  function cleanupConflict(message) {
+    return Object.assign(new Error(message), { rpcCode: 'conflict' })
+  }
+
+  // 历史档案清理的预览快照：服务端保存，token 随机不可伪造、一次性、限时；
+  // 确认只能按这份快照执行，不能按执行时的当前状态重新生成候选。
+  const archivePreviewSnapshots = new Map()
+  const ARCHIVE_PREVIEW_TTL_MS = 10 * 60 * 1000
+  const ARCHIVE_PREVIEW_MAX = 32
+
+  function pruneArchivePreviewSnapshots(nowMs = Date.now()) {
+    for (const [token, snapshot] of archivePreviewSnapshots) {
+      if (nowMs - snapshot.createdAtMs > ARCHIVE_PREVIEW_TTL_MS) archivePreviewSnapshots.delete(token)
+    }
+    while (archivePreviewSnapshots.size >= ARCHIVE_PREVIEW_MAX) {
+      archivePreviewSnapshots.delete(archivePreviewSnapshots.keys().next().value)
+    }
+  }
+
+  function normalizedProtection(protection) {
+    const pins = Array.isArray(protection?.pins) ? protection.pins : []
+    const roleSessionIds = Array.isArray(protection?.roleSessionIds) ? protection.roleSessionIds : []
+    return {
+      pins: [...new Set(pins)].sort(),
+      roleSessionIds: [...new Set(roleSessionIds)].sort(),
+    }
+  }
+
+  function sameProtection(left, right) {
+    return JSON.stringify(normalizedProtection(left)) === JSON.stringify(normalizedProtection(right))
+  }
+
+  async function previewArchiveCleanup(options = {}) {
+    await initialize()
+    const now = Number.isFinite(options.now) ? options.now : Date.now()
+    let scope
+    try {
+      scope = normalizeCleanupScope(options.scope)
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { rpcCode: 'invalid-input' })
+    }
+    const protection = await archiveProtectionSnapshot()
+    const { preview, plan } = planArchiveCleanup(await store.list(), {
+      scope, now, pins: protection.pins, roleSessionIds: protection.roleSessionIds,
+    })
+    const createdAtMs = Date.now()
+    pruneArchivePreviewSnapshots(createdAtMs)
+    const previewToken = randomUUID()
+    archivePreviewSnapshots.set(previewToken, {
+      createdAtMs,
+      scope: plan.scope,
+      now: plan.now,
+      expectedCount: plan.expectedCount,
+      candidates: plan.candidates,
+      pins: plan.pins,
+      roleSessionIds: plan.roleSessionIds,
+    })
+    return {
+      ...preview,
+      previewToken,
+      candidates: plan.candidates,
+      protection: { pins: plan.pins, roleSessionIds: plan.roleSessionIds },
+    }
+  }
+
+  async function cleanupArchiveTasks(options = {}) {
+    await initialize()
+    const previewToken = options.previewToken
+    if (typeof previewToken !== 'string' || !previewToken) {
+      throw cleanupConflict('缺少预览凭据，请先预览后再确认。')
+    }
+    const snapshot = archivePreviewSnapshots.get(previewToken)
+    archivePreviewSnapshots.delete(previewToken)
+    if (!snapshot || Date.now() - snapshot.createdAtMs > ARCHIVE_PREVIEW_TTL_MS) {
+      throw cleanupConflict('预览已失效，请重新预览后再确认。')
+    }
+    let scope
+    try {
+      scope = normalizeCleanupScope(options.scope)
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { rpcCode: 'invalid-input' })
+    }
+    if (JSON.stringify(scope) !== JSON.stringify(snapshot.scope)) {
+      throw cleanupConflict('清理范围与预览不一致，请重新预览。')
+    }
+    const expectedCount = options.expectedCount
+    if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+      throw Object.assign(new Error('expectedCount 必须是非负整数。'), { rpcCode: 'invalid-input' })
+    }
+    if (expectedCount !== snapshot.expectedCount) {
+      throw cleanupConflict(`确认数量（${expectedCount}）与预览数量（${snapshot.expectedCount}）不一致，请重新预览。`)
+    }
+    if (snapshot.expectedCount === 0) throw cleanupConflict('没有可清理的历史档案，请重新预览。')
+    if (snapshot.expectedCount > TRASH_MAX_ITEMS_PER_BATCH) {
+      throw cleanupConflict(`单批最多清理 ${TRASH_MAX_ITEMS_PER_BATCH} 条历史档案（当前 ${snapshot.expectedCount} 条），请缩小范围后重新预览。`)
+    }
+    const protection = await archiveProtectionSnapshot()
+    if (!sameProtection(protection, snapshot)) {
+      throw cleanupConflict('固定协作或角色会话保护在预览后已变化，请重新预览。')
+    }
+    const plan = {
+      scope: snapshot.scope,
+      expectedCount: snapshot.expectedCount,
+      candidates: snapshot.candidates,
+      pins: snapshot.pins,
+      roleSessionIds: snapshot.roleSessionIds,
+      now: snapshot.now,
+    }
+    try {
+      return await store.cleanupArchiveTasks(plan, { refreshProtection: () => archiveProtectionSnapshot() })
+    } catch (error) {
+      if (error?.code === 'CLEANUP_CONFLICT') throw cleanupConflict('候选历史档案在预览后已变化，请重新预览后再确认。')
+      throw error
+    }
+  }
+
+  async function restoreArchiveTasks(selector = {}) {
+    await initialize()
+    const result = await store.restoreArchiveTasks(selector)
+    return {
+      ...result,
+      ...(result.restoredTaskIds?.length ? { deletedTaskIdsNote: '恢复后的任务不再出现在 replay.deletedTaskIds 中；历史事件保留在事件日志里，不会重放，也不会回退全局 seq。' } : {}),
+    }
+  }
+
+  async function listTrash(options = {}) {
+    await initialize()
+    return store.listTrash(Number.isFinite(options.now) ? options.now : Date.now())
+  }
+
+  async function purgeExpiredTrash(options = {}) {
+    await initialize()
+    if (options.confirm !== true) throw Object.assign(new Error('清空回收站只清理已过期条目，需要确认。'), { rpcCode: 'invalid-input' })
+    if (!Number.isSafeInteger(options.expectedCount) || options.expectedCount < 0) {
+      throw Object.assign(new Error('expectedCount 必须是非负整数。'), { rpcCode: 'invalid-input' })
+    }
+    try {
+      return await store.purgeExpiredTrash({
+        confirm: true, expectedCount: options.expectedCount, now: Number.isFinite(options.now) ? options.now : Date.now(),
+      })
+    } catch (error) {
+      if (error?.code === 'PURGE_CONFLICT') throw cleanupConflict('过期条目数量与确认不一致，请重新读取回收站。')
+      throw error
+    }
+  }
+
+  // 启动一次性 unref 惰性扫描：只清 retainedUntil 已过的批次；不建常驻定时器。
+  function scheduleTrashGc() {
+    if (disposed || trashGcTimer) return
+    trashGcTimer = setTimeout(() => {
+      trashGcTimer = undefined
+      if (disposed) return
+      void store.expireTrash(Date.now()).catch(error => {
+        ctx.logger?.warn?.(`session-collab: trash GC failed: ${error?.message || error}`)
+      })
+    }, 0)
+    trashGcTimer.unref?.()
   }
 
   async function cancel(args, exec) {
@@ -2070,6 +2281,8 @@ export function createCollaborationService(ctx, config = {}) {
       notificationConsumptionTimers.clear()
       clearTimeout(notificationRetryTimer)
       notificationRetryTimer = undefined
+      clearTimeout(trashGcTimer)
+      trashGcTimer = undefined
       for (const stop of fallbackHandles.values()) stop?.()
       fallbackHandles.clear()
       stopTurnGuard?.()
@@ -2213,6 +2426,11 @@ export function createCollaborationService(ctx, config = {}) {
     cleanupStaleFailures,
     previewStaleFailures,
     cleanupStaleFailureCandidates,
+    previewArchiveCleanup,
+    cleanupArchiveTasks,
+    restoreArchiveTasks,
+    listTrash,
+    purgeExpiredTrash,
     tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover },
     chats: undefined,
     registerTaskMessage,

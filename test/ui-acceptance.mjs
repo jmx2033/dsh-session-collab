@@ -123,6 +123,23 @@ async function call(channel,endpoint,payload){
     if(payload?.dryRun===true)return {ok:true,value:{dryRun:true,candidateCount:2,candidates:[{id:'sample-stale-a',status:'failed',ageMs:90000000},{id:'sample-stale-b',status:'delivery-unknown',ageMs:100000000}],skipped:{'notification:pending':1}}};
     return {ok:true,value:{removed:2,ids:payload?.candidateIds||['sample-stale-a','sample-stale-b'],retained:0}};
   }
+ if(endpoint==='task/archive-cleanup'){
+   if(payload?.action==='trash-list')return {ok:true,value:clone(control.archiveTrash||{version:1,batches:[],total:0,expiredCount:0,now:'2026-12-30T12:00:00.000Z'})};
+   if(payload?.action==='purge-expired'){
+     if(payload.dryRun===true)return {ok:true,value:{dryRun:true,expiredCount:control.archiveTrash?.expiredCount||0,expiredTaskIds:[],total:control.archiveTrash?.total||0}};
+     return {ok:true,value:{purged:payload.expectedCount||0,purgedTaskIds:Array.from({length:payload.expectedCount||0},(_,i)=>'expired-'+i),retained:(control.archiveTrash?.total||0)-(payload.expectedCount||0)}};
+   }
+   if(payload?.dryRun===true)return {ok:true,value:clone({dryRun:true,scope:payload.scope,previewToken:'preview-token-1',candidateCount:2,candidateIds:['sample-archive-a','sample-archive-b'],previewIds:['archive-','archive-'],statusDistribution:{completed:1,failed:1},dateDistribution:{'2026-10-01':2},retainedActiveCount:1,protectedCount:2,skipped:{pinned:1,'role-session':1},expectedCount:2})};
+   const batch={batchId:'cleanup-sample-1',removed:payload.expectedCount,retained:5,backupPath:'D:\\sample\\backups\\cleanup-sample-1.ndjson',retainedUntil:'2027-01-06T12:00:00.000Z'};
+   control.archiveTrash={version:1,batches:[{batchId:batch.batchId,deletedAt:'2026-12-30T12:00:00.000Z',retainedUntil:batch.retainedUntil,expired:false,scope:payload.scope,backupPath:batch.backupPath,items:[{taskId:'sample-archive-a',status:'completed',requesterId:'sample-author',targetSessionId:'sample-reviewer',updatedAt:'2026-10-01T00:00:00.000Z'}]}],total:1,expiredCount:0,now:'2026-12-30T12:00:00.000Z'};
+   return {ok:true,value:clone(batch)};
+ }
+ if(endpoint==='task/archive-restore'){
+   const batch=control.archiveTrash?.batches?.[0];
+   if(payload?.batchId){control.archiveTrash={version:1,batches:[],total:0,expiredCount:0,now:'2026-12-30T12:00:00.000Z'};return {ok:true,value:clone({restored:2,restoredTaskIds:['sample-archive-a','sample-archive-b'],skipped:[],conflicts:[]})};}
+   if(batch&&batch.items.some(item=>item.taskId===payload?.taskId)){batch.items=batch.items.filter(item=>item.taskId!==payload.taskId);control.archiveTrash.total=batch.items.length;return {ok:true,value:clone({restored:1,restoredTaskIds:[payload.taskId],skipped:[],conflicts:[]})};}
+   return {ok:true,value:clone({restored:0,restoredTaskIds:[],skipped:[{taskId:payload?.taskId||null,batchId:payload?.batchId||null,reason:'not-found'}],conflicts:[]})};
+ }
  if(endpoint==='peer_chat_read'){
    const t=chatState.threads.find(row=>row.id===payload.threadId);if(!t)return {ok:false,error:{code:'CHAT_THREAD_NOT_FOUND',message:'样本：线程不存在'}};
    const after=payload.after??0,limit=payload.limit??50;
@@ -482,6 +499,80 @@ try {
    await click('确认清理预览记录')
    await wait(`document.querySelector('.ty-notice')?.innerText.includes('已清理 2 条、保留 0 条')`)
    await check('stale cleanup requires the second confirmation and reports removed and retained counts',`fixture.calls.filter(c=>c.endpoint==='task/cleanup-stale').at(-1).payload.confirm===true&&fixture.calls.filter(c=>c.endpoint==='task/cleanup-stale').at(-1).payload.candidateIds.length===2`)
+   // 1.8.2: 清理历史档案（与「清理旧异常记录」分离）与回收站/撤销/恢复
+   await click('清理历史档案')
+   await wait(`!!document.querySelector('[data-archive-cleanup-panel="true"]')`)
+   await wait(`document.querySelector('[data-archive-trash="true"]')?.innerText.includes('回收站为空')`)
+   await check('archive cleanup is a separate entry from stale cleanup and names the protected scope',`!!document.querySelector('[data-cleanup-stale="true"]')&&!!document.querySelector('[data-archive-cleanup="true"]')&&document.querySelector('[data-archive-cleanup-panel="true"]').innerText.includes('固定协作')&&document.querySelector('[data-archive-cleanup-panel="true"]').innerText.includes('角色会话')&&document.querySelector('[data-archive-cleanup-panel="true"]').innerText.includes('经纬链接')&&document.querySelector('[data-archive-protected="true"]').innerText.includes('不能通过勾选放开')&&!document.querySelector('[data-archive-cleanup-panel="true"] input[name*="pinned"]')`)
+   await check('opening archive cleanup reads the trash list through trash-list',`fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.action==='trash-list').length>=1`)
+   await click('预览清理范围')
+   await wait(`!!document.querySelector('[data-archive-preview-result="true"]')`)
+   await check('archive cleanup preview sends only dryRun and the server-validated scope',`(()=>{const c=fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.dryRun===true).at(-1);return c.payload.scope.kind==='all'&&JSON.stringify(Object.keys(c.payload).sort())===JSON.stringify(['dryRun','scope'])})()`)
+   await check('archive cleanup preview shows exact count, distribution, protected and skipped summary',`(()=>{const t=document.querySelector('[data-archive-preview-result="true"]').innerText;return t.includes('将清理 2 条')&&t.includes('受保护 2 条')&&t.includes('固定协作 1')&&t.includes('角色会话 1')})()`)
+   await check('archive cleanup preview renders the server dateDistribution',`(()=>{const t=document.querySelector('[data-archive-date-distribution="true"]');return !!t&&t.innerText.includes('日期分布')&&t.innerText.includes('2026-10-01 2 条')})()`)
+   await check('archive cleanup confirm button names the exact count',`document.querySelector('[data-archive-confirm="true"]').innerText.includes('确认清理 2 条')`)
+   await click('确认清理 2 条')
+   await wait(`!!document.querySelector('[data-archive-result="true"]')`)
+   await check('archive cleanup confirm sends previewToken with confirm expectedCount and scope',`(()=>{const c=fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.confirm===true).at(-1);return c.payload.previewToken==='preview-token-1'&&c.payload.expectedCount===2&&c.payload.scope.kind==='all'&&JSON.stringify(Object.keys(c.payload).sort())===JSON.stringify(['confirm','expectedCount','previewToken','scope'])})()`)
+   await check('archive cleanup result shows removed, retained, backup path and undo entry',`(()=>{const t=document.querySelector('[data-archive-result="true"]').innerText;return t.includes('已清理 2 条')&&t.includes('保留 5 条')&&t.includes('cleanup-sample-1.ndjson')&&!!document.querySelector('[data-archive-undo="true"]')})()`)
+   await wait(`!!document.querySelector('[data-trash-task="sample-archive-a"]')`)
+   await check('trash list shows only sanitized fields and a restore entry per item',`(()=>{const item=document.querySelector('[data-trash-task="sample-archive-a"]');const trash=document.querySelector('[data-archive-trash="true"]').innerText;return !!item&&!!document.querySelector('[data-trash-restore="sample-archive-a"]')&&item.innerText.includes('sample-a')&&!trash.includes('样本任务')&&!trash.includes('产品样本审查范围')})()`)
+   await click('恢复')
+   await wait(`document.querySelector('.ty-notice')?.innerText.includes('已恢复 1 条')`)
+   await check('per-item trash restore sends taskId to task/archive-restore',`(()=>{const c=fixture.calls.filter(c=>c.endpoint==='task/archive-restore').at(-1);return c.payload.taskId==='sample-archive-a'&&JSON.stringify(Object.keys(c.payload))===JSON.stringify(['taskId'])})()`)
+   await click('撤销本次清理（恢复本批）')
+   await wait(`document.querySelector('.ty-notice')?.innerText.includes('已恢复 2 条')`)
+   await check('archive undo sends batchId to task/archive-restore and reports restoredTaskIds',`(()=>{const c=fixture.calls.filter(c=>c.endpoint==='task/archive-restore').at(-1);return c.payload.batchId==='cleanup-sample-1'&&JSON.stringify(Object.keys(c.payload))===JSON.stringify(['batchId'])})()`)
+   await wait(`document.querySelector('[data-archive-trash="true"]')?.innerText.includes('回收站为空')`)
+   await evaluate(`document.querySelector('[data-archive-scope="older-than"]').click()`)
+   await wait(`!!document.querySelector('[data-archive-days="true"]')`)
+   await evaluate(`(()=>{const el=document.querySelector('[data-archive-days="true"]');Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'45');el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+   await click('预览清理范围')
+   await wait(`fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.dryRun===true).at(-1).payload.scope.kind==='older-than'`)
+   await check('older-than scope sends the integer day count validated by the server',`JSON.stringify(fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.dryRun===true).at(-1).payload)===JSON.stringify({dryRun:true,scope:{kind:'older-than',days:45}})`)
+   await evaluate(`document.querySelector('[data-archive-scope="statuses"]').click()`)
+   await wait(`!!document.querySelector('[data-archive-status="failed"]')`)
+   await evaluate(`document.querySelector('[data-archive-status="failed"]').click()`)
+   await click('预览清理范围')
+   await wait(`fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.dryRun===true).at(-1).payload.scope.kind==='statuses'`)
+   await check('status-list scope sends only the selected deletable statuses',`JSON.stringify(fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.dryRun===true).at(-1).payload)===JSON.stringify({dryRun:true,scope:{kind:'statuses',statuses:['failed']}})`)
+   await check('390px and desktop archive cleanup panel has no horizontal overflow',`document.documentElement.scrollWidth<=document.documentElement.clientWidth`)
+   // 清空回收站必须二次确认：第一次点击只进入确认态，不发请求；第二次点击才发送。
+   await evaluate(`fixture.control.archiveTrash={version:1,batches:[{batchId:'cleanup-expired-1',deletedAt:'2026-12-20T12:00:00.000Z',retainedUntil:'2026-12-27T12:00:00.000Z',expired:true,scope:{kind:'all'},backupPath:'sample-backups/cleanup-expired-1.ndjson',items:[{taskId:'sample-expired-a',status:'completed',requesterId:'sample-author',targetSessionId:'sample-reviewer',updatedAt:'2026-10-01T00:00:00.000Z'}]}],total:1,expiredCount:1,now:'2026-12-30T12:00:00.000Z'}`)
+   await evaluate(`document.querySelector('[data-trash-refresh="true"]').click()`)
+   await wait(`document.querySelector('[data-trash-purge="true"]')?.innerText.includes('仅清空已过期 1 条')&&!document.querySelector('[data-trash-purge="true"]').disabled`)
+   const beforePurge = await evaluate(`fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.action==='purge-expired'&&c.payload.confirm===true).length`)
+   await evaluate(`document.querySelector('[data-trash-purge="true"]').click()`)
+   await wait(`!!document.querySelector('[data-trash-purge-confirm="true"]')`)
+   await check('first click on purge-expired only shows an explicit confirmation and sends no request',`!!document.querySelector('[data-trash-purge-confirm="true"]')&&document.querySelector('[data-trash-purge-confirm="true"]').innerText.includes('确认清空回收站中已过期的 1 条记录')&&document.querySelector('[data-trash-purge="true"]').innerText.includes('确认清空已过期 1 条')&&fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.action==='purge-expired'&&c.payload.confirm===true).length===${beforePurge}`)
+   await evaluate(`document.querySelector('[data-trash-purge="true"]').click()`)
+   await wait(`fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.action==='purge-expired'&&c.payload.confirm===true).length===${beforePurge + 1}`)
+   await check('second confirmation sends purge-expired with exact expectedCount',`(()=>{const c=fixture.calls.filter(c=>c.endpoint==='task/archive-cleanup'&&c.payload.action==='purge-expired'&&c.payload.confirm===true).at(-1);return c.payload.expectedCount===1&&JSON.stringify(Object.keys(c.payload).sort())===JSON.stringify(['action','confirm','expectedCount'])})()`)
+   await wait(`document.querySelector('.ty-notice')?.innerText.includes('已清空过期条目 1 条')`)
+   await evaluate(`fixture.control.archiveTrash={version:1,batches:[],total:0,expiredCount:0,now:'2026-12-30T12:00:00.000Z'};document.querySelector('[data-trash-refresh="true"]').click()`)
+   await wait(`document.querySelector('[data-archive-trash="true"]')?.innerText.includes('回收站为空')`)
+   for(const [name,label] of [['宣纸青墨','paper'],['烟青磨砂','mist'],['墨蓝书房','night']]){
+    await evaluate(`document.querySelector('[aria-label="切换同砚主题"]').click()`)
+    await wait(`document.querySelector('[aria-label="切换同砚主题"]').innerText.includes('${name}')`)
+    await check('archive cleanup panel stays opaque in theme '+label,`getComputedStyle(document.querySelector('.ty-archive-cleanup')).backgroundColor!=='rgba(0, 0, 0, 0)'&&getComputedStyle(document.querySelector('.ty-archive-cleanup')).backgroundColor!=='transparent'`)
+   }
+   await evaluate(`localStorage.setItem('session-collab-theme','night')`)
+   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+   await evaluate(`fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-task')`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
+   await wait(`document.querySelector('.ty-history-note')!==null`)
+   await click('清理历史档案')
+   await wait(`!!document.querySelector('[data-archive-cleanup-panel="true"]')`)
+   await check('390px archive cleanup panel keeps no horizontal overflow and 44px touch targets',`document.documentElement.scrollWidth===390&&document.querySelector('.ty-archive-cleanup').getBoundingClientRect().width<=390&&[...document.querySelectorAll('.ty-archive-cleanup button')].every(b=>b.getBoundingClientRect().height>=44)`)
+   await capture('archive-cleanup-390.png')
+   await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
+   await evaluate(`fixture.mount('conversation.view','sample-author')`)
+   await wait(`!!document.querySelector('.ty-task')`)
+   await evaluate(`document.querySelectorAll('.ty-areas button')[1].click()`)
+   await wait(`!!document.querySelector('.ty-history-note')`)
+   await click('逐任务')
+   await wait(`document.querySelectorAll('.ty-task').length===4`)
    const fillProduct = async (selector,value) => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,${JSON.stringify(value)});el.dispatchEvent(new Event('input',{bubbles:true}))})()`)
    await fillProduct('.ty-search','报告唯一检索')
    await wait(`document.querySelectorAll('.ty-task').length===1`)

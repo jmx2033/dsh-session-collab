@@ -1422,3 +1422,145 @@ test('createApi exposes peer chat endpoints with receipt validation', async () =
   await api.peerChatDeleteThread({ sessionId: 'session-author', threadId: 't1', confirm: true })
   assert.deepEqual(calls.map(call => call[1]), ['session-collab/peer_chat_send', 'session-collab/peer_chat_read', 'session-collab/peer_chat_thread_delete'])
 })
+
+test('archive cleanup API routes to the new endpoints and rejects malformed receipts', async () => {
+  const calls = []
+  let next
+  const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: next } })
+  const preview = { dryRun: true, scope: { kind: 'all' }, previewToken: 'preview-token-1', candidateCount: 2, candidateIds: ['collab-a', 'collab-b'], previewIds: ['a', 'b'], statusDistribution: { completed: 2 }, dateDistribution: { '2026-10-01': 2 }, retainedActiveCount: 1, protectedCount: 1, skipped: { pinned: 1 }, expectedCount: 2 }
+  next = { version: 1, batches: [], total: 0, expiredCount: 0, now: '2026-12-30T12:00:00.000Z' }
+  assert.equal((await api.archiveCleanup({ action: 'trash-list' })).total, 0)
+  next = preview
+  assert.equal((await api.archiveCleanup({ dryRun: true, scope: { kind: 'all' } })).candidateCount, 2)
+  next = { batchId: 'cleanup-1', removed: 2, retained: 3, backupPath: 'D:\\b.ndjson', retainedUntil: '2027-01-06T12:00:00.000Z' }
+  assert.equal((await api.archiveCleanup({ confirm: true, previewToken: 'preview-token-1', expectedCount: 2, scope: { kind: 'all' } })).removed, 2)
+  next = { purged: 1, purgedTaskIds: ['a'], retained: 0 }
+  assert.equal((await api.archiveCleanup({ action: 'purge-expired', confirm: true, expectedCount: 1 })).purged, 1)
+  next = { dryRun: true, expiredCount: 0, expiredTaskIds: [], total: 0 }
+  assert.equal((await api.archiveCleanup({ action: 'purge-expired', dryRun: true })).expiredCount, 0)
+  next = { restored: 1, restoredTaskIds: ['a'], skipped: [], conflicts: [] }
+  assert.equal((await api.archiveRestore({ taskId: 'a' })).restored, 1)
+  assert.deepEqual(plain(calls.map(call => call[1])), [
+    'session-collab/task/archive-cleanup', 'session-collab/task/archive-cleanup', 'session-collab/task/archive-cleanup',
+    'session-collab/task/archive-cleanup', 'session-collab/task/archive-cleanup', 'session-collab/task/archive-restore',
+  ])
+  const rejects = async (call, pattern) => { await assert.rejects(call, pattern) }
+  next = { batches: [] }; await rejects(() => api.archiveCleanup({ action: 'trash-list' }), /回收站回执/)
+  next = { version: 1, batches: [{ batchId: 'b', items: [{ taskId: 1 }] }], total: 1, expiredCount: 0 }; await rejects(() => api.archiveCleanup({ action: 'trash-list' }), /回收站回执/)
+  next = { dryRun: true, expiredCount: 0 }; await rejects(() => api.archiveCleanup({ action: 'purge-expired', dryRun: true }), /过期条目预览回执/)
+  next = { purged: 1, purgedTaskIds: [], retained: 0 }; await rejects(() => api.archiveCleanup({ action: 'purge-expired', confirm: true, expectedCount: 1 }), /清空回收站回执/)
+  next = { ...preview, expectedCount: 3 }; await rejects(() => api.archiveCleanup({ dryRun: true, scope: { kind: 'all' } }), /历史档案清理预览回执/)
+  next = { ...preview, skipped: [] }; await rejects(() => api.archiveCleanup({ dryRun: true, scope: { kind: 'all' } }), /历史档案清理预览回执/)
+  next = { ...preview, previewToken: '' }; await rejects(() => api.archiveCleanup({ dryRun: true, scope: { kind: 'all' } }), /历史档案清理预览回执/)
+  next = { ...preview, previewToken: undefined }; await rejects(() => api.archiveCleanup({ dryRun: true, scope: { kind: 'all' } }), /历史档案清理预览回执/)
+  next = { batchId: 'cleanup-1', removed: 1, retained: 3, backupPath: 'D:\\b.ndjson', retainedUntil: '2027-01-06T12:00:00.000Z' }
+  await rejects(() => api.archiveCleanup({ confirm: true, previewToken: 'preview-token-1', expectedCount: 2, scope: { kind: 'all' } }), /历史档案清理回执/)
+  next = { batchId: '', removed: 2, retained: 3, backupPath: 'D:\\b.ndjson', retainedUntil: '2027-01-06T12:00:00.000Z' }
+  await rejects(() => api.archiveCleanup({ confirm: true, previewToken: 'preview-token-1', expectedCount: 2, scope: { kind: 'all' } }), /历史档案清理回执/)
+  next = { restored: 1, restoredTaskIds: [], skipped: [], conflicts: [] }; await rejects(() => api.archiveRestore({ taskId: 'a' }), /恢复回执/)
+  next = { restored: 0, restoredTaskIds: [], skipped: 'no' }; await rejects(() => api.archiveRestore({ taskId: 'a' }), /恢复回执/)
+})
+
+test('history separates archive cleanup from stale cleanup and walks preview → exact-count confirm → result → undo → trash restore', async () => {
+  const calls = []
+  const trashList = () => ({ version: 1, batches: [{ batchId: 'cleanup-1', deletedAt: '2026-12-30T12:00:00.000Z', retainedUntil: '2027-01-06T12:00:00.000Z', expired: false, scope: { kind: 'all' }, backupPath: 'D:\\backups\\cleanup-1.ndjson', items: [{ taskId: 'collab-arch-a', status: 'completed', requesterId: 'session-author', targetSessionId: 'session-reviewer', updatedAt: '2026-10-01T00:00:00.000Z' }] }], total: 1, expiredCount: 0, now: '2026-12-30T12:00:00.000Z' })
+  const preview = { dryRun: true, scope: { kind: 'all' }, previewToken: 'preview-token-1', candidateCount: 2, candidateIds: ['collab-arch-a', 'collab-arch-b'], previewIds: ['arch-a', 'arch-b'], statusDistribution: { completed: 1, failed: 1 }, dateDistribution: { '2026-10-01': 2 }, retainedActiveCount: 3, protectedCount: 2, skipped: { pinned: 1, jingwei: 1 }, expectedCount: 2 }
+  const api = {
+    snapshot: async () => ({ tasks: [], sessions: [] }),
+    settings: async () => ({ settings: ui.DEFAULTS }),
+    styles: async () => '.ty-root{}',
+    cleanupStaleFailures: async () => { throw new Error('must not call stale cleanup') },
+    archiveCleanup: async payload => {
+      calls.push(payload)
+      if (payload.action === 'trash-list') return trashList()
+      if (payload.action === 'purge-expired') return { purged: 0, purgedTaskIds: [], retained: 1 }
+      if (payload.dryRun) return payload.scope.kind === 'statuses' ? { ...preview, candidateCount: 1, candidateIds: ['collab-arch-b'], previewIds: ['arch-b'], expectedCount: 1, statusDistribution: { failed: 1 } } : preview
+      return { batchId: 'cleanup-1', removed: 2, retained: 3, backupPath: 'D:\\backups\\cleanup-1.ndjson', retainedUntil: '2027-01-06T12:00:00.000Z' }
+    },
+    archiveRestore: async payload => {
+      calls.push(payload)
+      return payload.batchId ? { restored: 2, restoredTaskIds: ['collab-arch-a', 'collab-arch-b'], skipped: [], conflicts: [] } : { restored: 1, restoredTaskIds: [payload.taskId], skipped: [], conflicts: [] }
+    },
+  }
+  const props = { api, sessionId: 'session-author', navigate() {} }
+  const base = ['session-author', { data: { tasks: [], sessions: [], settings: ui.DEFAULTS, capabilities: { createReview: true, taskActions: true } }, error: '', loading: false, partial: false }, 0, null, false, false, null, null, null, { filter: 'all', query: '', current: false }, 'history', null, false, null, false, false, false, false, false, false, false, false]
+  let view = component(ui.CollaborationView, props, base)
+  const staleButton = find(view, node => node.props?.['data-cleanup-stale'] === 'true')
+  const entry = find(view, node => node.props?.['data-archive-cleanup'] === 'true')
+  assert.ok(staleButton, 'stale cleanup entry stays')
+  assert.ok(entry, 'archive cleanup entry exists separately')
+  assert.notEqual(staleButton.props.onClick, entry.props.onClick)
+  assert.equal(find(view, node => node.props?.['data-archive-cleanup-panel'] === 'true'), undefined)
+  await entry.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.deepEqual(plain(calls), [{ action: 'trash-list' }])
+  const panel = find(view, node => node.props?.['data-archive-cleanup-panel'] === 'true')
+  assert.ok(panel)
+  assert.match(text(panel), /固定协作/)
+  assert.match(text(panel), /角色会话/)
+  assert.match(text(panel), /经纬链接/)
+  assert.ok(!find(panel, node => node.type === 'input' && /pinned|jingwei|role/i.test(String(node.props?.name || ''))), 'no opt-out for protections')
+  assert.ok(find(panel, node => node.props?.['data-trash-restore'] === 'collab-arch-a'), 'trash item restore entry')
+  assert.match(text(panel), /arch-a/)
+  assert.equal(text(panel).includes('SECRET'), false)
+  // preview with the default scope (all)
+  await find(panel, node => node.props?.['data-archive-preview'] === 'true').props.onClick()
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.deepEqual(plain(calls.at(-1)), { dryRun: true, scope: { kind: 'all' } })
+  const previewBlock = find(view, node => node.props?.['data-archive-preview-result'] === 'true')
+  assert.match(text(previewBlock), /将清理 2 条/)
+  assert.match(text(previewBlock), /固定协作 1/)
+  const dateDistribution = find(previewBlock, node => node.props?.['data-archive-date-distribution'] === 'true')
+  assert.ok(dateDistribution, 'date distribution is rendered')
+  assert.match(text(dateDistribution), /日期分布/)
+  assert.match(text(dateDistribution), /2026-10-01 2 条/)
+  const confirmButton = find(view, node => node.props?.['data-archive-confirm'] === 'true')
+  assert.match(text(confirmButton), /确认清理 2 条/)
+  await confirmButton.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.deepEqual(plain(calls.find(call => call.confirm === true)), { confirm: true, previewToken: 'preview-token-1', expectedCount: 2, scope: { kind: 'all' } })
+  const result = find(view, node => node.props?.['data-archive-result'] === 'true')
+  assert.match(text(result), /已清理 2 条、保留 3 条/)
+  assert.match(text(result), /cleanup-1\.ndjson/)
+  assert.match(text(result), /2027-01-06/)
+  const undo = find(view, node => node.props?.['data-archive-undo'] === 'true')
+  await undo.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.ok(calls.some(call => call.batchId === 'cleanup-1'))
+  assert.match(stateValues[8].text, /已恢复 2 条/)
+  const itemRestore = find(view, node => node.props?.['data-trash-restore'] === 'collab-arch-a')
+  await itemRestore.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(calls.some(call => call.taskId === 'collab-arch-a'))
+  // scope variants build server-validated payloads
+  stateValues[21] = { ...stateValues[21], scope: 'older-than', days: '45', preview: null }
+  view = component(ui.CollaborationView, props, stateValues)
+  await find(view, node => node.props?.['data-archive-preview'] === 'true').props.onClick()
+  assert.deepEqual(plain(calls.at(-1)), { dryRun: true, scope: { kind: 'older-than', days: 45 } })
+  view = component(ui.CollaborationView, props, stateValues)
+  stateValues[21] = { ...stateValues[21], scope: 'statuses', statuses: ['failed'], preview: null }
+  view = component(ui.CollaborationView, props, stateValues)
+  await find(view, node => node.props?.['data-archive-preview'] === 'true').props.onClick()
+  assert.deepEqual(plain(calls.at(-1)), { dryRun: true, scope: { kind: 'statuses', statuses: ['failed'] } })
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.match(text(find(view, node => node.props?.['data-archive-confirm'] === 'true')), /确认清理 1 条/)
+  // purge-expired entry requires an explicit second confirmation before sending the exact expired count; no full-clear action exists
+  stateValues[21] = { ...stateValues[21], trash: { ...trashList(), expiredCount: 1 }, trashBusy: false, purgeConfirm: false }
+  view = component(ui.CollaborationView, props, stateValues)
+  const purge = find(view, node => node.props?.['data-trash-purge'] === 'true')
+  assert.ok(purge)
+  const purgeCalls = () => calls.filter(call => call.action === 'purge-expired').length
+  await purge.props.onClick()
+  assert.equal(purgeCalls(), 0, 'first click on purge must not send a request')
+  view = component(ui.CollaborationView, props, stateValues)
+  assert.ok(find(view, node => node.props?.['data-trash-purge-confirm'] === 'true'), 'first click shows an explicit confirmation prompt')
+  assert.match(text(view), /确认清空回收站中已过期的 1 条记录/)
+  const purgeConfirmButton = find(view, node => node.props?.['data-trash-purge'] === 'true')
+  assert.match(text(purgeConfirmButton), /确认清空已过期 1 条/)
+  await purgeConfirmButton.props.onClick()
+  assert.equal(purgeCalls(), 1)
+  assert.deepEqual(plain(calls.find(call => call.action === 'purge-expired')), { action: 'purge-expired', confirm: true, expectedCount: 1 })
+})

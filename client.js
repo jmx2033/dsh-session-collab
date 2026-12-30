@@ -72,6 +72,10 @@ window.__ModuleLoader__.load({
     }
     const ACTIVE = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'stop-requested', 'delivery-unknown'])
     const STALE_UNRESOLVED_MS = 24 * 60 * 60 * 1000
+    const ARCHIVE_STATUSES = ['completed', 'cancelled', 'stopped', 'failed', 'delivery-unknown']
+    const archiveShortId = value => String(value || '').replace(/^collab-/, '').slice(0, 8)
+    const ARCHIVE_SKIP_LABELS = { active: '进行中/排队', pinned: '固定协作', jingwei: '经纬链接', 'role-session': '角色会话', 'delivery-unknown': '交接待核实（另走旧异常清理）', 'too-recent': '未超过所选天数', 'status-not-selected': '不在所选状态', 'stop-pending': '已请求停止未终结', 'invalid-time': '时间无效' }
+    const archiveSkipLabel = reason => ARCHIVE_SKIP_LABELS[reason] || (String(reason).startsWith('notification:') ? '通知未消费(' + String(reason).slice('notification:'.length) + ')' : String(reason))
     const PATHS = {
       book: 'M4 5.5c4-1 7-.3 12 2.5 5-2.8 8-3.5 12-2.5v19c-4-1-7-.3-12 2.5-5-2.8-8-3.5-12-2.5z M16 8v19 M8 11l4 1.2 M20 12.2l4-1.2 M8 16l4 1.2 M20 17.2l4-1.2',
       refresh: 'M26 12a10 10 0 1 0 0 8 M26 5v7h-7',
@@ -741,6 +745,25 @@ window.__ModuleLoader__.load({
               || !value.skipped || typeof value.skipped !== 'object' || Array.isArray(value.skipped)) throw new Error('清理预览回执不完整，请重新读取。')
           } else if (!value || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string')
             || (value.retained !== undefined && (!Number.isSafeInteger(value.retained) || value.retained < 0))) throw new Error('清理回执不完整，请重新读取。')
+        } else if (endpoint === 'task/archive-cleanup') {
+          if (payload?.action === 'trash-list') {
+            if (!value || !Array.isArray(value.batches) || !Number.isSafeInteger(value.total) || value.total < 0 || !Number.isSafeInteger(value.expiredCount) || value.expiredCount < 0
+              || value.batches.some(batch => !batch || typeof batch.batchId !== 'string' || !Array.isArray(batch.items) || batch.items.some(item => !item || typeof item.taskId !== 'string' || typeof item.status !== 'string'))) throw new Error('回收站回执不完整，请重新读取。')
+          } else if (payload?.action === 'purge-expired') {
+            if (payload.dryRun === true) {
+              if (!value || !Number.isSafeInteger(value.expiredCount) || value.expiredCount < 0 || !Array.isArray(value.expiredTaskIds)) throw new Error('过期条目预览回执不完整，请重新读取。')
+            } else if (!value || !Number.isSafeInteger(value.purged) || value.purged < 0 || !Array.isArray(value.purgedTaskIds) || value.purgedTaskIds.length !== value.purged || !Number.isSafeInteger(value.retained) || value.retained < 0) throw new Error('清空回收站回执不完整，请重新读取。')
+          } else if (payload?.dryRun === true) {
+            if (!value || value.dryRun !== true || !Number.isSafeInteger(value.candidateCount) || value.candidateCount < 0 || value.expectedCount !== value.candidateCount
+              || !Array.isArray(value.candidateIds) || !Array.isArray(value.previewIds) || !value.statusDistribution || typeof value.statusDistribution !== 'object'
+              || !value.dateDistribution || typeof value.dateDistribution !== 'object' || !Number.isSafeInteger(value.retainedActiveCount) || !Number.isSafeInteger(value.protectedCount)
+              || !value.skipped || typeof value.skipped !== 'object' || Array.isArray(value.skipped)
+              || typeof value.previewToken !== 'string' || !value.previewToken) throw new Error('历史档案清理预览回执不完整，请重新读取。')
+          } else if (!value || typeof value.batchId !== 'string' || !value.batchId || !Number.isSafeInteger(value.removed) || value.removed < 0 || !Number.isSafeInteger(value.retained) || value.retained < 0
+            || typeof value.backupPath !== 'string' || typeof value.retainedUntil !== 'string' || payload?.expectedCount !== value.removed) throw new Error('历史档案清理回执不完整，请刷新核对。')
+        } else if (endpoint === 'task/archive-restore') {
+          if (!value || !Number.isSafeInteger(value.restored) || value.restored < 0 || !Array.isArray(value.restoredTaskIds) || value.restoredTaskIds.length !== value.restored
+            || !Array.isArray(value.skipped) || !Array.isArray(value.conflicts)) throw new Error('历史档案恢复回执不完整，请刷新核对。')
         } else if (endpoint.startsWith('peer_chat_')) {
           if (endpoint === 'peer_chat_send' && (value?.ok !== true || !value.message || !value.thread)) throw new Error('对等对话发送回执不完整，请刷新核对。')
           if (endpoint === 'peer_chat_read' && (value?.ok !== true || !value.thread || !Array.isArray(value.messages))) throw new Error('对等对话读取回执不完整，请重试。')
@@ -762,6 +785,8 @@ window.__ModuleLoader__.load({
         deleteCollabRole: input => request('collab/roles/delete', input),
         taskAction: input => request('task/action', input),
         cleanupStaleFailures: input => request('task/cleanup-stale', input),
+        archiveCleanup: input => request('task/archive-cleanup', input),
+        archiveRestore: input => request('task/archive-restore', input),
         relationshipAction: input => request('relationship/action', input),
         peerChatSend: input => request('peer_chat_send', input),
         peerChatRead: input => request('peer_chat_read', input),
@@ -1620,6 +1645,7 @@ window.__ModuleLoader__.load({
       const [cleanupBusy, setCleanupBusy] = useState(false)
       const [cleanupPreview, setCleanupPreview] = useState(null)
       const [pane, setPane] = useState('collab')
+      const [archive, setArchive] = useState({ open: false, scope: 'all', days: '30', statuses: [], preview: null, busy: false, result: null, trash: null, trashBusy: false, purgeConfirm: false })
       const settings = normalizeSettings(savedSettings || data?.settings)
       const viewMode = viewOverride || settings.defaultView
       const sessions = data?.sessions || []
@@ -1696,6 +1722,92 @@ window.__ModuleLoader__.load({
         } catch (err) { setNotice({ error: true, text: err?.message || '清理旧异常记录失败，请重试。' }) }
         finally { setCleanupBusy(false) }
       }
+      function archiveScopePayload() {
+        if (archive.scope === 'older-than') return { kind: 'older-than', days: Number(archive.days) }
+        if (archive.scope === 'statuses') return { kind: 'statuses', statuses: archive.statuses }
+        return { kind: 'all' }
+      }
+      async function loadArchiveTrash() {
+        setArchive(current => ({ ...current, trashBusy: true }))
+        try {
+          const list = await api.archiveCleanup({ action: 'trash-list' })
+          setArchive(current => ({ ...current, trash: list, trashBusy: false }))
+        } catch (err) {
+          setArchive(current => ({ ...current, trashBusy: false }))
+          setNotice({ error: true, text: err?.message || '回收站读取失败，请重试。' })
+        }
+      }
+      function toggleArchiveCleanup() {
+        const next = !archive.open
+        setArchive(current => ({ ...current, open: next, preview: next ? current.preview : null, purgeConfirm: false }))
+        if (next) loadArchiveTrash()
+      }
+      async function previewArchiveCleanup() {
+        if (archive.busy) return
+        const scope = archiveScopePayload()
+        if (scope.kind === 'statuses' && !scope.statuses.length) { setNotice({ error: true, text: '请至少选择一种状态再预览。' }); return }
+        if (scope.kind === 'older-than' && !(Number.isSafeInteger(scope.days) && scope.days >= 1 && scope.days <= 3650)) { setNotice({ error: true, text: '早于天数需为 1 到 3650 的整数。' }); return }
+        setArchive(current => ({ ...current, busy: true, result: null }))
+        setNotice(null)
+        try {
+          const preview = await api.archiveCleanup({ dryRun: true, scope })
+          setArchive(current => ({ ...current, busy: false, preview }))
+          setNotice({ error: false, text: preview.candidateCount ? `发现 ${preview.candidateCount} 条可清理的历史档案；确认后才会删除。` : '没有可清理的历史档案；确认按钮已禁用。' })
+        } catch (err) {
+          setArchive(current => ({ ...current, busy: false }))
+          setNotice({ error: true, text: err?.message || '历史档案预览失败，请重试。' })
+        }
+      }
+      async function confirmArchiveCleanup() {
+        if (archive.busy || !archive.preview || archive.preview.candidateCount === 0) return
+        setArchive(current => ({ ...current, busy: true }))
+        setNotice(null)
+        try {
+          const receipt = await api.archiveCleanup({ confirm: true, previewToken: archive.preview.previewToken, expectedCount: archive.preview.candidateCount, scope: archive.preview.scope || archiveScopePayload() })
+          setArchive(current => ({ ...current, busy: false, preview: null, result: receipt }))
+          setNotice({ error: false, text: `已清理 ${receipt.removed} 条、保留 ${receipt.retained} 条。备份：${receipt.backupPath}` })
+          refresh()
+          loadArchiveTrash()
+        } catch (err) {
+          setArchive(current => ({ ...current, busy: false, ...(err?.code === 'conflict' ? { preview: null } : {}) }))
+          setNotice({ error: true, text: err?.message || '清理历史档案失败，请重新预览。' })
+        }
+      }
+      async function restoreArchive(selector) {
+        if (archive.trashBusy) return
+        setArchive(current => ({ ...current, trashBusy: true }))
+        setNotice(null)
+        try {
+          const receipt = await api.archiveRestore(selector)
+          setArchive(current => ({ ...current, trashBusy: false, result: selector.batchId ? null : current.result }))
+          const conflictText = receipt.conflicts?.length ? `冲突 ${receipt.conflicts.length} 条（已保留回收站条目）：${receipt.conflicts.map(row => `${archiveShortId(row.taskId)}（${row.reason}）`).join('、')}。` : ''
+          setNotice({ error: receipt.conflicts?.length > 0, text: receipt.restored ? `已恢复 ${receipt.restored} 条：${receipt.restoredTaskIds.map(archiveShortId).join('、')}。${conflictText}` : `没有可恢复的记录。${conflictText}` })
+          refresh()
+          loadArchiveTrash()
+        } catch (err) {
+          setArchive(current => ({ ...current, trashBusy: false }))
+          setNotice({ error: true, text: err?.message || '恢复历史档案失败，请重试。' })
+        }
+      }
+      async function purgeExpiredArchiveTrash() {
+        if (archive.trashBusy || !(archive.trash?.expiredCount > 0)) return
+        if (!archive.purgeConfirm) {
+          setArchive(current => ({ ...current, purgeConfirm: true }))
+          setNotice({ error: false, text: `将清空回收站中已过期的 ${archive.trash.expiredCount} 条记录（未过期条目保留）；再次点击确认清空。` })
+          return
+        }
+        setArchive(current => ({ ...current, trashBusy: true, purgeConfirm: false }))
+        setNotice(null)
+        try {
+          const receipt = await api.archiveCleanup({ action: 'purge-expired', confirm: true, expectedCount: archive.trash.expiredCount })
+          setArchive(current => ({ ...current, trashBusy: false, purgeConfirm: false }))
+          setNotice({ error: false, text: `已清空过期条目 ${receipt.purged} 条；其余保留 ${receipt.retained} 条。` })
+          loadArchiveTrash()
+        } catch (err) {
+          setArchive(current => ({ ...current, trashBusy: false, purgeConfirm: false }))
+          setNotice({ error: true, text: err?.message || '清理过期条目失败，请重新读取回收站。' })
+        }
+      }
       const canCreate = observedSessionId && !error && data?.capabilities?.createReview === true
       if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
       return h(Shell, null,
@@ -1714,7 +1826,46 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-panes', role: 'tablist', 'aria-label': '同砚视图' }, [['collab', '协作'], ['chat', '对话']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', className: 'ty-button', 'aria-selected': pane === id, 'data-pane': id, onClick: () => setPane(id) }, label))),
           pane === 'collab' && h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
           pane === 'collab' && h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
-        area === 'history' && h('div', { className: 'ty-history-note' }, h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'), cleanupPreview && h('p', { className: 'ty-note', 'data-cleanup-preview': true }, cleanupPreview.candidateCount ? `待清理 ${cleanupPreview.candidateCount} 条：${cleanupPreview.candidates.slice(0, 5).map(row => `${row.id.slice(0, 12)}（${row.status}）`).join('、')}${cleanupPreview.candidateCount > 5 ? '…' : ''}` : '预览结果：没有可清理记录。'), settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'), h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions || cleanupPreview?.candidateCount === 0, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : cleanupPreview ? '确认清理预览记录' : '清理旧异常记录')),
+        area === 'history' && h('div', { className: 'ty-history-note' },
+          h('p', null, settings.historyRetentionDays ? '默认展示最近 ' + settings.historyRetentionDays + ' 天；搜索会查找全部历史和报告。' : '全部历史永久保留；可搜索任务与报告。', ' 历史展示范围不会删除会话上下文或报告。'),
+          cleanupPreview && h('p', { className: 'ty-note', 'data-cleanup-preview': true }, cleanupPreview.candidateCount ? `待清理 ${cleanupPreview.candidateCount} 条：${cleanupPreview.candidates.slice(0, 5).map(row => `${row.id.slice(0, 12)}（${row.status}）`).join('、')}${cleanupPreview.candidateCount > 5 ? '…' : ''}` : '预览结果：没有可清理记录。'),
+          h('div', { className: 'ty-history-actions' },
+            settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'),
+            h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions || cleanupPreview?.candidateCount === 0, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : cleanupPreview ? '确认清理预览记录' : '清理旧异常记录'),
+            h(Button, { 'data-archive-cleanup': 'true', 'aria-expanded': archive.open ? 'true' : 'false', disabled: !data?.capabilities?.taskActions, onClick: toggleArchiveCleanup }, archive.open ? '收起历史档案清理' : '清理历史档案')),
+          archive.open && h('section', { className: 'ty-archive-cleanup', 'data-archive-cleanup-panel': 'true', 'aria-label': '清理历史档案' },
+            h('h3', null, '清理历史档案'),
+            h('p', { className: 'ty-note' }, '只删除任务记录（tasks 行）；历史事件日志与全局序号保持连续，不删除会话上下文或报告文件。删除前先写脱敏审计备份，删除后可在下方回收站恢复。'),
+            h('fieldset', { className: 'ty-archive-scope' }, h('legend', null, '清理范围（由服务端校验）'),
+              h('label', { className: 'ty-checkbox' }, h('input', { type: 'radio', name: 'ty-archive-scope', 'data-archive-scope': 'all', checked: archive.scope === 'all', disabled: archive.busy, onChange: () => setArchive({ ...archive, scope: 'all', preview: null }) }), '全部历史'),
+              h('label', { className: 'ty-checkbox' }, h('input', { type: 'radio', name: 'ty-archive-scope', 'data-archive-scope': 'older-than', checked: archive.scope === 'older-than', disabled: archive.busy, onChange: () => setArchive({ ...archive, scope: 'older-than', preview: null }) }), '早于 N 天（服务端时钟）'),
+              archive.scope === 'older-than' && h('input', { type: 'number', min: 1, max: 3650, step: 1, value: archive.days, disabled: archive.busy, 'aria-label': '早于多少天', 'data-archive-days': 'true', onChange: event => setArchive({ ...archive, days: event.target.value, preview: null }) }),
+              h('label', { className: 'ty-checkbox' }, h('input', { type: 'radio', name: 'ty-archive-scope', 'data-archive-scope': 'statuses', checked: archive.scope === 'statuses', disabled: archive.busy, onChange: () => setArchive({ ...archive, scope: 'statuses', preview: null }) }), '按状态列表'),
+              archive.scope === 'statuses' && h('div', { className: 'ty-archive-statuses' }, ARCHIVE_STATUSES.map(status => h('label', { key: status, className: 'ty-checkbox' }, h('input', { type: 'checkbox', 'data-archive-status': status, checked: archive.statuses.includes(status), disabled: archive.busy, onChange: event => setArchive({ ...archive, statuses: event.target.checked ? [...archive.statuses, status] : archive.statuses.filter(item => item !== status), preview: null }) }), statusOf(status)[0])))),
+            h('p', { className: 'ty-note', 'data-archive-protected': 'true' }, '以下内容始终受保护、不进入清理，也不能通过勾选放开：固定协作、经纬链接任务（roleTag 以 jingwei: 开头）、由角色会话服务创建的全部角色会话目标（含已退役会话），以及进行中/排队/交接待核实与通知未消费的任务。'),
+            h('div', { className: 'ty-archive-actions' },
+              h(Button, { 'data-archive-preview': 'true', disabled: archive.busy || !data?.capabilities?.taskActions || (archive.scope === 'statuses' && archive.statuses.length === 0) || (archive.scope === 'older-than' && !(Number(archive.days) >= 1)), onClick: previewArchiveCleanup }, archive.busy ? '正在预览…' : '预览清理范围'),
+              archive.preview && h(Button, { className: 'ty-button-danger', 'data-archive-confirm': 'true', disabled: archive.busy || archive.preview.candidateCount === 0, onClick: confirmArchiveCleanup }, archive.busy ? '正在清理…' : `确认清理 ${archive.preview.candidateCount} 条`)),
+            archive.preview && h('div', { className: 'ty-archive-preview', 'data-archive-preview-result': 'true' },
+              h('p', null, archive.preview.candidateCount === 0 ? '预览结果：没有可清理的历史档案。' : `预览结果：将清理 ${archive.preview.candidateCount} 条历史档案（${Object.entries(archive.preview.statusDistribution || {}).map(([key, value]) => `${statusOf(key)[0]} ${value}`).join('、')}）。`),
+              h('p', { className: 'ty-note', 'data-archive-date-distribution': 'true' }, `日期分布：${Object.entries(archive.preview.dateDistribution || {}).sort(([a], [b]) => a.localeCompare(b)).map(([date, count]) => `${date} ${count} 条`).join('、') || '无'}`),
+              archive.preview.previewIds?.length ? h('p', { className: 'ty-note' }, `前 ${archive.preview.previewIds.length} 个短 ID：${archive.preview.previewIds.join('、')}`) : null,
+              h('p', { className: 'ty-note' }, `保留进行中/排队 ${archive.preview.retainedActiveCount ?? 0} 条；受保护 ${archive.preview.protectedCount ?? 0} 条；跳过：${Object.entries(archive.preview.skipped || {}).map(([key, value]) => `${archiveSkipLabel(key)} ${value}`).join('、') || '无'}。`),
+              h('p', { className: 'ty-note' }, '确认清理将按以上确切数量执行；若期间候选发生变化，服务端会拒绝并要求重新预览。')),
+            archive.result && h('div', { className: 'ty-archive-result', 'data-archive-result': 'true', role: 'status' },
+              h('p', null, `已清理 ${archive.result.removed} 条、保留 ${archive.result.retained} 条。备份路径：${archive.result.backupPath}（仅审计，不是恢复源）。`),
+              h('p', null, `回收站保留至 ${archive.result.retainedUntil}；可在下方回收站清单恢复。`),
+              h(Button, { 'data-archive-undo': 'true', disabled: archive.busy || archive.trashBusy, onClick: () => restoreArchive({ batchId: archive.result.batchId }) }, '撤销本次清理（恢复本批）')),
+            h('div', { className: 'ty-trash', 'data-archive-trash': 'true' },
+              h('div', { className: 'ty-trash-head' }, h('h4', null, `回收站（${archive.trash?.total ?? 0} 条，已过期 ${archive.trash?.expiredCount ?? 0} 条）`),
+                h(Button, { 'data-trash-refresh': 'true', disabled: archive.trashBusy, onClick: loadArchiveTrash }, '刷新回收站'),
+                h(Button, { 'data-trash-purge': 'true', disabled: archive.trashBusy || !(archive.trash?.expiredCount > 0), onClick: purgeExpiredArchiveTrash }, archive.trashBusy ? '处理中…' : archive.purgeConfirm ? `确认清空已过期 ${archive.trash?.expiredCount ?? 0} 条` : `仅清空已过期 ${archive.trash?.expiredCount ?? 0} 条`)),
+              archive.purgeConfirm && h('p', { className: 'ty-note ty-trash-purge-confirm', 'data-trash-purge-confirm': 'true', role: 'status' }, `确认清空回收站中已过期的 ${archive.trash?.expiredCount ?? 0} 条记录？未过期条目保留；再次点击“确认清空已过期 ${archive.trash?.expiredCount ?? 0} 条”才会执行。`),
+              !archive.trash?.batches?.length ? h('p', { className: 'ty-note' }, '回收站为空。') : archive.trash.batches.map(batch => h('div', { key: batch.batchId, className: 'ty-trash-batch', 'data-trash-batch': batch.batchId },
+                h('p', { className: 'ty-note' }, `批次 ${batch.batchId} · 删除于 ${batch.deletedAt} · 保留至 ${batch.retainedUntil}${batch.expired ? '（已过期，下次清理或重启时回收）' : ''}`),
+                batch.items.map(item => h('div', { key: item.taskId, className: 'ty-trash-item', 'data-trash-task': item.taskId },
+                  h('span', null, `${archiveShortId(item.taskId)} · ${statusOf(item.status)[0]} · 发起 ${archiveShortId(item.requesterId)} → ${archiveShortId(item.targetSessionId)} · 更新于 ${item.updatedAt || '未知'}`),
+                  h(Button, { 'data-trash-restore': item.taskId, disabled: archive.trashBusy || batch.expired, onClick: () => restoreArchive({ taskId: item.taskId }) }, '恢复')))))))),
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),

@@ -3,6 +3,7 @@ import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from
 import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
 import { COLLAB_PROACTIVITY_LEVELS, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies } from './settings.js'
 import { normalizeModelRoute } from './collab-role-config.js'
+import { normalizeCleanupScope } from './archive-cleanup.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -999,7 +1000,62 @@ async function cleanupStaleTasks(service, payload) {
   return service.cleanupStaleFailures()
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
+function archiveScope(scope) {
+  check(scope !== undefined, '需要清理范围。')
+  try {
+    return normalizeCleanupScope(scope)
+  } catch (error) {
+    check(false, error.message)
+  }
+}
+
+async function archiveCleanup(service, payload) {
+  fields(payload, ['action', 'dryRun', 'confirm', 'expectedCount', 'scope', 'previewToken'])
+  if (payload.action === 'trash-list') {
+    check(payload.dryRun === undefined && payload.confirm === undefined && payload.expectedCount === undefined && payload.scope === undefined && payload.previewToken === undefined, '读取回收站无需其他字段。')
+    check(typeof service.listTrash === 'function', '回收站接口不可用。', 'unsupported')
+    return service.listTrash()
+  }
+  if (payload.action === 'purge-expired') {
+    check(payload.scope === undefined && payload.previewToken === undefined, '清空回收站不接受清理范围或预览凭据。')
+    if (payload.dryRun === true) {
+      check(payload.confirm === undefined && payload.expectedCount === undefined, '预览清空回收站无需确认字段。')
+      check(typeof service.listTrash === 'function', '回收站接口不可用。', 'unsupported')
+      const trash = await service.listTrash()
+      const expiredTaskIds = trash.batches.filter(batch => batch.expired).flatMap(batch => batch.items.map(item => item.taskId))
+      return { dryRun: true, expiredCount: expiredTaskIds.length, expiredTaskIds, total: trash.total }
+    }
+    check(payload.confirm === true, '清空回收站只清理已过期条目，需要确认。')
+    check(Number.isSafeInteger(payload.expectedCount) && payload.expectedCount >= 0, 'expectedCount 必须是非负整数。')
+    check(typeof service.purgeExpiredTrash === 'function', '回收站接口不可用。', 'unsupported')
+    return service.purgeExpiredTrash({ confirm: true, expectedCount: payload.expectedCount })
+  }
+  check(payload.action === undefined, '不支持的回收站操作。')
+  if (payload.dryRun === true) {
+    check(payload.confirm === undefined && payload.expectedCount === undefined && payload.previewToken === undefined, '预览清理无需确认字段。')
+    const scope = archiveScope(payload.scope)
+    check(typeof service.previewArchiveCleanup === 'function', '历史档案清理接口不可用。', 'unsupported')
+    return service.previewArchiveCleanup({ scope })
+  }
+  check(payload.confirm === true, '请确认清理预览中的确切数量。')
+  check(payload.dryRun === undefined, '确认清理时不能同时传 dryRun。')
+  check(Number.isSafeInteger(payload.expectedCount) && payload.expectedCount >= 0, 'expectedCount 必须是非负整数。')
+  const previewToken = text(payload.previewToken, 'previewToken', 256)
+  const scope = archiveScope(payload.scope)
+  check(typeof service.cleanupArchiveTasks === 'function', '历史档案清理接口不可用。', 'unsupported')
+  return service.cleanupArchiveTasks({ scope, expectedCount: payload.expectedCount, previewToken })
+}
+
+async function archiveRestore(service, payload) {
+  fields(payload, ['batchId', 'taskId'])
+  const batchId = payload.batchId === undefined ? undefined : text(payload.batchId, 'batchId', 256)
+  const taskId = payload.taskId === undefined ? undefined : text(payload.taskId, 'taskId', 256)
+  check((batchId === undefined) !== (taskId === undefined), '恢复需且只能指定 batchId 或 taskId 之一。')
+  check(typeof service.restoreArchiveTasks === 'function', '恢复接口不可用。', 'unsupported')
+  return service.restoreArchiveTasks(batchId !== undefined ? { batchId } : { taskId })
+}
+
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
 const INVALID_RPC_ID = 'invalid-request'
 
 async function peerChatActor(service, payload) {
@@ -1116,6 +1172,8 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
     case 'collab/roles/delete': return rolesDelete(scoped, service, reviews, payload, signal)
       case 'task/action': return taskAction(service, payload, signal)
       case 'task/cleanup-stale': return cleanupStaleTasks(service, payload)
+      case 'task/archive-cleanup': return archiveCleanup(service, payload)
+      case 'task/archive-restore': return archiveRestore(service, payload)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'peer_chat_send': return peerChatSend(service, payload)
       case 'peer_chat_read': return peerChatRead(service, payload)

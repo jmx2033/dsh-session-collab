@@ -1,9 +1,14 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fingerprintTaskPayload, normalizeAccessControl } from './collaboration.js'
 import { TASK_EVENT_API_VERSION } from './session-api.js'
+import {
+  TRASH_FORMAT_VERSION, TRASH_MAX_BYTES, TRASH_MAX_ITEMS_PER_BATCH, TRASH_RETENTION_MS,
+  buildBackupNdjson, classifyArchiveCandidate, classifyStaleFailure, emptyTrash, normalizeCleanupScope, pruneExpiredTrash,
+  publicTrashView, validateTrash,
+} from './archive-cleanup.js'
 
 const FORMAT_VERSION = 1
 const PROGRESS_EVENT_TYPES = new Set(['review', 'modification', 'check', 'blocked'])
@@ -34,6 +39,16 @@ export function defaultStateFile(env = process.env, home = os.homedir()) {
 
 function clone(value) {
   return structuredClone(value)
+}
+
+function sameStringSet(left, right) {
+  const a = new Set(Array.isArray(left) ? left : [])
+  const b = new Set(Array.isArray(right) ? right : [])
+  return a.size === b.size && [...a].every(value => b.has(value))
+}
+
+function sameProtectionSnapshot(current, expected) {
+  return Boolean(current) && sameStringSet(current.pins, expected.pins) && sameStringSet(current.roleSessionIds, expected.roleSessionIds)
 }
 
 function validateState(value) {
@@ -197,18 +212,59 @@ function applyChanges(task, changes, state) {
   recordLifecycleEvents(state, task, { previousStatus: previous, previousNotice, previousStopRequestedAt, addedEvents }, task.updatedAt)
 }
 
+// 恢复前校验：快照必须仍是合法 task 行，sequence 为安全正整数且不超过 state.sequence（否则
+// 下一次 create 的 ++state.sequence 会与恢复任务重复）、id 已在调用方排除、sequence 唯一、
+// requestFingerprint 必须存在且自洽、同 requesterId+requestId 没有别的任务（创建幂等契约）。
+function restoreConflict(state, snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return 'invalid-snapshot'
+  if (!Number.isSafeInteger(snapshot.sequence) || snapshot.sequence <= 0) return 'invalid-sequence'
+  if (!Number.isSafeInteger(state.sequence) || state.sequence < 0 || snapshot.sequence > state.sequence) return 'sequence-out-of-range'
+  if (typeof snapshot.requestFingerprint !== 'string' || !snapshot.requestFingerprint) return 'fingerprint-missing'
+  let fingerprint
+  try {
+    fingerprint = fingerprintTaskPayload(snapshot)
+  } catch {
+    return 'invalid-snapshot'
+  }
+  if (snapshot.requestFingerprint !== fingerprint) return 'fingerprint-mismatch'
+  try {
+    validateState({ version: FORMAT_VERSION, tasks: [snapshot] })
+  } catch {
+    return 'invalid-snapshot'
+  }
+  if (state.tasks.some(row => row.sequence === snapshot.sequence)) return 'sequence-conflict'
+  if (snapshot.requestId && state.tasks.some(row => row.requesterId === snapshot.requesterId && row.requestId === snapshot.requestId)) {
+    return 'request-conflict'
+  }
+  return null
+}
+
 export class TaskStore {
   #filePath
+  #trashFile
+  #backupsDir
   #state = { version: FORMAT_VERSION, tasks: [] }
+  #trash = emptyTrash()
   #loaded = false
   #tail = Promise.resolve()
 
-  constructor(filePath = defaultStateFile()) {
+  constructor(filePath = defaultStateFile(), options = {}) {
     this.#filePath = path.resolve(filePath)
+    const dir = path.dirname(this.#filePath)
+    this.#trashFile = path.resolve(typeof options.trashFile === 'string' && options.trashFile ? options.trashFile : path.join(dir, 'trash.json'))
+    this.#backupsDir = path.resolve(typeof options.backupsDir === 'string' && options.backupsDir ? options.backupsDir : path.join(dir, 'backups'))
   }
 
   get filePath() {
     return this.#filePath
+  }
+
+  get trashFilePath() {
+    return this.#trashFile
+  }
+
+  get backupsDir() {
+    return this.#backupsDir
   }
 
   #exclusive(operation) {
@@ -229,6 +285,29 @@ export class TaskStore {
     }
   }
 
+  // trash.json 与脱敏备份用同一种落盘方式：tmp+wx+rename，权限 0600（Windows 上 chmod 尽力而为）。
+  async #writeAtomic(target, text) {
+    await mkdir(path.dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(temporary, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      await chmod(temporary, 0o600).catch(() => {})
+      await rename(temporary, target)
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {})
+      throw error
+    }
+  }
+
+  async #writeTrash(trash) {
+    validateTrash(trash)
+    const text = `${JSON.stringify(trash, null, 2)}\n`
+    if (Buffer.byteLength(text, 'utf8') > TRASH_MAX_BYTES) {
+      throw new RangeError(`session-collab trash exceeds ${TRASH_MAX_BYTES} bytes`)
+    }
+    await this.#writeAtomic(this.#trashFile, text)
+  }
+
   async init() {
     return this.#exclusive(async () => {
       if (this.#loaded) return clone(this.#state)
@@ -238,6 +317,13 @@ export class TaskStore {
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error
         loaded = { version: FORMAT_VERSION, tasks: [] }
+      }
+      let trash
+      try {
+        trash = validateTrash(JSON.parse(await readFile(this.#trashFile, 'utf8')))
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        trash = emptyTrash()
       }
       const recovered = clone(loaded)
       recovered.sequence = Number.isSafeInteger(recovered.sequence) ? recovered.sequence : 0
@@ -294,6 +380,20 @@ export class TaskStore {
         }
       }
       if (changed) await this.#write(recovered)
+      // N1 启动对账：trash 里有、tasks 里还在的是假 tombstone（trash 已写而 tasks 未写，或恢复后崩溃）。
+      // 对账只删假条目、不碰 taskEvents/eventSequence；写盘失败直接抛出，保持 #loaded=false（fail closed）。
+      const liveIds = new Set(recovered.tasks.map(task => task.id))
+      let reconciled = false
+      const reconciledBatches = []
+      for (const batch of trash.batches) {
+        const items = batch.items.filter(item => !liveIds.has(item.taskId))
+        if (items.length !== batch.items.length) reconciled = true
+        if (!items.length) continue
+        reconciledBatches.push({ ...batch, taskIds: items.map(item => item.taskId), items })
+      }
+      const nextTrash = reconciled ? { version: TRASH_FORMAT_VERSION, batches: reconciledBatches } : trash
+      if (reconciled) await this.#writeTrash(nextTrash)
+      this.#trash = nextTrash
       this.#state = recovered
       this.#loaded = true
       return clone(this.#state)
@@ -383,6 +483,8 @@ export class TaskStore {
         cursor = event.seq
       }
       if (!hasMore) cursor = latestSeq
+      const liveIds = new Set((this.#state.tasks || []).map(task => task.id))
+      const deletedTaskIds = [...new Set(events.map(event => event.taskId))].filter(taskId => !liveIds.has(taskId))
       return {
         version: TASK_EVENT_API_VERSION,
         events,
@@ -391,6 +493,7 @@ export class TaskStore {
         nextCursor: cursor,
         latestSeq,
         hasMore,
+        ...(deletedTaskIds.length ? { deletedTaskIds } : {}),
       }
     })
   }
@@ -466,8 +569,252 @@ export class TaskStore {
         return { changed: false, value: { changed: false, task } }
       }
       state.tasks.splice(index, 1)
-      if (Array.isArray(state.taskEvents)) state.taskEvents = state.taskEvents.filter((event) => event?.taskId !== id)
+      // taskEvents 是只追加的全局日志：删任务行不能删事件、不能重排或消耗 seq（M1/C1/N3）。
       return { value: { changed: true, task } }
+    })
+  }
+
+  // cleanup-stale 的原子执行：同一 #exclusive 串行域内按候选快照重检 expected 字段与
+  // 白名单判据（status/notificationStatus/stopRequestedAt/保护项）。保护快照在域内重新读取，
+  // 任一保护项变化即 fail closed 全部保留；不再符合的候选也保留。
+  async cleanupStaleTasks(candidates, options = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      if (!Array.isArray(candidates)) throw new TypeError('stale cleanup candidates must be an array')
+      const nowMs = Number.isFinite(options.now) ? options.now : Date.now()
+      const pins = Array.isArray(options.pins) ? options.pins : []
+      const roleSessionIds = Array.isArray(options.roleSessionIds) ? options.roleSessionIds : []
+      if (typeof options.refreshProtection === 'function') {
+        const current = await options.refreshProtection()
+        if (!sameProtectionSnapshot(current, { pins, roleSessionIds })) return { removed: 0, ids: [], retained: candidates.length }
+      }
+      const removed = []
+      const removeIds = new Set()
+      for (const candidate of candidates) {
+        if (!candidate || typeof candidate !== 'object' || typeof candidate.id !== 'string' || !candidate.id) continue
+        if (removeIds.has(candidate.id)) continue
+        const task = this.#state.tasks.find(row => row.id === candidate.id)
+        if (!task) continue
+        if (task.updatedAt !== candidate.expectedUpdatedAt
+          || task.status !== candidate.expectedStatus
+          || task.notificationStatus !== candidate.expectedNotificationStatus
+          || (task.stopRequestedAt ?? null) !== (candidate.expectedStopRequestedAt ?? null)) continue
+        if (!classifyStaleFailure(task, { now: nowMs, pins, roleSessionIds }).candidate) continue
+        removeIds.add(task.id)
+        removed.push(task.id)
+      }
+      if (!removed.length) return { removed: 0, ids: [], retained: candidates.length }
+      const nextState = clone(this.#state)
+      nextState.tasks = nextState.tasks.filter(task => !removeIds.has(task.id))
+      await this.#write(nextState)
+      this.#state = nextState
+      return { removed: removed.length, ids: removed, retained: candidates.length - removed.length }
+    })
+  }
+
+  // 历史档案清理：同一 #exclusive 串行域内完成「按预览快照重检 → 备份 → trash → 仅删 tasks 行」。
+  // 备份失败在写 trash 之前中止；trash 写失败 tasks 未改；tasks 写失败回滚 trash 与备份。
+  // plan 必须来自预览快照（而不是执行时重新生成的当前候选）：候选集合/数量/expected 字段/
+  // 保护项任一变化都抛 CLEANUP_CONFLICT，要求重新预览，绝不清理预览之外的任务。
+  async cleanupArchiveTasks(plan, options = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new TypeError('archive cleanup plan must be an object')
+      const scope = normalizeCleanupScope(plan.scope)
+      const expectedCount = plan.expectedCount
+      if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) throw new TypeError('expectedCount must be a non-negative safe integer')
+      const candidates = Array.isArray(plan.candidates) ? plan.candidates : []
+      const pins = Array.isArray(plan.pins) ? plan.pins : []
+      const roleSessionIds = Array.isArray(plan.roleSessionIds) ? plan.roleSessionIds : []
+      const nowMs = Number.isFinite(plan.now) ? plan.now : Date.now()
+      if (candidates.length > TRASH_MAX_ITEMS_PER_BATCH) throw new RangeError(`一次最多清理 ${TRASH_MAX_ITEMS_PER_BATCH} 条历史档案`)
+      const conflict = () => Object.assign(new Error('候选历史档案在预览后已变化，请重新预览后再确认。'), { code: 'CLEANUP_CONFLICT' })
+      // 保护快照必须在同一串行域内重新读取；任一保护项变化都要求重新预览。
+      if (typeof options?.refreshProtection === 'function') {
+        const current = await options.refreshProtection()
+        if (!sameProtectionSnapshot(current, { pins, roleSessionIds })) throw conflict()
+      }
+      if (expectedCount !== candidates.length) throw conflict()
+      const expectedById = new Map()
+      for (const candidate of candidates) {
+        if (!candidate || typeof candidate !== 'object' || typeof candidate.id !== 'string' || !candidate.id
+          || typeof candidate.expectedUpdatedAt !== 'string' || typeof candidate.expectedStatus !== 'string'
+          || typeof candidate.expectedNotificationStatus !== 'string'
+          || (candidate.expectedStopRequestedAt !== undefined && candidate.expectedStopRequestedAt !== null && typeof candidate.expectedStopRequestedAt !== 'string')
+          || expectedById.has(candidate.id)) throw conflict()
+        expectedById.set(candidate.id, candidate)
+      }
+      // 按预览快照重新计算当前候选集合：集合/数量任一变化都拒绝，绝不清理预览之外的任务。
+      const currentIds = new Set()
+      for (const task of this.#state.tasks) {
+        if (classifyArchiveCandidate(task, { scope, now: nowMs, pins, roleSessionIds }).candidate) currentIds.add(task.id)
+      }
+      if (currentIds.size !== expectedById.size || [...currentIds].some(id => !expectedById.has(id))) throw conflict()
+      const actual = []
+      for (const candidate of candidates) {
+        const task = this.#state.tasks.find(row => row.id === candidate?.id)
+        if (!task) throw conflict()
+        if (task.updatedAt !== candidate.expectedUpdatedAt
+          || task.status !== candidate.expectedStatus
+          || task.notificationStatus !== candidate.expectedNotificationStatus
+          || (task.stopRequestedAt ?? null) !== (candidate.expectedStopRequestedAt ?? null)) throw conflict()
+        actual.push(task)
+      }
+      if (actual.length === 0) throw conflict()
+      const deletedAt = new Date(nowMs).toISOString()
+      const retainedUntil = new Date(nowMs + TRASH_RETENTION_MS).toISOString()
+      const stamp = deletedAt.replace(/[-:.]/g, '')
+      const suffix = randomUUID().slice(0, 8)
+      const batchId = `cleanup-${stamp}-${suffix}`
+      const backupPath = path.join(this.#backupsDir, `cleanup-${stamp}-${suffix}.ndjson`)
+      const backupText = buildBackupNdjson(actual, { batchId, deletedAt, pins })
+      await this.#writeAtomic(backupPath, backupText)
+      try {
+        const pruned = pruneExpiredTrash(this.#trash, nowMs)
+        const nextTrash = {
+          version: TRASH_FORMAT_VERSION,
+          batches: [...pruned.trash.batches, {
+            batchId,
+            taskIds: actual.map(task => task.id),
+            scope,
+            backupPath,
+            deletedAt,
+            retainedUntil,
+            items: actual.map(task => ({
+              taskId: task.id,
+              expectedUpdatedAt: task.updatedAt,
+              expectedStatus: task.status,
+              expectedNotificationStatus: task.notificationStatus,
+              expectedStopRequestedAt: task.stopRequestedAt ?? null,
+              snapshot: clone(task),
+            })),
+          }],
+        }
+        await this.#writeTrash(nextTrash)
+        const removedIds = new Set(actual.map(task => task.id))
+        const nextState = clone(this.#state)
+        nextState.tasks = nextState.tasks.filter(task => !removedIds.has(task.id))
+        try {
+          await this.#write(nextState)
+        } catch (error) {
+          await this.#writeTrash(this.#trash).catch(() => {})
+          throw error
+        }
+        this.#trash = nextTrash
+        this.#state = nextState
+        return {
+          batchId,
+          removed: actual.length,
+          retained: nextState.tasks.length,
+          backupPath,
+          retainedUntil,
+          removedTaskIds: actual.map(task => task.id),
+        }
+      } catch (error) {
+        await rm(backupPath, { force: true }).catch(() => {})
+        throw error
+      }
+    })
+  }
+
+  // 恢复只把完整 task 快照放回 tasks，不重放事件、不消耗 seq、不改写 eventSequence。
+  // 冲突条目保留 tombstone，其余继续；同 id 内容一致视为已恢复 → skipped（幂等）。
+  async restoreArchiveTasks(selector = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      const batchId = typeof selector?.batchId === 'string' && selector.batchId ? selector.batchId : undefined
+      const taskId = typeof selector?.taskId === 'string' && selector.taskId ? selector.taskId : undefined
+      if (!batchId && !taskId) throw new TypeError('restore needs batchId or taskId')
+      const nextState = clone(this.#state)
+      const nextTrash = clone(this.#trash)
+      const restoredTaskIds = []
+      const skipped = []
+      const conflicts = []
+      let touched = false
+      const targetBatches = nextTrash.batches.filter(batch => batchId ? batch.batchId === batchId : batch.items.some(item => item.taskId === taskId))
+      if (!targetBatches.length) {
+        return { restored: 0, restoredTaskIds, skipped: [{ taskId: taskId ?? null, batchId: batchId ?? null, reason: 'not-found' }], conflicts }
+      }
+      for (const batch of targetBatches) {
+        const remaining = []
+        for (const item of batch.items) {
+          if (taskId && item.taskId !== taskId) { remaining.push(item); continue }
+          const snapshot = item.snapshot
+          const existing = nextState.tasks.find(row => row.id === item.taskId)
+          if (existing) {
+            if (JSON.stringify(existing) === JSON.stringify(snapshot)) {
+              skipped.push({ taskId: item.taskId, reason: 'already-restored' })
+              touched = true
+            } else {
+              conflicts.push({ taskId: item.taskId, reason: 'id-conflict' })
+              remaining.push(item)
+            }
+            continue
+          }
+          const problem = restoreConflict(nextState, snapshot)
+          if (problem) {
+            conflicts.push({ taskId: item.taskId, reason: problem })
+            remaining.push(item)
+            continue
+          }
+          nextState.tasks.push(clone(snapshot))
+          restoredTaskIds.push(item.taskId)
+          touched = true
+        }
+        batch.items = remaining
+        batch.taskIds = remaining.map(item => item.taskId)
+      }
+      nextTrash.batches = nextTrash.batches.filter(batch => batch.items.length > 0)
+      if (!touched) return { restored: 0, restoredTaskIds, skipped, conflicts }
+      await this.#write(nextState)
+      try {
+        await this.#writeTrash(nextTrash)
+      } catch (error) {
+        await this.#write(this.#state).catch(() => {})
+        throw error
+      }
+      this.#state = nextState
+      this.#trash = nextTrash
+      return { restored: restoredTaskIds.length, restoredTaskIds, skipped, conflicts }
+    })
+  }
+
+  async listTrash(now = Date.now()) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      return publicTrashView(this.#trash, now)
+    })
+  }
+
+  // 回收站只清过期批次（purge-expired），不做全清；数量必须与确认一致。
+  async purgeExpiredTrash({ expectedCount, confirm, now } = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      if (confirm !== true) throw new TypeError('purge requires confirm: true')
+      if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) throw new TypeError('expectedCount must be a non-negative safe integer')
+      const pruned = pruneExpiredTrash(this.#trash, Number.isFinite(now) ? now : Date.now())
+      const expiredIds = pruned.purged.flatMap(batch => batch.taskIds)
+      const retained = this.#trash.batches.reduce((sum, batch) => sum + batch.items.length, 0) - expiredIds.length
+      if (expiredIds.length !== expectedCount) {
+        throw Object.assign(new Error('过期条目数量与确认不一致，请重新读取回收站。'), { code: 'PURGE_CONFLICT' })
+      }
+      if (expiredIds.length === 0) return { purged: 0, purgedTaskIds: [], retained }
+      await this.#writeTrash(pruned.trash)
+      this.#trash = pruned.trash
+      return { purged: expiredIds.length, purgedTaskIds: expiredIds, retained }
+    })
+  }
+
+  // 启动后的惰性 GC：只清已过 retainedUntil 的批次；没有过期项就不写盘。
+  async expireTrash(now = Date.now()) {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) return { purged: 0, purgedTaskIds: [] }
+      const pruned = pruneExpiredTrash(this.#trash, now)
+      const ids = pruned.purged.flatMap(batch => batch.taskIds)
+      if (!ids.length) return { purged: 0, purgedTaskIds: [] }
+      await this.#writeTrash(pruned.trash)
+      this.#trash = pruned.trash
+      return { purged: ids.length, purgedTaskIds: ids }
     })
   }
 

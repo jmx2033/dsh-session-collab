@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { apply, inject } from '../index.js'
 import { describeSessionApi } from '../session-api.js'
+import { createCollaborationService } from '../runtime.js'
 
 async function setup(t, maxConcurrent = 2, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-runtime-'))
@@ -121,7 +122,7 @@ test('registers the eight collaboration tools without webServer injection', asyn
     '/api/session-collab/collab/roles/delete', '/api/session-collab/collab/roles/list', '/api/session-collab/collab/roles/save', '/api/session-collab/collab/spawn',
     '/api/session-collab/peer_chat_read', '/api/session-collab/peer_chat_send', '/api/session-collab/peer_chat_thread_delete',
     '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
-    '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action', '/api/session-collab/task/cleanup-stale',
+    '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action', '/api/session-collab/task/archive-cleanup', '/api/session-collab/task/archive-restore', '/api/session-collab/task/cleanup-stale',
   ])
   assert.deepEqual([...tools.keys()], [
     'collab_delegate',
@@ -2613,4 +2614,326 @@ test('peer_chat tools and RPC share the role session exclusion wired in index.js
   assert.equal(ok.ok, true)
   assert.equal(followups.length, 1)
   assert.equal(followups[0].id, 'session-worker')
+})
+
+async function seedArchiveTask(service, repo, overrides = {}) {
+  const { id, status = 'completed', notificationStatus = 'consumed', ...rest } = overrides
+  const created = (await service.store.create({
+    requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo,
+    task: 'archive cleanup sample', acceptance: 'ok', requestId: `archive-${id || Math.random()}`,
+    ...(id ? { id } : {}), ...rest,
+  })).task
+  await service.store.update(created.id, { status, notificationStatus })
+  return (await service.store.list()).find(row => row.id === created.id)
+}
+
+test('archive cleanup preview and execution honor scope, protection snapshot and exact expectedCount', async t => {
+  const { service, repo, stateFile } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const root = path.dirname(stateFile)
+  service.roleSessions = {
+    list: async () => [{ roleId: 'develop', sessionId: 'session-role-current', retiredSessions: [{ sessionId: 'session-role-retired' }] }],
+  }
+  const pinKey = JSON.stringify(['session-requester', 'session-pinned'])
+  await service.reviews.updateSettings({ pinnedCollaborations: [pinKey] })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-ok-a' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-ok-b', status: 'failed' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-active', status: 'queued', notificationStatus: 'none' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-pinned', targetSessionId: 'session-pinned' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-jingwei', roleTag: 'jingwei:architect' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-role-current', targetSessionId: 'session-role-current' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-role-retired', targetSessionId: 'session-role-retired' })
+  await seedArchiveTask(service, repo, { id: 'collab-arch-unknown', status: 'delivery-unknown' })
+  const eventsBefore = await service.replayTaskEvents({ limit: 500 })
+  assert.equal(eventsBefore.deletedTaskIds, undefined)
+
+  const preview = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.deepEqual([...preview.candidateIds].sort(), ['collab-arch-ok-a', 'collab-arch-ok-b'])
+  assert.equal(preview.candidateCount, 2)
+  assert.equal(preview.expectedCount, 2)
+  assert.equal(typeof preview.previewToken, 'string')
+  assert.ok(preview.previewToken.length > 0)
+  assert.deepEqual(preview.candidates.map(row => row.id).sort(), ['collab-arch-ok-a', 'collab-arch-ok-b'])
+  assert.ok(preview.candidates.every(row => typeof row.expectedUpdatedAt === 'string' && typeof row.expectedStatus === 'string' && typeof row.expectedNotificationStatus === 'string'))
+  assert.ok(Array.isArray(preview.protection.pins) && Array.isArray(preview.protection.roleSessionIds))
+  assert.equal(preview.previewIds.length, 2)
+  assert.equal(preview.protectedCount, 4)
+  assert.equal(preview.skipped.pinned, 1)
+  assert.equal(preview.skipped.jingwei, 1)
+  assert.equal(preview.skipped['role-session'], 2)
+  assert.equal(preview.skipped.active, 1)
+  assert.equal(preview.skipped['delivery-unknown'], 1)
+  assert.deepEqual(preview.statusDistribution, { completed: 1, failed: 1 })
+  assert.equal(preview.retainedActiveCount, 2)
+  assert.equal((await service.listTrash()).total, 0)
+
+  const onlyFailed = await service.previewArchiveCleanup({ scope: { kind: 'statuses', statuses: ['failed'] } })
+  assert.deepEqual(onlyFailed.candidateIds, ['collab-arch-ok-b'])
+  const older = await service.previewArchiveCleanup({ scope: { kind: 'older-than', days: 30 } })
+  assert.equal(older.candidateCount, 0)
+  assert.equal(older.skipped['too-recent'], 2)
+  await assert.rejects(() => service.previewArchiveCleanup({ scope: { kind: 'nope' } }), error => error.rpcCode === 'invalid-input')
+
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 3, previewToken: preview.previewToken }), error => error.rpcCode === 'conflict')
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 2 }), error => error.rpcCode === 'conflict')
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 0 }), error => error.rpcCode === 'conflict')
+  assert.equal((await service.store.list()).length, 8)
+  assert.equal((await service.replayTaskEvents({ limit: 500 })).deletedTaskIds, undefined)
+
+  const fresh = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  const receipt = await service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 2, previewToken: fresh.previewToken })
+  assert.equal(receipt.removed, 2)
+  assert.equal(receipt.retained, 6)
+  assert.deepEqual([...receipt.removedTaskIds].sort(), ['collab-arch-ok-a', 'collab-arch-ok-b'])
+  assert.match(receipt.batchId, /^cleanup-/)
+  const backup = await readFile(receipt.backupPath, 'utf8')
+  assert.equal(backup.trim().split('\n').length, 2)
+  assert.equal(backup.includes('archive cleanup sample'), false)
+  assert.equal(backup.includes('SECRET'), false)
+  const remaining = (await service.store.list()).map(row => row.id).sort()
+  assert.deepEqual(remaining, [
+    'collab-arch-active', 'collab-arch-jingwei', 'collab-arch-pinned', 'collab-arch-role-current', 'collab-arch-role-retired', 'collab-arch-unknown',
+  ])
+  const eventsAfter = await service.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(eventsAfter.events, eventsBefore.events)
+  assert.equal(eventsAfter.latestSeq, eventsBefore.latestSeq)
+  assert.deepEqual([...eventsAfter.deletedTaskIds].sort(), ['collab-arch-ok-a', 'collab-arch-ok-b'])
+  // 同一预览凭据是一次性的：重复确认 → conflict，不会二次清理。
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 2, previewToken: fresh.previewToken }), error => error.rpcCode === 'conflict')
+
+  // 恢复：只放回完整快照，返回 restoredTaskIds，不重放事件、不消耗 seq。
+  const restored = await service.restoreArchiveTasks({ batchId: receipt.batchId })
+  assert.equal(restored.restored, 2)
+  assert.deepEqual([...restored.restoredTaskIds].sort(), ['collab-arch-ok-a', 'collab-arch-ok-b'])
+  assert.match(restored.deletedTaskIdsNote, /deletedTaskIds/)
+  const eventsRestored = await service.replayTaskEvents({ limit: 500 })
+  assert.equal(eventsRestored.deletedTaskIds, undefined)
+  assert.equal(eventsRestored.latestSeq, eventsBefore.latestSeq)
+  assert.deepEqual(eventsRestored.events, eventsBefore.events)
+  assert.equal((await service.store.list()).length, 8)
+  const again = await service.restoreArchiveTasks({ batchId: receipt.batchId })
+  assert.equal(again.restored, 0)
+  assert.equal(again.skipped[0].reason, 'not-found')
+  assert.equal((await service.store.list()).length, 8)
+
+  // 回收站列表只给脱敏字段。
+  const trash = await service.listTrash()
+  assert.equal(trash.total, 0)
+  assert.equal(JSON.stringify(trash).includes('archive cleanup sample'), false)
+  assert.equal(root.length > 0, true)
+})
+
+test('archive cleanup rechecks candidates at execution: same-count replacement, updatedAt drift, new candidates and protection changes all abort with conflict', async t => {
+  const { service, repo } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const a = await seedArchiveTask(service, repo, { id: 'collab-race-a' })
+  const b = await seedArchiveTask(service, repo, { id: 'collab-race-b', targetSessionId: 'session-worker-b' })
+
+  // 1) 同数量替换：预览 [a,b] 后 a 变 sending、新增 c，当前候选 [b,c] 仍为 2 条；
+  // 旧 token 必须拒绝，且 a/b/c 都不删（绝不清理从未在预览中的 c）。
+  const preview = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(preview.candidateCount, 2)
+  await service.store.update(a.id, { notificationStatus: 'sending' })
+  const c = await seedArchiveTask(service, repo, { id: 'collab-race-c', targetSessionId: 'session-worker-c' })
+  const replaced = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.deepEqual([...replaced.candidateIds].sort(), [b.id, c.id], 'sanity: current candidates are a same-count replacement')
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 2, previewToken: preview.previewToken }), error => error.rpcCode === 'conflict')
+  assert.deepEqual((await service.store.list()).map(row => row.id).sort(), [a.id, b.id, c.id])
+  assert.equal((await service.listTrash()).total, 0)
+
+  // 2) updatedAt 变化：预览后 a 的 updatedAt 变化 → conflict，a 与 b 都不删。
+  await service.store.update(a.id, { notificationStatus: 'consumed' })
+  const beforeDrift = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(beforeDrift.candidateCount, 3)
+  const originalUpdatedAt = (await service.store.list()).find(row => row.id === a.id).updatedAt
+  await service.store.update(a.id, { updatedAt: '2026-12-30T00:00:00.000Z' })
+  assert.notEqual((await service.store.list()).find(row => row.id === a.id).updatedAt, originalUpdatedAt)
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 3, previewToken: beforeDrift.previewToken }), error => error.rpcCode === 'conflict')
+  assert.equal((await service.store.list()).length, 3)
+  assert.equal((await service.listTrash()).total, 0)
+  await service.store.update(a.id, { updatedAt: originalUpdatedAt })
+
+  // 3) 预览后新增候选（数量变化）→ 旧 token 拒绝。
+  const beforeAdd = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(beforeAdd.candidateCount, 3)
+  const d = await seedArchiveTask(service, repo, { id: 'collab-race-d' })
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 3, previewToken: beforeAdd.previewToken }), error => error.rpcCode === 'conflict')
+  assert.equal((await service.store.list()).length, 4)
+
+  // 4) 预览后 pin 保护变化 → conflict，不删任何任务。
+  const beforePin = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(beforePin.candidateCount, 4)
+  const pinKey = JSON.stringify(['session-requester', b.targetSessionId])
+  await service.reviews.updateSettings({ pinnedCollaborations: [pinKey] })
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 4, previewToken: beforePin.previewToken }), error => error.rpcCode === 'conflict')
+  assert.equal((await service.store.list()).length, 4)
+  assert.equal((await service.listTrash()).total, 0)
+
+  // 5) 预览后 roleSession 保护变化 → conflict，不删任何任务。
+  let roles = []
+  service.roleSessions = { list: async () => roles }
+  const beforeRole = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.deepEqual([...beforeRole.candidateIds].sort(), [a.id, c.id, d.id])
+  roles = [{ roleId: 'develop', sessionId: c.targetSessionId, retiredSessions: [] }]
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 3, previewToken: beforeRole.previewToken }), error => error.rpcCode === 'conflict')
+  assert.equal((await service.store.list()).length, 4)
+
+  // 6) 正常确认仍成功：按最新预览快照清理（b 被 pin、c 被 role-session 保护）。
+  const finalPreview = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.deepEqual([...finalPreview.candidateIds].sort(), [a.id, d.id])
+  const receipt = await service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 2, previewToken: finalPreview.previewToken })
+  assert.equal(receipt.removed, 2)
+  assert.deepEqual([...receipt.removedTaskIds].sort(), [a.id, d.id])
+  assert.deepEqual((await service.store.list()).map(row => row.id).sort(), [b.id, c.id])
+})
+
+test('archive cleanup stops before deleting when the sanitized backup cannot be written', async t => {
+  const { service, repo, stateFile } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await seedArchiveTask(service, repo, { id: 'collab-backup-fail-a' })
+  const preview = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(preview.candidateCount, 1)
+  // 备份目录位置被一个普通文件占用 → 写盘失败。
+  await writeFile(path.join(path.dirname(stateFile), 'backups'), 'blocked', 'utf8')
+  const before = await service.replayTaskEvents({ limit: 500 })
+  await assert.rejects(() => service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 1, previewToken: preview.previewToken }))
+  assert.equal((await service.store.list()).length, 1)
+  assert.equal((await service.listTrash()).total, 0)
+  assert.deepEqual((await service.replayTaskEvents({ limit: 500 })).events, before.events)
+  assert.equal((await service.replayTaskEvents({ limit: 500 })).deletedTaskIds, undefined)
+})
+
+test('cleanup-stale protects pinned, jingwei and role-session targets and keeps taskEvents intact', async t => {
+  const { service, repo } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  service.roleSessions = {
+    list: async () => [{ roleId: 'develop', sessionId: 'session-role-current', retiredSessions: [{ sessionId: 'session-role-retired' }] }],
+  }
+  await service.reviews.updateSettings({ pinnedCollaborations: [JSON.stringify(['session-requester', 'session-pinned'])] })
+  const old = '2026-12-01T00:00:00.000Z'
+  const make = async (id, extra) => {
+    const row = await seedArchiveTask(service, repo, { id, status: 'failed', notificationStatus: 'none', ...extra })
+    await service.store.update(id, { updatedAt: old, completedAt: old, createdAt: old })
+    return row
+  }
+  await make('collab-stale-plain', {})
+  await make('collab-stale-pinned', { targetSessionId: 'session-pinned' })
+  await make('collab-stale-jingwei', { roleTag: 'jingwei:architect' })
+  await make('collab-stale-role', { targetSessionId: 'session-role-current' })
+  await make('collab-stale-retired', { targetSessionId: 'session-role-retired' })
+  const before = await service.replayTaskEvents({ limit: 500 })
+  const preview = await service.previewStaleFailures({ now: Date.parse('2026-12-30T12:00:00.000Z') })
+  assert.deepEqual(preview.candidates.map(row => row.id), ['collab-stale-plain'])
+  assert.equal(preview.skipped['protected:pinned'], 1)
+  assert.equal(preview.skipped['protected:jingwei'], 1)
+  assert.equal(preview.skipped['protected:role-session'], 2)
+  const denied = await service.cleanupStaleFailureCandidates(['collab-stale-plain', 'collab-stale-pinned', 'collab-stale-jingwei', 'collab-stale-role'], { now: Date.parse('2026-12-30T12:00:00.000Z') })
+  assert.deepEqual(denied.ids, ['collab-stale-plain'])
+  assert.equal(denied.retained, 3)
+  const remaining = (await service.store.list()).map(row => row.id)
+  assert.equal(remaining.includes('collab-stale-plain'), false)
+  assert.equal(remaining.includes('collab-stale-pinned'), true)
+  assert.equal(remaining.includes('collab-stale-jingwei'), true)
+  assert.equal(remaining.includes('collab-stale-role'), true)
+  assert.equal(remaining.includes('collab-stale-retired'), true)
+  // remove 不再删 taskEvents：清理后旧事件仍在、seq 连续。
+  const after = await service.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(after.events, before.events)
+  assert.equal(after.latestSeq, before.latestSeq)
+  assert.deepEqual(after.events.map(event => event.seq), Array.from({ length: after.events.length }, (_, index) => index + 1))
+  assert.deepEqual(after.deletedTaskIds, ['collab-stale-plain'])
+  const receipt = await service.cleanupStaleFailures({ now: Date.parse('2026-12-30T12:00:00.000Z') })
+  assert.equal(receipt.removed, 0)
+})
+
+test('cleanup-stale fail-closed: missing/unknown notification status and unresolved stop requests are kept; mid-run protection change aborts atomically', async t => {
+  const { service, repo } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const old = '2026-12-01T00:00:00.000Z'
+  const now = Date.parse('2026-12-30T12:00:00.000Z')
+  const make = async (id, extra = {}) => {
+    await seedArchiveTask(service, repo, { id, status: 'failed', notificationStatus: 'none', ...extra })
+    await service.store.update(id, { updatedAt: old, completedAt: old, createdAt: old })
+    return id
+  }
+  await make('collab-stale-ok')
+  await make('collab-stale-missing')
+  await service.store.update('collab-stale-missing', { notificationStatus: undefined })
+  await make('collab-stale-weird', { notificationStatus: 'weird' })
+  await make('collab-stale-stop', { stopRequestedAt: '2026-12-02T00:00:00.000Z' })
+  await make('collab-stale-pending', { notificationStatus: 'pending' })
+  await make('collab-stale-sending', { notificationStatus: 'sending' })
+
+  const preview = await service.previewStaleFailures({ now })
+  assert.deepEqual(preview.candidates.map(row => row.id), ['collab-stale-ok'])
+  assert.equal(preview.skipped['notification:missing'], 1)
+  assert.equal(preview.skipped['notification:weird'], 1)
+  assert.equal(preview.skipped['stop-pending'], 1)
+  assert.equal(preview.skipped['notification:pending'], 1)
+  assert.equal(preview.skipped['notification:sending'], 1)
+
+  // 即使把缺失通知状态 / 未终结停止请求的任务 id 传进确认，也不能删。
+  const denied = await service.cleanupStaleFailureCandidates(
+    ['collab-stale-missing', 'collab-stale-weird', 'collab-stale-stop', 'collab-stale-pending', 'collab-stale-sending'],
+    { now },
+  )
+  assert.equal(denied.removed, 0)
+  assert.deepEqual(denied.ids, [])
+  assert.equal((await service.store.list()).length, 6)
+
+  // 执行期保护变化：生成候选快照时保护为空，store 串行域内重新读取时新增 pin → 原子拒绝，不删任何任务。
+  const pinKey = JSON.stringify(['session-requester', 'session-worker'])
+  const original = service.reviews.getSettings.bind(service.reviews)
+  let reads = 0
+  service.reviews.getSettings = async () => {
+    reads += 1
+    const state = await original()
+    if (reads >= 2) return { ...state, settings: { ...state.settings, pinnedCollaborations: [pinKey] } }
+    return state
+  }
+  try {
+    const blocked = await service.cleanupStaleFailures({ now })
+    assert.equal(blocked.removed, 0)
+    assert.deepEqual(blocked.ids, [])
+    assert.equal(reads >= 2, true)
+  } finally {
+    service.reviews.getSettings = original
+  }
+  assert.equal((await service.store.list()).some(row => row.id === 'collab-stale-ok'), true)
+
+  // 保护恢复后正常清理仍成功。
+  const receipt = await service.cleanupStaleFailures({ now })
+  assert.equal(receipt.removed, 1)
+  assert.deepEqual(receipt.ids, ['collab-stale-ok'])
+  assert.equal((await service.store.list()).length, 5)
+})
+
+test('startup trash GC runs once lazily via unref timer and purge-expired only removes expired batches', async t => {
+  const { service, repo, stateFile } = await setup(t)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await seedArchiveTask(service, repo, { id: 'collab-gc-rt-a' })
+  const preview = await service.previewArchiveCleanup({ scope: { kind: 'all' } })
+  assert.equal(preview.candidateCount, 1)
+  const receipt = await service.cleanupArchiveTasks({ scope: { kind: 'all' }, expectedCount: 1, previewToken: preview.previewToken })
+  assert.equal((await service.listTrash()).total, 1)
+  await assert.rejects(() => service.purgeExpiredTrash({ confirm: false, expectedCount: 1 }), error => error.rpcCode === 'invalid-input')
+  await assert.rejects(() => service.purgeExpiredTrash({ confirm: true, expectedCount: 1 }), error => error.rpcCode === 'conflict')
+  const zero = await service.purgeExpiredTrash({ confirm: true, expectedCount: 0 })
+  assert.equal(zero.purged, 0)
+  assert.equal((await service.listTrash()).total, 1)
+  // 把批次改成已过期，模拟重启后的启动惰性 GC。
+  const trashFile = service.store.trashFilePath
+  const trash = JSON.parse(await readFile(trashFile, 'utf8'))
+  trash.batches[0].retainedUntil = '2026-01-01T00:00:00.000Z'
+  await writeFile(trashFile, JSON.stringify(trash), 'utf8')
+  const restarted = createCollaborationService({ get() { return undefined }, logger: { warn() {} } }, { stateFile })
+  t.after(() => restarted.dispose())
+  await restarted.initialize()
+  let pruned = false
+  for (let attempt = 0; attempt < 50 && !pruned; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    pruned = JSON.parse(await readFile(trashFile, 'utf8')).batches.length === 0
+  }
+  assert.equal(pruned, true, 'startup GC removes the expired batch')
+  assert.equal(receipt.batchId.length > 0, true)
 })

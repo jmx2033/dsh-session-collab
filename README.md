@@ -10,8 +10,8 @@
 
 ## 当前发布
 
-- 当前：**v1.8.1**（统一会话运行时 A+C、角色覆盖、4 分组设置页与显眼设置入口、Peer Chat role-session 兼容补丁）；基线 v1.8.0（Peer Chat 同级对话消息 MVP + 实时工作流示意图 + B1 事件归属加固）。
-- 验证：带宿主 env `npm test` 533/533（0 fail / 0 skip）；隔离 UI 验收 202/202；host-rpc 验收通过（见「本地验证」）。
+- 当前：**v1.8.2**（历史档案清理：预览 token/脱敏备份/回收站撤销/恢复幂等/全局 seq 保留、cleanup-stale 原子白名单、`deletedTaskIds`）；基线 v1.8.1（统一会话运行时 A+C、角色覆盖、4 分组设置页与显眼设置入口、Peer Chat role-session 兼容补丁）。
+- 验证：带宿主 env `npm test` 555/555（0 fail / 0 skip）；隔离 UI 验收 222/222；host-rpc 验收通过（见「本地验证」）。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 
 ## Peer Chat 与工作流图（1.8.0）
@@ -78,7 +78,21 @@ DSH 设置页中的「同砚」可持久调节：审查供应商、模型、路�
 
 候选需同时满足：来源账本连续、插件创建来源可证、目标依据官方 summary 为未运行状态（`running=false` 且 `agentAvailable` 为明确布尔，冷/未驻留会话也作为候选；最终由官方 `archiveSession` 的 activity waterfall 拒绝 jobs/subagents/schedules 等活动）、未归档且未固定、相关任务为同砚审查且只有来源/审查者两个参与者、已完成任务结果通知已 `consumed` 且有可信终态时间（取消任务需为无通知待核实）。人类来源除 `user` 外还包含 `user-approval`、`user-question-reply`、`retry`。临时审查默认完成后按统一的 `temporaryArchiveMinutes` 等待（不再因复用额外等 24 小时）；设置可调，0 表示立即候选但仍要通过全部守卫。真正归档只调用官方 `workspace.archiveSession({sessionId})`，不传 `stopActivity`，由宿主活动检查拒绝 jobs/subagents/schedules 等活动；归档后复核，若期间出现新任务或真人信号会尝试按官方方法恢复并记录错误。宿主没有跨全部活动提供者的统一原子 CAS，本插件只保证自身同目标 lease 与可核实回执，不宣称全局原子。恢复只针对已归档且来源可证的同砚审查会话；历史保留策略不删除任务、报告或上下文。
 
-历史清理前瞻（1.8.2）：计划支持清理全部历史档案，必须具备 dry-run、自动备份、回收站与撤销，且不清理进行中任务与未消费回执；当前版本不提供全量清理。
+## 历史档案清理（1.8.2）
+
+历史档案页里的「清理历史档案」与「清理旧异常记录」（`task/cleanup-stale`）是两个独立入口：后者只清理超过 24 小时、无待处理回执的 `failed`/`delivery-unknown` 记录；前者清理已经结束的历史任务行。两者都不删除会话上下文、报告文件或任务事件日志。
+
+- **清理范围（服务端校验）**：`{kind:'all'}` 全部历史；`{kind:'older-than',days:N}` 早于 N 天（以服务端时钟与任务最近更新时间/完成/取消/创建时间判断）；`{kind:'statuses',statuses:[...]}` 按状态列表（`completed`/`cancelled`/`stopped`/`failed`/`delivery-unknown`，其中 `delivery-unknown` 永不进入档案清理候选，仍只走 `cleanup-stale` 的 24 小时判据）。UI 与 RPC 使用同一份范围对象。
+- **候选白名单（fail closed）**：状态为 `completed`/`cancelled`/`stopped`/`failed` 且 `notificationStatus === 'consumed'`（仅 `completed`/`cancelled`/`stopped` 允许 `'none'`）。缺失或未知的通知状态一律跳过；`queued`/`dispatching`/`dispatched`/`delivery-unknown` 与 `stopRequestedAt` 未终结的任务永不候选。晚到结果或通知消费竞态由执行时的原子重检（`updatedAt`/`status`/`notificationStatus`/`stopRequestedAt`）拦截。
+- **默认保护（不可放开）**：`pinnedCollaborations` 命中的 `relationshipKey`（`[requesterId, targetSessionId || task.id]`）、`roleTag` 以 `jingwei:` 开头的经纬链接任务、以及所有由 `roleSessions.ensure` 创建的角色会话目标（当前 `sessionId` + `retiredSessions`，不只看 `roleTag`）。预览与执行共用同一份 settings/roleSessions 快照复核；`cleanup-stale` 也按同一判据保护固定协作、经纬链接与角色会话目标。
+- **预览与确认**：`task/archive-cleanup` 传 `{dryRun:true, scope}` 返回 `candidateCount`/`candidateIds`/`previewIds`（前 10 个短 ID）/`statusDistribution`/`dateDistribution`/`retainedActiveCount`/`protectedCount`/`skipped`/`expectedCount`，以及服务端保存的一次性限时 `previewToken`、`candidates`（每条 `id`/`expectedUpdatedAt`/`expectedStatus`/`expectedNotificationStatus`/`expectedStopRequestedAt`）和 `protection`（`pins`/`roleSessionIds`）。确认必须回传 `{confirm:true, previewToken, expectedCount, scope}`；服务端按该 token 保存的预览快照执行，在 store 同一串行域内重算候选集合并逐条重检 expected 字段与保护快照，候选集合/数量/字段/保护项任一变化都返回 `conflict` 并要求重新预览（同数量替换同样拒绝，绝不清理未在预览中的任务）。token 一次性、10 分钟过期；未知字段或非法范围返回 `invalid-input`。
+- **原子顺序**：在 `TaskStore` 的同一 `#exclusive` 串行域、单个提交内完成：按预览快照重检 → 仅从 `tasks.json` 移除实际通过的 tasks 行 → 以实际删除集合写 `trash.json`。脱敏审计备份先写盘（失败即中止、不删任务）；`trash.json` 写失败 tasks 未改；`tasks.json` 写失败回滚 `trash.json` 并撤回备份。任一步失败不删任务、不消耗 seq。
+- **事件与序号不变量**：清理只删 tasks 行，绝不 filter/重排/追加 `taskEvents`，不消耗或修改 `eventSequence`；`remove()`（`cleanup-stale`）同步遵守。`taskEvents.replay` 保持 `version`/`events`/`after`/`nextCursor`/`latestSeq`/`hasMore` 不变，并新增可选顶层 `deletedTaskIds`：本次返回事件窗口中涉及、当前 tasks 表已不存在的 taskId 集合（按窗口计算，不引入 generation/epoch，不改旧事件 data）；语义写入 `describeSessionApi().taskEvents.deletedTaskIdsSemantics`。
+- **回收站与恢复**：`trash.json`（与 `tasks.json` 同目录）是唯一恢复源，`{version:1,batches:[{batchId,taskIds,scope,backupPath,deletedAt,retainedUntil,items:[{taskId,expectedUpdatedAt,expectedStatus,expectedNotificationStatus,expectedStopRequestedAt,snapshot}]}]}`，保留 7 天；单批 ≤1000 条、整文件 ≤32 MiB；格式或上限校验失败 fail closed；写入用 tmp+wx+rename 与 0600（Windows 下 chmod 尽力而为）。`backups/cleanup-<ts>.ndjson` 每行只含脱敏字段（`id/status/sequence/createdAt/updatedAt/completedAt/cancelledAt/requesterId/targetSessionId/relationshipKey/isPinned/roleTag/origin/collabRoleId/notificationStatus/deletedAt/batchId`），不含任务正文、验收标准、结果、检查输出、凭据或提示，仅用于审计，不是恢复源。回收站 UI 只显示脱敏字段。
+- **恢复**：`task/archive-restore` 传 `{batchId}` 或 `{taskId}`（二选一）。只把完整 task 快照放回 tasks，不重放事件、不消耗 seq、不改写 `eventSequence`；写回前同一提交内原子校验 id 不存在冲突、`sequence` 唯一且为不超过当前 `state.sequence` 的安全正整数（越界或缺失拒绝）、`requestFingerprint` 必须存在且自洽（缺失或篡改拒绝）、同 `requesterId + requestId` 没有别的任务；`validateTrash` 同步要求 `snapshot.sequence` 为安全正整数，损坏的回收站 fail closed。冲突条目保留 tombstone 并计入 `conflicts`，其余继续；同 id 内容一致视为已恢复 → `skipped`，重复恢复幂等。回执返回 `restored`/`restoredTaskIds`/`skipped`/`conflicts`，恢复成功的任务不再出现在 `deletedTaskIds` 中。
+- **启动对账（N1）**：`TaskStore.init()` 加载 `tasks.json`/`trash.json` 后、设置 loaded 前遍历 tombstone；taskId 仍在 tasks 中的是假 tombstone（trash 已写而 tasks 未写），按实际删除集合原子重写 `trash.json`；对账写盘失败 fail closed（抛错、不设 loaded，不继续清理/恢复），不追加/重排/消耗 seq。
+- **GC**：启动后一次性 unref 惰性扫描 + trash 变更时惰性清理 `retainedUntil` 已过的批次；无常驻定时器。「清空回收站」写死为只清过期条目：`{action:'purge-expired', dryRun:true}` 预览，`{action:'purge-expired', confirm:true, expectedCount}` 执行（数量不一致返回 `conflict`），不做全清；UI 第一次点击只进入确认态并显示确认提示，第二次点击才发请求。`{action:'trash-list'}` 读取脱敏回收站清单。
+- **UI**：历史档案页提供独立的「清理历史档案」入口 → 范围面板（全部历史 / 早于 N 天 / 按状态列表）→ 预览（确切数量、状态分布、日期分布 `dateDistribution`、受保护/跳过原因）→ 确切数量确认按钮（回传 `previewToken`；`conflict` 后清除预览要求重新预览）→ 结果（已清理/保留/备份路径/撤销本次清理）→ 回收站清单（脱敏字段 + 逐条恢复 + 仅清空已过期，清空需二次确认）。受保护范围在 UI 明示，不提供放开勾选；390px 布局与三主题可用，focus-visible 沿用全局样式。
 
 ## 模型可用的工具
 
@@ -103,4 +117,6 @@ npm pack --dry-run --json
 
 本轮实测（1.8.1）：带宿主 env `npm test` 533/533（0 失败/0 跳过；含统一会话运行时迁移/只读降级、sessionRuntime 固化/回填、RoleManager 收敛、4 分组设置页与旧字段只读、Peer Chat role-session 排除等回归），默认 env `write-safety.test.mjs` 26 skip/0 fail（显式环境 skip 并写明原因）；`node test/ui-acceptance.mjs` 202/202 通过（0 失败；DSH 0.3.0-rc.5 实际前端资产与 React 19.3.1 动态分块，0 未捕获异常；覆盖 4 分组、摘要卡跳转、折叠组无效控件自动展开/聚焦、顶部状态条/显眼设置入口、角色管理草稿保存、390px 三主题与 focus-visible）；0.3 参考宿主 RPC 合同通过（含 `settings/get`/`settings/update` 的 sessionDefaults/roleOverrides 往返、旧权限字段与非法补丁拒绝、运行时解析）。Host HTTP 合同使用真实安装 Cordis、Connection 和工具事件，但部分 controller/workspace 为隔离夹具，不等同于生产宿主。隔离 UI 使用样本 RPC，不连接用户认证标签页、不读取聊天或凭据；真实宿主旧档迁移 smoke 由人工记录。
 
-当前版本 `v1.8.1` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收与语法检查并已提交发布。真实宿主 smoke（旧 reviews.json 自动迁移、旧字段停用、A+C 角色覆盖生效、任务 accessMode/writeScopes 不被会话运行时放宽、无启动卡顿、设置页 390px/三主题/旧字段只读、临时 QA bundle 不留在真实 profile）需人工执行并记录。1.8.2 的全量历史档案清理（dry-run、自动备份、回收站、撤销）为下一版目标。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。
+1.8.2 实测（本仓库 HEAD 12e92c6 + 未提交改动）：带宿主 env `npm test` 555/555（0 失败/0 跳过）；隔离 UI 验收 222/222（React 19.3.1，含历史档案清理入口分离、预览/确认/结果/撤销/回收站、日期分布与清空回收站二次确认、390px 与三主题）；0.3.0-rc.5 参考宿主 RPC 合同通过（含新端点 403 矩阵与参数边界）；`node --check archive-cleanup.js store.js runtime.js rpc.js client.js session-api.js index.js` 通过。真实宿主隔离 smoke（隔离 DSH_HOME/临时 profile）由主会话/人工执行，本任务未执行。
+
+当前版本 `v1.8.2` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收与语法检查并已提交发布。真实宿主隔离 smoke（清理→备份路径→撤销→重启对账/GC→经纬 replay `deletedTaskIds`→seq 连续；以及 1.8.1 的旧档迁移/设置页）需人工执行并记录。1.8.3 的增量快照/资源优化与工作流图视觉升级为下一版目标。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。

@@ -260,7 +260,7 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {
@@ -1142,6 +1142,162 @@ test('task/cleanup-stale removes only stale unresolved tasks after confirmation'
   assert.ok(remaining.includes('collab-old-sent'))
   assert.ok(remaining.includes('collab-old-completed'))
   assert.equal(remaining.includes('collab-old-failed'), false)
+})
+
+test('task/archive-cleanup and task/archive-restore: field whitelist, protections, expectedCount, sanitized trash and receipts', async t => {
+  const { call, service, reviews, root } = await setup(t)
+  service.reviews = reviews
+  service.roleSessions = {
+    list: async () => [{ roleId: 'develop', sessionId: 'session-role-current', retiredSessions: [{ sessionId: 'session-role-retired' }] }],
+  }
+  await reviews.updateSettings({ pinnedCollaborations: [JSON.stringify([source, 'session-pinned'])] })
+  const old = '2026-10-01T00:00:00.000Z'
+  const base = { requesterId: source, targetSessionId: target, repoPath: root, task: 'archive rpc sample', acceptance: 'ok' }
+  const seed = async (id, extra = {}) => {
+    const { status = 'completed', notificationStatus = 'consumed', ...rest } = extra
+    await service.store.create({ ...base, id, requestId: `req-${id}`, ...rest })
+    await service.store.update(id, {
+      status, notificationStatus, updatedAt: old, createdAt: old,
+      result: { summary: 'SECRET-RESULT', checks: [{ name: 'check', status: 'passed', command: 'SECRET-CMD', output: 'SECRET-OUTPUT' }] },
+      events: [{ id: 'evt-archive', at: old, type: 'review', title: 'SECRET-EVENT', text: 'SECRET-EVENT' }],
+    })
+  }
+  await seed('collab-rpc-ok-a')
+  await seed('collab-rpc-ok-b', { status: 'failed' })
+  await seed('collab-rpc-active', { status: 'queued', notificationStatus: 'none' })
+  await seed('collab-rpc-pinned', { targetSessionId: 'session-pinned' })
+  await seed('collab-rpc-jingwei', { roleTag: 'jingwei:planner' })
+  await seed('collab-rpc-role-current', { targetSessionId: 'session-role-current' })
+  await seed('collab-rpc-role-retired', { targetSessionId: 'session-role-retired' })
+  const before = await service.replayTaskEvents({ limit: 500 })
+  assert.equal(before.deletedTaskIds, undefined)
+
+  for (const body of [
+    {}, { dryRun: true }, { dryRun: true, scope: { kind: 'all' }, extra: 1 }, { dryRun: true, confirm: true, scope: { kind: 'all' } },
+    { dryRun: true, expectedCount: 2, scope: { kind: 'all' } }, { confirm: true, scope: { kind: 'all' } }, { confirm: true, expectedCount: 2 },
+    { confirm: true, expectedCount: '2', scope: { kind: 'all' } }, { confirm: true, expectedCount: 2, dryRun: false, scope: { kind: 'all' } },
+    { confirm: true, expectedCount: 2, scope: { kind: 'all' }, previewToken: 123 }, { confirm: true, expectedCount: 2, scope: { kind: 'all' }, previewToken: '' },
+    { dryRun: true, scope: { kind: 'all' }, previewToken: 'x' }, { action: 'trash-list', previewToken: 'x' },
+    { action: 'purge-expired', confirm: true, expectedCount: 1, previewToken: 'x' },
+    { dryRun: true, scope: { kind: 'statuses', statuses: ['queued'] } }, { dryRun: true, scope: { kind: 'statuses', statuses: [] } },
+    { dryRun: true, scope: { kind: 'older-than', days: 0 } }, { dryRun: true, scope: { kind: 'older-than', days: 30, extra: 1 } },
+    { dryRun: true, scope: { kind: 'all', extra: true } }, { dryRun: true, scope: 'all' }, { action: 'trash-list', scope: { kind: 'all' } },
+    { action: 'purge-expired' }, { action: 'purge-expired', confirm: true }, { action: 'purge-expired', confirm: true, expectedCount: 1, scope: { kind: 'all' } },
+    { action: 'unknown' }, { action: 'trash-list', extra: 1 },
+  ]) {
+    const denied = await call('task/archive-cleanup', body)
+    assert.equal(denied.ok, false, JSON.stringify(body))
+    assert.equal(denied.error.code, 'invalid-input', JSON.stringify(body))
+  }
+  for (const body of [{}, { batchId: 'x', taskId: 'y' }, { batchId: '' }, { batchId: 'x', extra: 1 }, { taskId: 123 }]) {
+    const denied = await call('task/archive-restore', body)
+    assert.equal(denied.ok, false, JSON.stringify(body))
+    assert.equal(denied.error.code, 'invalid-input', JSON.stringify(body))
+  }
+  assert.equal((await service.store.list()).length, 7)
+
+  const preview = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } })
+  assert.equal(preview.ok, true)
+  assert.equal(preview.value.dryRun, true)
+  assert.deepEqual([...preview.value.candidateIds].sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  assert.equal(preview.value.expectedCount, 2)
+  assert.equal(preview.value.candidateCount, 2)
+  assert.equal(preview.value.previewIds.length, 2)
+  assert.equal(typeof preview.value.previewToken, 'string')
+  assert.ok(preview.value.previewToken.length > 0)
+  assert.deepEqual(preview.value.candidates.map(row => row.id).sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  assert.equal(preview.value.protectedCount, 4)
+  assert.deepEqual(preview.value.statusDistribution, { completed: 1, failed: 1 })
+  assert.equal(preview.value.skipped.pinned, 1)
+  assert.equal(preview.value.skipped.jingwei, 1)
+  assert.equal(preview.value.skipped['role-session'], 2)
+  assert.equal(preview.value.skipped.active, 1)
+  assert.equal(typeof preview.value.retainedActiveCount, 'number')
+  const older = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'older-than', days: 30 } })
+  assert.deepEqual([...older.value.candidateIds].sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  const failedOnly = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'statuses', statuses: ['failed'] } })
+  assert.deepEqual(failedOnly.value.candidateIds, ['collab-rpc-ok-b'])
+  const tooNew = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'older-than', days: 3650 } })
+  assert.equal(tooNew.value.candidateCount, 0)
+  assert.equal(tooNew.value.skipped['too-recent'], 2)
+
+  const mismatch = await call('task/archive-cleanup', { confirm: true, expectedCount: 3, scope: { kind: 'all' }, previewToken: preview.value.previewToken })
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.error.code, 'conflict')
+  assert.equal((await service.store.list()).length, 7)
+  const missingToken = await call('task/archive-cleanup', { confirm: true, expectedCount: 2, scope: { kind: 'all' } })
+  assert.equal(missingToken.ok, false)
+  assert.equal(missingToken.error.code, 'invalid-input')
+  assert.equal((await service.store.list()).length, 7)
+
+  const receiptPreview = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } })
+  assert.equal(receiptPreview.ok, true)
+  const receipt = await call('task/archive-cleanup', { confirm: true, expectedCount: 2, scope: { kind: 'all' }, previewToken: receiptPreview.value.previewToken })
+  assert.equal(receipt.ok, true)
+  assert.match(receipt.value.batchId, /^cleanup-/)
+  assert.equal(receipt.value.removed, 2)
+  assert.equal(receipt.value.retained, 5)
+  assert.equal(typeof receipt.value.backupPath, 'string')
+  assert.ok(Date.parse(receipt.value.retainedUntil) > Date.now() + 6 * 24 * 60 * 60 * 1000)
+  assert.deepEqual([...receipt.value.removedTaskIds].sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  const backup = await readFile(receipt.value.backupPath, 'utf8')
+  assert.equal(backup.trim().split('\n').length, 2)
+  for (const token of ['SECRET-RESULT', 'SECRET-CMD', 'SECRET-OUTPUT', 'SECRET-EVENT', 'archive rpc sample']) assert.equal(backup.includes(token), false, token)
+  const remaining = (await service.store.list()).map(row => row.id).sort()
+  assert.deepEqual(remaining, [
+    'collab-rpc-active', 'collab-rpc-jingwei', 'collab-rpc-pinned', 'collab-rpc-role-current', 'collab-rpc-role-retired',
+  ])
+  const after = await service.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(after.events, before.events)
+  assert.equal(after.latestSeq, before.latestSeq)
+  assert.deepEqual([...after.deletedTaskIds].sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  assert.deepEqual(after.events.map(event => event.seq), Array.from({ length: after.events.length }, (_, index) => index + 1))
+  // 同一预览凭据是一次性的：重复确认 → conflict。
+  const again = await call('task/archive-cleanup', { confirm: true, expectedCount: 2, scope: { kind: 'all' }, previewToken: receiptPreview.value.previewToken })
+  assert.equal(again.ok, false)
+  assert.equal(again.error.code, 'conflict')
+
+  const trashList = await call('task/archive-cleanup', { action: 'trash-list' })
+  assert.equal(trashList.ok, true)
+  assert.equal(trashList.value.total, 2)
+  assert.equal(trashList.value.expiredCount, 0)
+  assert.equal(trashList.value.batches[0].batchId, receipt.value.batchId)
+  assert.equal(trashList.value.batches[0].items.length, 2)
+  assert.equal(JSON.stringify(trashList.value).includes('SECRET'), false)
+  for (const item of trashList.value.batches[0].items) {
+    assert.equal(Object.hasOwn(item, 'snapshot'), false)
+    assert.equal(Object.hasOwn(item, 'result'), false)
+    assert.equal(Object.hasOwn(item, 'task'), false)
+    assert.equal(Object.hasOwn(item, 'events'), false)
+    assert.equal(typeof item.taskId, 'string')
+    assert.equal(typeof item.status, 'string')
+  }
+  const purgePreview = await call('task/archive-cleanup', { action: 'purge-expired', dryRun: true })
+  assert.equal(purgePreview.ok, true)
+  assert.deepEqual(purgePreview.value, { dryRun: true, expiredCount: 0, expiredTaskIds: [], total: 2 })
+  const purgeMismatch = await call('task/archive-cleanup', { action: 'purge-expired', confirm: true, expectedCount: 1 })
+  assert.equal(purgeMismatch.ok, false)
+  assert.equal(purgeMismatch.error.code, 'conflict')
+  const purgeNone = await call('task/archive-cleanup', { action: 'purge-expired', confirm: true, expectedCount: 0 })
+  assert.equal(purgeNone.ok, true)
+  assert.equal(purgeNone.value.purged, 0)
+  assert.equal(purgeNone.value.retained, 2)
+
+  const restored = await call('task/archive-restore', { batchId: receipt.value.batchId })
+  assert.equal(restored.ok, true)
+  assert.equal(restored.value.restored, 2)
+  assert.deepEqual([...restored.value.restoredTaskIds].sort(), ['collab-rpc-ok-a', 'collab-rpc-ok-b'])
+  assert.deepEqual(restored.value.skipped, [])
+  assert.deepEqual(restored.value.conflicts, [])
+  assert.equal((await service.store.list()).length, 7)
+  const restoredAgain = await call('task/archive-restore', { taskId: 'collab-rpc-ok-a' })
+  assert.equal(restoredAgain.ok, true)
+  assert.equal(restoredAgain.value.restored, 0)
+  assert.equal(restoredAgain.value.skipped[0].reason, 'not-found')
+  const replayAfterRestore = await service.replayTaskEvents({ limit: 500 })
+  assert.equal(replayAfterRestore.deletedTaskIds, undefined)
+  assert.equal(replayAfterRestore.latestSeq, before.latestSeq)
+  assert.equal((await call('task/archive-cleanup', { action: 'trash-list' })).value.total, 0)
 })
 
 test('aborted requests fail after readiness and before review side effects', async t => {

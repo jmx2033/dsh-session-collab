@@ -85,7 +85,7 @@ try {
   const catalogBadInput = await post('/api/session-collab/session/catalog', envelope('session-collab/session/catalog', { unexpected: true }))
   assert.equal((await catalogBadInput.json()).result.error.code, 'invalid-input')
 
-  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'relationship/action']
+  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'relationship/action']
   for (const endpoint of endpoints) {
     const visitorResponse = await post(`/api/session-collab/${endpoint}`, envelope(`session-collab/${endpoint}`, null), visitor)
     assert.equal(visitorResponse.status, 403, `visitor must not reach ${endpoint}`)
@@ -234,6 +234,56 @@ try {
   assert.equal(foreignUnpin.ok, true)
   assert.equal(foreignUnpin.value.pinned, false)
   assert.deepEqual((await readSettings()).pinnedCollaborations, [])
+
+  // 1.8.2 archive cleanup: new endpoints are registered, parameter-validated and never leak task payloads.
+  const archivePreviewResponse = await post('/api/session-collab/task/archive-cleanup', envelope('session-collab/task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } }, 'archive-preview'))
+  assert.equal(archivePreviewResponse.status, 200)
+  const archivePreview = await archivePreviewResponse.json()
+  assert.equal(archivePreview.rpcId, 'archive-preview')
+  assert.equal(archivePreview.result.ok, true, JSON.stringify(archivePreview.result))
+  assert.equal(archivePreview.result.value.dryRun, true)
+  assert.equal(archivePreview.result.value.candidateCount, 2)
+  assert.equal(archivePreview.result.value.expectedCount, 2)
+  assert.equal(typeof archivePreview.result.value.previewToken, 'string')
+  assert.ok(archivePreview.result.value.previewToken.length > 0)
+  assert.equal(typeof archivePreview.result.value.protectedCount, 'number')
+  const archiveMismatchResponse = await post('/api/session-collab/task/archive-cleanup', envelope('session-collab/task/archive-cleanup', { confirm: true, expectedCount: 1, scope: { kind: 'all' }, previewToken: archivePreview.result.value.previewToken }, 'archive-mismatch'))
+  const archiveMismatch = await archiveMismatchResponse.json()
+  assert.equal(archiveMismatch.result.ok, false)
+  assert.equal(archiveMismatch.result.error.code, 'conflict')
+  assert.equal((await service.store.list()).length, 2)
+  for (const [endpoint, payload] of [
+    ['task/archive-cleanup', {}],
+    ['task/archive-cleanup', { dryRun: true, scope: { kind: 'statuses', statuses: ['queued'] } }],
+    ['task/archive-cleanup', { dryRun: true, scope: { kind: 'all' }, extra: 1 }],
+    ['task/archive-cleanup', { confirm: true, scope: { kind: 'all' } }],
+    ['task/archive-cleanup', { action: 'purge-expired' }],
+    ['task/archive-cleanup', { action: 'trash-list', scope: { kind: 'all' } }],
+    ['task/archive-restore', {}],
+    ['task/archive-restore', { batchId: 'x', taskId: 'y' }],
+    ['task/archive-restore', { taskId: 'collab-missing', extra: 1 }],
+  ]) {
+    const response = await post(`/api/session-collab/${endpoint}`, envelope(`session-collab/${endpoint}`, payload, `invalid-${endpoint}`))
+    assert.equal(response.status, 200)
+    const packet = await response.json()
+    assert.equal(packet.result.ok, false, `${endpoint} ${JSON.stringify(payload)}`)
+    assert.equal(packet.result.error.code, 'invalid-input', `${endpoint} ${JSON.stringify(payload)}`)
+  }
+  const trashResponse = await post('/api/session-collab/task/archive-cleanup', envelope('session-collab/task/archive-cleanup', { action: 'trash-list' }, 'trash-list'))
+  assert.equal(trashResponse.status, 200)
+  const trashPacket = await trashResponse.json()
+  assert.equal(trashPacket.rpcId, 'trash-list')
+  assert.equal(trashPacket.result.ok, true)
+  assert.equal(trashPacket.result.value.total, 0)
+  assert.deepEqual(trashPacket.result.value.batches, [])
+  const restoreMissing = await post('/api/session-collab/task/archive-restore', envelope('session-collab/task/archive-restore', { taskId: 'collab-missing' }, 'restore-missing'))
+  assert.equal(restoreMissing.status, 200)
+  const restorePacket = await restoreMissing.json()
+  assert.equal(restorePacket.result.ok, true)
+  assert.equal(restorePacket.result.value.restored, 0)
+  assert.equal(restorePacket.result.value.skipped[0].reason, 'not-found')
+  assert.ok(Array.isArray(restorePacket.result.value.restoredTaskIds))
+  assert.ok(Array.isArray(restorePacket.result.value.conflicts))
 
   await fiber.dispose()
   fiber = undefined
