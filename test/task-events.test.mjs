@@ -350,3 +350,60 @@ test('public adapter contract documents replay deletedTaskIds window semantics',
   for (const token of ['deletedTaskIds', 'window', 'restoredTaskIds', 'skipped']) assert.ok(described.deletedTaskIdsSemantics.includes(token), token)
   assert.ok(described.cursorSemantics.includes('nextCursor'))
 })
+
+// 1.8.3：增量修订号绝不进入 taskEvents / eventSequence，也不改写 replayTaskEvents 的对外形状。
+test('1.8.3 pure field updates advance mutationRevision without appending task events', async (t) => {
+  const { store, file } = await storeAt(t)
+  const { task: created } = await store.create(task())
+  const before = await store.replayTaskEvents({ after: 0, limit: 500 })
+  const seqBefore = await store.latestTaskEventSeq()
+  const snapshotBefore = await store.snapshotRead()
+  assert.equal(snapshotBefore.tasks[0].lastEventSeq, seqBefore)
+
+  for (const patch of [
+    { review: { preset: 'dsh-stack', workspace: 'D:\\repo' } },
+    { readOnlyReferenceRoots: ['D:\\repo'] },
+    { repositoryKey: 'repo-key' },
+    { autoRecoverable: true },
+    { notificationStatus: 'pending' },
+    { notificationStatus: 'sent' },
+  ]) {
+    await store.update(created.id, patch)
+  }
+  const after = await store.replayTaskEvents({ after: 0, limit: 500 })
+  assert.deepEqual(after, before)
+  assert.equal(await store.latestTaskEventSeq(), seqBefore)
+  const snapshotAfter = await store.snapshotRead()
+  assert.equal(snapshotAfter.mutationRevision, snapshotBefore.mutationRevision + 6)
+  assert.equal(snapshotAfter.latestSeq, seqBefore)
+  assert.equal(snapshotAfter.tasks[0].lastEventSeq, seqBefore)
+  assert.equal(snapshotAfter.tasks[0].lastMutationRevision, snapshotAfter.mutationRevision)
+
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(persisted.eventSequence, seqBefore)
+  assert.deepEqual(persisted.taskEvents, before.events)
+  assert.equal(persisted.mutationRevision, snapshotAfter.mutationRevision)
+  assert.equal(persisted.tasks[0].lastMutationRevision, snapshotAfter.mutationRevision)
+  assert.equal(Object.hasOwn(persisted.tasks[0], 'lastEventSeq'), false)
+})
+
+test('1.8.3 task event log stays strictly monotonic and replay keeps its public shape across generation resets', async (t) => {
+  const { store } = await storeAt(t)
+  const first = (await store.create(task({ requestId: 'mono-a' }))).task
+  const second = (await store.create(task({ requestId: 'mono-b' }))).task
+  await store.update(first.id, { status: 'dispatched' })
+  const genBefore = (await store.snapshotRead()).snapshotGeneration
+  await store.remove(second.id)
+  const genAfter = (await store.snapshotRead()).snapshotGeneration
+  assert.equal(genAfter, genBefore + 1, 'remove resets snapshot generation')
+  const replay = await store.replayTaskEvents({ after: 0, limit: 500 })
+  assert.deepEqual(Object.keys(replay).sort(), ['after', 'deletedTaskIds', 'events', 'hasMore', 'latestSeq', 'nextCursor', 'version'].sort())
+  assert.deepEqual(replay.deletedTaskIds, [second.id])
+  assert.equal(replay.version, 1)
+  assert.deepEqual(replay.events.map(event => event.seq), Array.from({ length: replay.events.length }, (_, index) => index + 1))
+  assert.equal(replay.latestSeq, replay.events.at(-1).seq)
+  assert.equal(replay.events.some(event => event.type.includes('revision') || event.type.includes('generation')), false)
+  const next = await store.replayTaskEvents({ after: replay.latestSeq, limit: 500 })
+  assert.deepEqual(next.events, [])
+  assert.equal(next.latestSeq, replay.latestSeq)
+})

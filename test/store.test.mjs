@@ -847,3 +847,242 @@ test('restore fails closed on missing/out-of-range sequence and missing fingerpr
   assert.deepEqual((await store3.list()).map(row => row.id), [created.id])
   assert.deepEqual(JSON.parse(await readFile(trashPath, 'utf8')).batches.flatMap(batch => batch.taskIds), ['collab-tamper-a'])
 })
+
+// 1.8.3 增量快照游标：mutationRevision / snapshotGeneration / baseSeq / lastMutationRevision。
+test('1.8.3 pure field updates bump mutationRevision and mark only the changed task without touching taskEvents', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const initial = await store.snapshotRead()
+  const first = await store.create(task({ requestId: 'rev-a' }))
+  const second = await store.create(task({ requestId: 'rev-b' }))
+  const baseline = await store.snapshotRead()
+  assert.ok(initial.snapshotGeneration >= 1)
+  assert.equal(baseline.mutationRevision, initial.mutationRevision + 2)
+  assert.equal(baseline.snapshotGeneration, initial.snapshotGeneration)
+  assert.equal(baseline.baseSeq, 0)
+  assert.equal(baseline.tasks.find(row => row.id === first.task.id).lastMutationRevision, initial.mutationRevision + 1)
+  assert.equal(baseline.tasks.find(row => row.id === second.task.id).lastMutationRevision, initial.mutationRevision + 2)
+
+  const seqBefore = await store.latestTaskEventSeq()
+  const eventsBefore = await store.replayTaskEvents({ limit: 500 })
+  // 这些纯字段更新都不写 taskEvents：review / readOnlyReferenceRoots / repositoryKey / autoRecoverable / notificationStatus。
+  for (const patch of [
+    { review: { preset: 'dsh-stack' } },
+    { readOnlyReferenceRoots: ['D:\\repo'] },
+    { repositoryKey: 'repo-key' },
+    { autoRecoverable: true },
+    { notificationStatus: 'pending' },
+    { notificationStatus: 'sent' },
+  ]) {
+    const before = await store.snapshotRead()
+    await store.update(first.task.id, patch)
+    const after = await store.snapshotRead()
+    assert.equal(after.mutationRevision, before.mutationRevision + 1, Object.keys(patch)[0])
+    assert.equal(after.snapshotGeneration, before.snapshotGeneration)
+    assert.equal(after.baseSeq, before.baseSeq)
+    assert.equal(after.latestSeq, before.latestSeq)
+    assert.equal(after.tasks.find(row => row.id === first.task.id).lastMutationRevision, after.mutationRevision)
+    assert.equal(after.tasks.find(row => row.id === second.task.id).lastMutationRevision, baseline.tasks.find(row => row.id === second.task.id).lastMutationRevision)
+  }
+  assert.equal(await store.latestTaskEventSeq(), seqBefore)
+  assert.deepEqual(await store.replayTaskEvents({ limit: 500 }), eventsBefore)
+
+  // applyChanges 经 transition 同样打标；状态变化才追加事件并推进 eventSequence。
+  await store.transition(first.task.id, ['queued'], { status: 'dispatched' })
+  const dispatched = await store.snapshotRead()
+  assert.equal(dispatched.mutationRevision, baseline.mutationRevision + 7)
+  assert.equal(dispatched.tasks.find(row => row.id === first.task.id).lastMutationRevision, dispatched.mutationRevision)
+  assert.equal(dispatched.latestSeq, seqBefore + 1)
+  assert.equal(dispatched.snapshotGeneration, baseline.snapshotGeneration)
+  assert.equal(dispatched.baseSeq, 0)
+
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(persisted.mutationRevision, dispatched.mutationRevision)
+  assert.equal(persisted.snapshotGeneration, baseline.snapshotGeneration)
+  assert.equal(persisted.baseSeq, 0)
+  assert.equal(persisted.tasks.find(row => row.id === first.task.id).lastMutationRevision, dispatched.mutationRevision)
+  assert.equal(persisted.tasks.some(row => Object.hasOwn(row, 'lastEventSeq')), false, 'lastEventSeq is never persisted')
+})
+
+test('1.8.3 snapshotRead is atomic, aggregates lastEventSeq in memory and leaves stored tasks untouched', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const fresh = await store.snapshotRead()
+  assert.equal(fresh.latestSeq, 0)
+  assert.equal(fresh.baseSeq, 0)
+  assert.ok(fresh.snapshotGeneration >= 1)
+  assert.ok(Number.isSafeInteger(fresh.mutationRevision) && fresh.mutationRevision >= 0)
+
+  const a = (await store.create(task({ requestId: 'atomic-a' }))).task
+  const b = (await store.create(task({ requestId: 'atomic-b' }))).task
+  await store.update(a.id, { status: 'dispatched' })
+  await store.update(b.id, { status: 'cancelled' })
+  const snapshot = await store.snapshotRead()
+  const latest = await store.latestTaskEventSeq()
+  assert.equal(snapshot.latestSeq, latest)
+  assert.equal(snapshot.latestSeq, snapshot.tasks.reduce((max, row) => Math.max(max, row.lastEventSeq), 0))
+  const eventsA = (await store.replayTaskEvents({ taskId: a.id, limit: 500 })).events
+  const eventsB = (await store.replayTaskEvents({ taskId: b.id, limit: 500 })).events
+  assert.equal(snapshot.tasks.find(row => row.id === a.id).lastEventSeq, eventsA.at(-1).seq)
+  assert.equal(snapshot.tasks.find(row => row.id === b.id).lastEventSeq, eventsB.at(-1).seq)
+
+  // 浅拷贝：改返回数组/行不影响 store；原始任务行不带 lastEventSeq。
+  snapshot.tasks.pop()
+  snapshot.tasks[0].status = 'tampered'
+  assert.equal((await store.list()).length, 2)
+  assert.notEqual((await store.list())[0].status, 'tampered')
+  assert.equal((await store.list()).some(row => Object.hasOwn(row, 'lastEventSeq')), false)
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(persisted.tasks.some(row => Object.hasOwn(row, 'lastEventSeq')), false)
+})
+
+test('1.8.3 remove, stale cleanup, archive cleanup and restore bump snapshotGeneration and advance baseSeq to latestSeq', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const initial = await store.snapshotRead()
+  const a = (await store.create(task({ requestId: 'struct-a' }))).task
+  const b = (await store.create(task({ requestId: 'struct-b' }))).task
+  let snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, initial.snapshotGeneration)
+  assert.equal(snapshot.baseSeq, 0)
+  assert.equal(snapshot.latestSeq, 4)
+
+  // 普通提交不改 baseSeq / snapshotGeneration。
+  await store.update(a.id, { review: { preset: 'x' } })
+  snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, initial.snapshotGeneration)
+  assert.equal(snapshot.baseSeq, 0)
+
+  await store.remove(b.id)
+  snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, initial.snapshotGeneration + 1)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+  assert.equal(snapshot.latestSeq, 4)
+  assert.equal(snapshot.tasks.length, 1)
+
+  // cleanup-stale：失败且旧的通知已消费的任务。
+  const stale = (await store.create(task({ requestId: 'struct-stale' }))).task
+  await store.update(stale.id, { status: 'failed', notificationStatus: 'consumed', updatedAt: '2026-01-01T00:00:00.000Z' })
+  snapshot = await store.snapshotRead()
+  const genBeforeStale = snapshot.snapshotGeneration
+  const cleanup = await store.cleanupStaleTasks([{ id: stale.id, expectedUpdatedAt: '2026-01-01T00:00:00.000Z', expectedStatus: 'failed', expectedNotificationStatus: 'consumed', expectedStopRequestedAt: null }], { now: NOW })
+  assert.equal(cleanup.removed, 1)
+  snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, genBeforeStale + 1)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+
+  // archive cleanup + restore。
+  const terminal = await seedTerminal(store, { id: 'collab-struct-clean', requestId: 'struct-clean' })
+  snapshot = await store.snapshotRead()
+  const genBeforeArchive = snapshot.snapshotGeneration
+  const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
+  assert.ok(plan.candidates.some(row => row.id === terminal.id))
+  const receipt = await store.cleanupArchiveTasks(plan)
+  snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, genBeforeArchive + 1)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+  assert.equal(snapshot.tasks.some(row => row.id === terminal.id), false)
+
+  const genBeforeRestore = snapshot.snapshotGeneration
+  const restored = await store.restoreArchiveTasks({ batchId: receipt.batchId })
+  assert.ok(restored.restored >= 1)
+  snapshot = await store.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, genBeforeRestore + 1)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+  assert.equal(snapshot.tasks.some(row => row.id === terminal.id), true)
+})
+
+test('1.8.3 a failed commit write does not advance mutationRevision or snapshotGeneration', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const created = (await store.create(task({ requestId: 'fail-write' }))).task
+  const before = await store.snapshotRead()
+  const beforeText = await readFile(file, 'utf8')
+
+  // 把 tasks.json 替换成目录，让下一次原子 rename 失败。
+  await rm(file)
+  await mkdir(file)
+  await assert.rejects(() => store.update(created.id, { review: { preset: 'never' } }))
+  await assert.rejects(() => store.remove(created.id))
+  const after = await store.snapshotRead()
+  assert.equal(after.mutationRevision, before.mutationRevision)
+  assert.equal(after.snapshotGeneration, before.snapshotGeneration)
+  assert.equal(after.baseSeq, before.baseSeq)
+  assert.equal(after.latestSeq, before.latestSeq)
+  assert.equal(after.tasks.find(row => row.id === created.id).lastMutationRevision, before.tasks.find(row => row.id === created.id).lastMutationRevision)
+  assert.equal(after.tasks.some(row => Object.hasOwn(row, 'review')), false)
+
+  await rm(file, { recursive: true, force: true })
+  await writeFile(file, beforeText, 'utf8')
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  const reloaded = await reopened.snapshotRead()
+  assert.equal(reloaded.mutationRevision, before.mutationRevision)
+  assert.equal(reloaded.snapshotGeneration, before.snapshotGeneration)
+})
+
+test('1.8.3 startup recovery bumps revision and generation once and marks only recovered tasks', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const active = (await store.create(task({ requestId: 'recover-active' }))).task
+  const queued = (await store.create(task({ requestId: 'recover-queued' }))).task
+  await store.update(active.id, { status: 'dispatched' })
+  const before = await store.snapshotRead()
+
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  const after = await reopened.snapshotRead()
+  assert.equal(after.mutationRevision, before.mutationRevision + 1)
+  assert.equal(after.snapshotGeneration, before.snapshotGeneration + 1)
+  assert.equal(after.latestSeq, before.latestSeq + 1)
+  assert.equal(after.baseSeq, after.latestSeq)
+  assert.equal(after.tasks.find(row => row.id === active.id).lastMutationRevision, after.mutationRevision)
+  assert.equal(after.tasks.find(row => row.id === active.id).status, 'delivery-unknown')
+  assert.equal(after.tasks.find(row => row.id === queued.id).lastMutationRevision, before.tasks.find(row => row.id === queued.id).lastMutationRevision)
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(persisted.mutationRevision, after.mutationRevision)
+  assert.equal(persisted.snapshotGeneration, after.snapshotGeneration)
+  assert.equal(persisted.baseSeq, after.latestSeq)
+
+  // 再次启动没有恢复写，修订号与 generation 都不再变化。
+  const again = new TaskStore(file)
+  await again.init()
+  const stable = await again.snapshotRead()
+  assert.equal(stable.mutationRevision, after.mutationRevision)
+  assert.equal(stable.snapshotGeneration, after.snapshotGeneration)
+})
+
+test('1.8.3 legacy state fills revision defaults in memory and validateState rejects malformed cursor fields', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  await store.create(task({ requestId: 'legacy-cursor' }))
+  const raw = JSON.parse(await readFile(file, 'utf8'))
+  delete raw.mutationRevision
+  delete raw.snapshotGeneration
+  delete raw.baseSeq
+  await writeFile(file, JSON.stringify(raw), 'utf8')
+  const legacy = new TaskStore(file)
+  await legacy.init()
+  const snapshot = await legacy.snapshotRead()
+  assert.equal(snapshot.snapshotGeneration, 1)
+  assert.equal(snapshot.mutationRevision, 0)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+
+  for (const [key, value] of [['mutationRevision', -1], ['snapshotGeneration', 1.5], ['baseSeq', '2'], ['mutationRevision', Number.MAX_SAFE_INTEGER + 1]]) {
+    const corrupt = { ...raw, [key]: value }
+    await writeFile(file, JSON.stringify(corrupt), 'utf8')
+    await assert.rejects(() => new TaskStore(file).init(), /is invalid/)
+  }
+  const badTask = { ...raw, tasks: [{ ...raw.tasks[0], lastMutationRevision: -1 }] }
+  await writeFile(file, JSON.stringify(badTask), 'utf8')
+  await assert.rejects(() => new TaskStore(file).init(), /last mutation revision is invalid/)
+})

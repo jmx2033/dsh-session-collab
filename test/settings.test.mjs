@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_REVIEW_SETTINGS, loadReviewState, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveSessionRuntime, resolveWorkspacePolicy, saveSettings, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
+import { DEFAULT_REVIEW_SETTINGS, loadReviewState, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveSessionRuntime, resolveWorkspacePolicy, saveSettings, settingsFileGeneration, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
 
 function countingIo({ readOnly = false } = {}) {
   const counts = { read: 0, write: 0 }
@@ -368,4 +368,64 @@ test('state schemaVersion accepts only undefined or 2 and explicit version 2 nev
   assert.deepEqual(state.settings.sessionDefaults, { permissionPreset: 'workspace-write', subagents: false })
   assert.deepEqual(state.settings.roleOverrides, { review: { subagents: false } })
   assert.equal(io.counts.write, 0, 'an explicit version 2 state is never rewritten on load')
+})
+
+// 1.8.3：settingsFileGeneration 随 settings.json 原子落盘递增，读路径走内存快路径并用 mtime+size 轻量校验。
+test('1.8.3 settingsFileGeneration persists with every atomic settings write and survives reloads', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-generation-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = path.join(root, 'reviews.json')
+  const config = { reviewStateFile: file }
+
+  const initial = await loadSettings(config)
+  assert.equal(Object.hasOwn(initial, 'settingsFileGeneration'), false, 'generation is state metadata, never part of settings')
+  assert.equal(settingsFileGeneration(config), 0, 'missing settings.json starts at generation 0')
+
+  await saveSettings(config, { pollIntervalMs: 3000 })
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).settingsFileGeneration, 1)
+  assert.equal(settingsFileGeneration(config), 1, 'write refreshes the in-memory generation without another disk read')
+
+  await updateReviewState(config, state => { state.settings = { ...state.settings, pinnedCollaborations: ['["a","b"]'] }; return true })
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).settingsFileGeneration, 2)
+  assert.equal(settingsFileGeneration(config), 2)
+  await saveSettings(config, { pollIntervalMs: 4000 })
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(persisted.settingsFileGeneration, 3)
+  assert.equal(persisted.settings.pollIntervalMs, 4000)
+  assert.equal((await loadSettings(config)).pollIntervalMs, 4000, 'fast path returns the state written in this process')
+  assert.equal(settingsFileGeneration(config), 3)
+
+  // 外部直接改写 settings.json 时轻量校验必须发现变化并回读。
+  persisted.settings.pollIntervalMs = 6000
+  persisted.settingsFileGeneration = 9
+  await writeFile(file, JSON.stringify(persisted, null, 2), 'utf8')
+  assert.equal((await loadSettings(config)).pollIntervalMs, 6000)
+  assert.equal(settingsFileGeneration(config), 9)
+
+  // 写盘失败不递增 generation（既不写盘也不污染缓存）。
+  const io = countingIo({ readOnly: true })
+  const readOnly = { reviewStateFile: file, fileOps: io }
+  await assert.rejects(() => saveSettings(readOnly, { pollIntervalMs: 7000 }), /read-only/)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).settingsFileGeneration, 9)
+  assert.equal(settingsFileGeneration(config), 9)
+
+  // 非法 generation 拒绝加载（fail closed）。
+  for (const bad of [-1, 1.5, '3']) {
+    await writeFile(file, JSON.stringify({ ...persisted, settingsFileGeneration: bad }), 'utf8')
+    await assert.rejects(() => loadReviewState(config), /settings file generation/)
+  }
+})
+
+test('1.8.3 custom fileOps keep the original read/write counts and never use the fast cache', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-generation-io-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = path.join(root, 'reviews.json')
+  const io = countingIo()
+  const config = { reviewStateFile: file, fileOps: io }
+  await loadReviewState(config)
+  const afterFirst = io.counts.read
+  await loadReviewState(config)
+  assert.equal(io.counts.read, afterFirst + 1, 'custom fileOps always re-read disk')
+  await saveSettings(config, { pollIntervalMs: 3500 })
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).settingsFileGeneration, 1)
 })

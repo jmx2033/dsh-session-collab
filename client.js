@@ -768,13 +768,16 @@ window.__ModuleLoader__.load({
           if (endpoint === 'peer_chat_send' && (value?.ok !== true || !value.message || !value.thread)) throw new Error('对等对话发送回执不完整，请刷新核对。')
           if (endpoint === 'peer_chat_read' && (value?.ok !== true || !value.thread || !Array.isArray(value.messages))) throw new Error('对等对话读取回执不完整，请重试。')
           if (endpoint === 'peer_chat_thread_delete' && (value?.ok !== true || value.deleted !== true)) throw new Error('对等对话线程删除回执不完整，请刷新核对。')
+        } else if (endpoint === 'task/events/replay') {
+          if (!value || !Array.isArray(value.events) || value.taskId !== payload.taskId || !Number.isSafeInteger(value.nextCursor) || !Number.isSafeInteger(value.latestSeq)
+            || typeof value.hasMore !== 'boolean' || !value.generation || typeof value.generation !== 'object') throw new Error('事件回放回执不完整，请重试。')
         } else if (endpoint !== 'snapshot') {
           if (typeof value?.taskId !== 'string' || !value.taskId.trim() || typeof value.status !== 'string' || !Object.hasOwn(STATES, value.status) || (payload.taskId && payload.taskId !== value.taskId)) throw new Error('任务回执不完整，请刷新并核对委托。')
         }
         return value
       }
       return {
-        snapshot: (sessionId, offset) => request('snapshot', { ...(sessionId ? { sessionId } : {}), ...(offset ? { offset } : {}) }),
+        snapshot: (sessionId, offset, options) => request('snapshot', { ...(sessionId ? { sessionId } : {}), ...(offset ? { offset } : {}), ...(options || {}) }),
         getSessionCatalog: () => request('session/catalog', null),
         getSettings: () => request('settings/get', null),
         updateSettings: patch => request('settings/update', { patch }),
@@ -787,6 +790,7 @@ window.__ModuleLoader__.load({
         cleanupStaleFailures: input => request('task/cleanup-stale', input),
         archiveCleanup: input => request('task/archive-cleanup', input),
         archiveRestore: input => request('task/archive-restore', input),
+        replayTaskEvents: input => request('task/events/replay', input),
         relationshipAction: input => request('relationship/action', input),
         peerChatSend: input => request('peer_chat_send', input),
         peerChatRead: input => request('peer_chat_read', input),
@@ -806,14 +810,59 @@ window.__ModuleLoader__.load({
       if (task.stopRequestedAt) return '已请求停止'
       return WORKFLOW_NOTICE[task.notificationStatus] || null
     }
+    function latestWorkflowEvent(task) {
+      const events = Array.isArray(task?.events) ? task.events : []
+      for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index]
+        if (!event || typeof event !== 'object' || /thinking|reasoning/i.test(String(event.type || ''))) continue
+        const title = typeof event.title === 'string' && event.title ? event.title : ({ review: '审查记录', modification: '修改记录', check: '验证记录', blocked: '受阻记录', status: '状态记录', result: '结果回传' }[event.type] || '过程记录')
+        return { title, at: event.at || event.createdAt || '', type: event.type || '' }
+      }
+      return null
+    }
     function workflowLayout(nodes, options = {}) {
-      const columns = Math.max(1, Math.min(4, options.columns || 4))
-      const width = options.width || 240
-      const height = options.height || 96
-      const gap = options.gap || 12
-      const placed = nodes.map((node, index) => ({ ...node, x: (index % columns) * (width + gap), y: Math.floor(index / columns) * (height + gap) }))
-      const rows = Math.ceil(nodes.length / columns)
-      return { columns, width, height, gap, nodes: placed, totalWidth: columns * width + (columns - 1) * gap, totalHeight: rows * height + Math.max(0, rows - 1) * gap }
+      // 1.8.3：按协作关系分泳道，同一关系内按时间正序排成一条流（旧任务 → 当前/最新任务），最多 4 列后换行。
+      const maxColumns = Math.max(1, Math.min(4, options.columns || 4))
+      const width = options.width || 224
+      const height = options.height || 88
+      const gap = options.gap || 30
+      const gapY = options.gapY || 14
+      const labelWidth = options.labelWidth ?? 132
+      const lanes = []
+      const laneByKey = new Map()
+      for (const node of nodes) {
+        const key = node.groupKey || node.id
+        if (!laneByKey.has(key)) {
+          const lane = { key, nodes: [], startRow: 0, rows: 1 }
+          laneByKey.set(key, lane)
+          lanes.push(lane)
+        }
+        laneByKey.get(key).nodes.push(node)
+      }
+      const placed = []
+      let rowOffset = 0
+      for (const lane of lanes) {
+        lane.nodes.sort((a, b) => String(a.updatedAt || '').localeCompare(String(b.updatedAt || '')))
+        lane.rows = Math.max(1, Math.ceil(lane.nodes.length / maxColumns))
+        lane.startRow = rowOffset
+        lane.nodes.forEach((node, index) => {
+          placed.push({
+            ...node,
+            x: labelWidth + (index % maxColumns) * (width + gap),
+            y: (rowOffset + Math.floor(index / maxColumns)) * (height + gapY),
+            lane: lane.key, laneRow: rowOffset + Math.floor(index / maxColumns), col: index % maxColumns,
+          })
+        })
+        rowOffset += lane.rows
+      }
+      const columns = Math.max(1, ...lanes.map(lane => Math.min(maxColumns, lane.nodes.length)))
+      return {
+        columns, width, height, gap, gapY, labelWidth,
+        lanes: lanes.map(lane => ({ key: lane.key, startRow: lane.startRow, rows: lane.rows, count: lane.nodes.length })),
+        nodes: placed,
+        totalWidth: labelWidth + columns * width + (columns - 1) * gap,
+        totalHeight: rowOffset * height + Math.max(0, rowOffset - 1) * gapY,
+      }
     }
     function buildWorkflowGraph(snapshot = {}) {
       const tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : []
@@ -847,6 +896,7 @@ window.__ModuleLoader__.load({
         focus: task.id === focusTask?.id,
         status: task.status, statusLabel: statusOf(task.status)[0], statusTone: statusOf(task.status)[1],
         phase: workflowPhaseChip(task), notification: workflowNotificationChip(task),
+        latestEvent: latestWorkflowEvent(task),
         stopRequested: Boolean(task.stopRequestedAt),
         requesterId: task.requesterId, targetSessionId: task.targetSessionId,
         requesterName: sessionName(sessions, task.requesterId), targetName: sessionName(sessions, task.targetSessionId),
@@ -855,7 +905,8 @@ window.__ModuleLoader__.load({
       }))
       const edges = []
       for (const group of groups) {
-        const rows = nodes.filter(node => node.groupKey === group.key)
+        // 方向箭头沿时间正向：关系内较早的任务 → 较新的任务（source → 当前任务 → 回传/最近组）。
+        const rows = nodes.filter(node => node.groupKey === group.key).sort((a, b) => String(a.updatedAt || '').localeCompare(String(b.updatedAt || '')))
         for (let index = 1; index < rows.length; index++) edges.push({ from: rows[index - 1].id, to: rows[index].id, groupKey: group.key })
       }
       const budgetChip = budget
@@ -872,6 +923,36 @@ window.__ModuleLoader__.load({
       const focusId = graph.focusTaskId || taskId
       const focus = focusId ? graph.nodes.find(node => node.id === focusId) : null
       const layout = graph.layout
+      const placed = layout.nodes
+      const byId = new Map(placed.map(node => [node.id, node]))
+      // SVG 箭头 marker 的 id 在 TaskDetail / Inspector 两份图之间必须唯一。
+      const markerId = 'ty-wf-arrow-' + String(taskId || focusId || 'g').replace(/[^A-Za-z0-9_-]/g, '-') + (compact ? '-c' : '-d')
+      const edgePaths = (graph.edges || []).flatMap((edge, index) => {
+        const from = byId.get(edge.from)
+        const to = byId.get(edge.to)
+        if (!from || !to) return []
+        const x1 = from.x + layout.width
+        const y1 = from.y + layout.height / 2
+        const x2 = to.x
+        const y2 = to.y + layout.height / 2
+        const bend = from.y === to.y ? 18 : 36
+        return [h('path', {
+          key: `${edge.from}->${edge.to}-${index}`, className: 'ty-workflow-edge',
+          d: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`,
+          'data-from': edge.from, 'data-to': edge.to, 'data-same-row': from.y === to.y ? 'true' : 'false',
+          markerEnd: `url(#${markerId})`,
+        })]
+      })
+      const laneLabels = (layout.lanes || []).map(lane => {
+        const first = placed.find(node => node.lane === lane.key)
+        return h('div', {
+          key: lane.key, className: 'ty-workflow-lane-label', 'data-lane': lane.key,
+          style: { top: (lane.startRow * (layout.height + layout.gapY)) + 'px', height: (lane.rows * layout.height + (lane.rows - 1) * layout.gapY) + 'px', width: (layout.labelWidth - 12) + 'px' },
+        },
+        h('span', { className: 'ty-workflow-lane-source' }, first?.requesterName || '来源'),
+        h('span', { className: 'ty-workflow-lane-arrow', 'aria-hidden': 'true' }, '→'),
+        h('span', { className: 'ty-workflow-lane-target' }, first?.targetName || '目标'))
+      })
       return h('section', { className: 'ty-workflow', 'data-compact': compact ? 'true' : 'false', 'aria-label': '实时工作流示意图' },
         h('div', { className: 'ty-workflow-head' },
           h('h4', null, '实时工作流'),
@@ -879,8 +960,12 @@ window.__ModuleLoader__.load({
           graph.truncated && h('span', { className: 'ty-workflow-chip', 'data-truncated': 'true' }, `仅显示 ${graph.nodes.length} 个节点`)),
         focus && h('p', { className: 'ty-workflow-focus' }, `当前：${focus.title} · ${focus.statusLabel}`, focus.phase ? ` · ${focus.phase}` : '', focus.notification ? ` · ${focus.notification}` : ''),
         h('div', { className: 'ty-workflow-scroll' },
-          h('div', { className: 'ty-workflow-canvas', 'data-nodes': String(graph.nodes.length), style: { width: layout.totalWidth + 'px', height: layout.totalHeight + 'px' } },
-            layout.nodes.map(node => h('button', {
+          h('div', { className: 'ty-workflow-canvas', 'data-nodes': String(graph.nodes.length), 'data-edges': String(edgePaths.length), style: { width: layout.totalWidth + 'px', height: layout.totalHeight + 'px' } },
+            h('svg', { className: 'ty-workflow-edges', width: layout.totalWidth, height: layout.totalHeight, viewBox: `0 0 ${layout.totalWidth} ${layout.totalHeight}`, 'aria-hidden': 'true', focusable: 'false' },
+              h('defs', null, h('marker', { id: markerId, markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: 'auto', markerUnits: 'userSpaceOnUse' }, h('path', { className: 'ty-workflow-arrow', d: 'M0,0 L8,4 L0,8 Z' }))),
+              edgePaths),
+            laneLabels,
+            placed.map(node => h('button', {
               key: node.id, type: 'button', className: 'ty-workflow-node',
               'data-workflow-task-id': node.id, 'data-status': node.status,
               'data-active': node.active ? 'true' : 'false', 'data-attention': node.attention ? 'true' : 'false',
@@ -892,7 +977,8 @@ window.__ModuleLoader__.load({
             h('span', { className: 'ty-workflow-meta' },
               h('span', { className: 'ty-workflow-chip', 'data-tone': node.statusTone }, node.statusLabel),
               node.phase && h('span', { className: 'ty-workflow-chip', 'data-phase-chip': 'true' }, node.phase),
-              node.notification && h('span', { className: 'ty-workflow-chip', 'data-notice-chip': 'true' }, node.notification)))))))
+              node.notification && h('span', { className: 'ty-workflow-chip', 'data-notice-chip': 'true' }, node.notification)),
+            node.latestEvent && h('span', { className: 'ty-workflow-event', 'data-event-chip': 'true' }, node.latestEvent.title))))))
     }
     function PeerChatView({ api, sessionId, sessions = [], chats, onRefresh }) {
       const summary = chats && Array.isArray(chats.threads) ? chats : { threads: [], unreadTotal: 0 }
@@ -985,14 +1071,47 @@ window.__ModuleLoader__.load({
                         h(Button, { disabled: busy, onClick: () => setConfirmDelete(false) }, '取消'))
                       : h(Button, { className: 'ty-button-danger', disabled: busy || !threadId, onClick: () => setConfirmDelete(true) }, '删除线程')))))))
     }
-    async function loadSnapshot(api, sessionId, onPartial) {
+    // 1.8.3 快照游标：只有服务端明确给出完整游标元数据时才启用增量；旧服务端/离线夹具没有这些字段 → 保持纯全量分页。
+    function snapshotCursorOf(page) {
+      if (!page || typeof page !== 'object') return null
+      const generation = page.generation
+      if (!generation || typeof generation !== 'object' || !Number.isSafeInteger(generation.store) || !Number.isSafeInteger(generation.settings)) return null
+      if (!Number.isSafeInteger(page.baseSeq) || !Number.isSafeInteger(page.latestSeq) || !Number.isSafeInteger(page.mutationRevision) || !Number.isSafeInteger(page.afterSeq)) return null
+      if (typeof page.resetCursor !== 'boolean') return null
+      return { generation: { store: generation.store, settings: generation.settings }, baseSeq: page.baseSeq, afterSeq: page.afterSeq, mutationRevision: page.mutationRevision }
+    }
+    // 增量合并：按 id 合并变更任务的完整公开投影，会话摘要按 id 覆盖；settings/stats/autonomyBudget/chats 以服务端权威值为准。
+    // 删除/清理/恢复只会通过 generation.store 变化触发 resetCursor 全量重建，增量路径不建墓碑、不补事件。
+    function mergeSnapshot(previous, delta, sessionId) {
+      if (!delta || !Array.isArray(delta.tasks)) throw new Error('同砚返回的数据格式不完整，请刷新重试。')
+      const tasks = new Map((previous.tasks || []).filter(task => task && typeof task.id === 'string').map(task => [task.id, task]))
+      for (const task of delta.tasks) if (task && typeof task.id === 'string') tasks.set(task.id, task)
+      const sessions = new Map((previous.sessions || []).filter(session => session?.id).map(session => [session.id, session]))
+      for (const session of Array.isArray(delta.sessions) ? delta.sessions : []) if (session?.id) sessions.set(session.id, { ...sessions.get(session.id), ...session })
+      const merged = { ...previous, ...delta, tasks: [...tasks.values()], sessions: [...sessions.values()] }
+      merged.cursor = snapshotCursorOf(delta)
+      return normalizeSnapshot(merged, sessionId)
+    }
+    async function loadSnapshot(api, sessionId, onPartial, options = {}) {
+      const previous = options?.previous
+      const cursor = previous?.cursor
       let offset = 0
       let firstPage
+      let pendingPage
+      if (cursor) {
+        const delta = await api.snapshot(sessionId, undefined, {
+          afterSeq: cursor.afterSeq, generation: cursor.generation, baseSeq: cursor.baseSeq, mutationRevision: cursor.mutationRevision,
+        })
+        if (delta && delta.resetCursor === false) return mergeSnapshot(previous, delta, sessionId)
+        // resetCursor:true 的全量响应就是 offset 0 的第一页，客户端据此重建基线。
+        pendingPage = delta
+      }
       let notified = false
       const tasks = []
       const sessions = new Map()
       while (true) {
-        const page = await api.snapshot(sessionId, offset || undefined)
+        const page = pendingPage || await api.snapshot(sessionId, offset || undefined)
+        pendingPage = undefined
         if (!page || !Array.isArray(page.tasks)) throw new Error('同砚返回的数据格式不完整，请刷新重试。')
         firstPage ||= page
         tasks.push(...page.tasks)
@@ -1008,36 +1127,78 @@ window.__ModuleLoader__.load({
         if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) throw new Error('协作任务分页游标无效，请刷新重试。')
         offset = nextOffset
       }
-      return normalizeSnapshot({ ...firstPage, tasks, sessions: [...sessions.values()] }, sessionId)
+      const snapshot = normalizeSnapshot({ ...firstPage, tasks, sessions: [...sessions.values()] }, sessionId)
+      snapshot.cursor = snapshotCursorOf(firstPage)
+      return snapshot
+    }
+    function snapshotIsActive(data) {
+      const tasks = Array.isArray(data?.tasks) ? data.tasks : []
+      return tasks.some(task => task && (ACTIVE.has(task.status) || task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status)
+        || ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)))
+    }
+    // 自适应轮询：有活跃/待关注任务时 2–5 秒（不慢于用户配置）；无活跃时放慢到 30 秒（用户设得更慢则尊重）。
+    function effectivePollInterval(settings, active) {
+      const configured = Number(settings?.pollIntervalMs)
+      const valid = Number.isFinite(configured) && configured >= 2000 && configured <= 60000
+      if (active) return valid ? Math.max(2000, Math.min(5000, configured)) : 3000
+      return valid ? Math.max(configured, 30000) : 30000
     }
     function useSnapshot(api, sessionId) {
       const [state, setState] = useState({ data: null, error: '', loading: true, partial: false })
       const [revision, setRevision] = useState(0)
-      const interval = Math.max(2000, Math.min(60000, Number(state.data?.settings?.pollIntervalMs) || 5000))
+      const dataRef = useRef(null)
+      const interval = effectivePollInterval(state.data?.settings, snapshotIsActive(state.data))
       useEffect(() => {
         let alive = true
         let timer
-        let hasData = Boolean(state.data)
+        let failures = 0
+        let hasData = Boolean(dataRef.current?.sessionId === sessionId ? dataRef.current.data : null)
         setState(old => ({ ...old, loading: !old.data }))
+        function schedule(delay) {
+          clearTimeout(timer)
+          timer = setTimeout(tick, delay)
+        }
+        function backoff() {
+          return failures > 0 ? Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) : interval
+        }
         async function refresh() {
+          clearTimeout(timer)
           try {
+            const previous = dataRef.current?.sessionId === sessionId ? dataRef.current.data : null
             const data = await loadSnapshot(api, sessionId, !hasData ? partial => {
               hasData = true
               if (alive) setState({ data: partial, error: '', loading: false, partial: true })
-            } : undefined)
+            } : undefined, previous ? { previous } : undefined)
             hasData = true
-            if (alive) setState({ data, error: '', loading: false, partial: false })
+            failures = 0
+            if (alive) {
+              dataRef.current = { sessionId, data }
+              setState({ data, error: '', loading: false, partial: false })
+            }
           } catch (error) {
+            // 连续错误指数退避 1s→30s；保留上次成功数据，只标记错误供重试。
+            failures += 1
             if (alive) setState(old => ({ ...old, error: error?.message || '暂时无法读取协作关系。', loading: false }))
           }
-          if (alive) timer = setTimeout(tick, interval)
+          if (alive) schedule(backoff())
         }
         function tick() {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') timer = setTimeout(tick, interval)
-          else void refresh()
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') { clearTimeout(timer); return }
+          void refresh()
         }
-        void refresh()
-        return () => { alive = false; clearTimeout(timer) }
+        function onVisibility() {
+          if (typeof document === 'undefined' || document.visibilityState === 'hidden') { clearTimeout(timer); return }
+          // 可见时清掉旧 timer 并立即刷新（不等待下一个轮询周期）。
+          clearTimeout(timer)
+          void refresh()
+        }
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void refresh()
+        return () => {
+          alive = false
+          clearTimeout(timer)
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+        }
       }, [api, revision, interval, sessionId])
       return { ...state, refresh: useCallback(() => setRevision(value => value + 1), []) }
     }
@@ -1128,6 +1289,17 @@ window.__ModuleLoader__.load({
       const groups = relationshipsOf(tasks, allTasks)
       const selectedTask = allTasks.find(task => task.id === selected)
       const rows = viewMode === 'relationships' ? groups : tasks.map(task => ({ key: task.id, task }))
+      // 1.8.3：DOM 窗口化采用 50 条分页（非虚拟滚动）；列表总数仍由 data-list-count 给出，选中项由上层保存不随窗口清空。
+      const RAIL_PAGE_SIZE = 50
+      const [page, setPage] = useState(0)
+      const pageCount = Math.max(1, Math.ceil(rows.length / RAIL_PAGE_SIZE))
+      const safePage = Math.min(Math.max(0, page), pageCount - 1)
+      const windowRows = rows.slice(safePage * RAIL_PAGE_SIZE, safePage * RAIL_PAGE_SIZE + RAIL_PAGE_SIZE)
+      useEffect(() => {
+        if (!selected) return
+        const index = rows.findIndex(row => row.key === selected || row.task?.id === selected)
+        if (index >= 0) setPage(Math.floor(index / RAIL_PAGE_SIZE))
+      }, [selected, viewMode, area, tasks.length])
       return h('aside', { className: 'ty-rail', 'aria-label': '协作任务列表' },
         h('div', { className: 'ty-rail-heading' }, area === 'history' ? '历史档案' : area === 'pinned' ? '固定协作' : '当前协作', h('span', { className: 'ty-count', 'data-list-count': true }, rows.length)),
         h('div', { className: 'ty-filters ty-scope', role: 'group', 'aria-label': '协作范围' },
@@ -1135,7 +1307,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'ty-filter', 'aria-pressed': filters.current, disabled: !sessionId, onClick: () => onFilter({ current: true }) }, '当前会话')),
         h('input', { className: 'ty-search', type: 'search', 'aria-label': '搜索协作任务', placeholder: area === 'history' ? '搜索全部历史与报告' : '任务、会话或工作区', value: filters.query, onChange: event => onFilter({ query: event.target.value }) }),
         h('div', { className: 'ty-filters', role: 'group', 'aria-label': '筛选任务' }, [['all', '全部'], ['active', '进行中'], ['attention', '待处理']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-filter', 'aria-pressed': filters.filter === id, onClick: () => onFilter({ filter: id }) }, label))),
-        h('nav', { className: 'ty-task-list', 'aria-label': '选择协作任务' }, rows.map(row => {
+        h('nav', { className: 'ty-task-list', 'aria-label': '选择协作任务', 'data-rail-page': String(safePage), 'data-rail-pages': String(pageCount) }, windowRows.map(row => {
           const task = row.task
           const grouped = viewMode === 'relationships'
           const latest = grouped ? row.latest : task
@@ -1148,6 +1320,10 @@ window.__ModuleLoader__.load({
             grouped && h('span', { className: 'ty-task-counts' }, h('span', null, '完成 ', h('strong', { 'data-completed-count': true }, row.completed), ' 次'), h('span', null, row.tasks.length, ' 项', pinned.includes(row.key) ? ' · 已固定' : '')),
             attention.length > 0 && h('span', { className: 'ty-attention' }, grouped ? attention.length + ' 项待处理' : ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus) ? '结果回传待处理' : '需要核实'))
         })),
+        pageCount > 1 && h('div', { className: 'ty-rail-pager', role: 'group', 'aria-label': '任务列表翻页' },
+          h('button', { type: 'button', className: 'ty-button ty-rail-page', 'data-rail-page-prev': true, disabled: safePage <= 0, onClick: () => setPage(safePage - 1) }, '上一页'),
+          h('span', { className: 'ty-rail-pageinfo', 'data-rail-page-info': true, 'aria-live': 'polite' }, `第 ${safePage + 1} / ${pageCount} 页`),
+          h('button', { type: 'button', className: 'ty-button ty-rail-page', 'data-rail-page-next': true, disabled: safePage >= pageCount - 1, onClick: () => setPage(safePage + 1) }, '下一页')),
         !tasks.length && h('p', { className: 'ty-note' }, '没有匹配的任务。', h(Button, { onClick: () => onFilter(emptyFilters) }, '清除筛选')))
     }
     function Evidence({ changedFiles, checks }) {
@@ -1169,9 +1345,35 @@ window.__ModuleLoader__.load({
         result.changedFiles?.length > 0 && h('details', null, h('summary', null, `变动文件 · ${result.changedFiles.length}`), h('ul', { className: 'ty-prose' }, result.changedFiles.map((file, index) => h('li', { key: index }, file)))),
         result.openIssues?.length > 0 && h('details', { open: true }, h('summary', null, '待处理事项'), h('ul', { className: 'ty-prose' }, result.openIssues.map((issue, index) => h('li', { key: index }, issue)))))
     }
-    function TaskDetail({ task, sessions, onBack, relationTasks = [], onSelect, workflow, onSelectTask }) {
+    function TaskDetail({ task, sessions, onBack, relationTasks = [], onSelect, workflow, onSelectTask, api }) {
+      const [olderEvents, setOlderEvents] = useState([])
+      const [olderCursor, setOlderCursor] = useState(0)
+      const [olderHasMore, setOlderHasMore] = useState(null)
+      const [olderBusy, setOlderBusy] = useState(false)
+      const [olderError, setOlderError] = useState('')
+      useEffect(() => {
+        setOlderEvents([]); setOlderCursor(0); setOlderHasMore(null); setOlderBusy(false); setOlderError('')
+      }, [task?.id])
+      const trimmedEvents = task && task.status === 'completed' && (task.events?.length || 0) >= 50
+      async function loadOlderEvents() {
+        if (olderBusy || !api?.replayTaskEvents || !task) return
+        setOlderBusy(true); setOlderError('')
+        try {
+          const page = await api.replayTaskEvents({ taskId: task.id, after: olderCursor, limit: 100 })
+          const incoming = Array.isArray(page?.events) ? page.events : []
+          setOlderEvents(prev => {
+            const seen = new Set([...(task.events || []).map(event => event?.id).filter(Boolean), ...prev.map(event => event?.id).filter(Boolean)])
+            return [...prev, ...incoming.filter(event => event?.id && !seen.has(event.id))]
+          })
+          setOlderCursor(Number.isSafeInteger(page?.nextCursor) ? page.nextCursor : olderCursor + incoming.length)
+          setOlderHasMore(Boolean(page?.hasMore))
+        } catch (error) {
+          setOlderError(error?.message || '读取完整事件失败，请重试。')
+        }
+        setOlderBusy(false)
+      }
       if (!task) return h('main', { className: 'ty-main' }, h(Empty, { title: '把委托与回声放在一处', text: '从左侧选一项协作，查看交接、审查与修改的记录。' }))
-      const events = timelineOf(task)
+      const events = timelineOf(olderEvents.length ? { ...task, events: [...olderEvents, ...(task.events || [])] } : task)
       return h('main', { className: 'ty-main', 'aria-label': '协作详细过程' },
         h(Button, { className: 'ty-back', icon: 'back', onClick: onBack }, '返回任务列表'),
         h(WorkflowGraph, { graph: workflow, taskId: task.id, onSelect: onSelectTask }),
@@ -1185,6 +1387,9 @@ window.__ModuleLoader__.load({
           event.sessionId && h('p', { className: 'ty-event-author' }, sessionName(sessions, event.sessionId)),
           event.text && h('div', { className: 'ty-event-detail ty-prose' }, String(event.text)),
           h(Evidence, { changedFiles: event.changedFiles, checks: event.checks })))) : h('p', { className: 'ty-note' }, '这项任务尚未记录详细过程。'),
+        trimmedEvents && h('div', { className: 'ty-event-more' },
+          h(Button, { type: 'button', disabled: olderBusy || olderHasMore === false, 'data-load-older-events': 'true', onClick: loadOlderEvents }, olderBusy ? '正在读取…' : olderHasMore === false ? '已加载全部公开事件' : '加载更早公开事件'),
+          olderError && h('p', { className: 'ty-form-error', role: 'alert' }, olderError)),
         !task.events?.length && h('p', { className: 'ty-note' }, '以上为任务里程碑；有过程记录时会显示在这里。'),
         task.acceptance && h('details', { className: 'ty-acceptance' }, h('summary', null, '验收标准'), h('p', { className: 'ty-prose' }, task.acceptance)),
         task.result && h('section', { className: 'ty-report', 'aria-label': task.origin === 'spawn' ? '协作报告' : '审查报告' }, h('h3', null, task.origin === 'spawn' ? '协作报告' : '审查报告'), h('div', { className: 'ty-prose' }, task.result.summary || '尚未记录报告正文。'), h(Evidence, { checks: task.result.checks })),
@@ -1816,7 +2021,8 @@ window.__ModuleLoader__.load({
             h('span', { className: 'ty-status-chip' }, '权限 ' + (settings.sessionDefaults.permissionPreset === 'workspace-write' ? '工作区写入' : '完全权限')),
             h('span', { className: 'ty-status-chip' }, '子代理 ' + (settings.sessionDefaults.subagents ? '启用' : '关闭')),
             h('span', { className: 'ty-status-chip' }, '角色覆盖 ' + Object.keys(settings.roleOverrides || {}).length),
-            h('span', { className: 'ty-status-chip' }, '热情度 ' + settings.collabProactivity)),
+            h('span', { className: 'ty-status-chip' }, '热情度 ' + settings.collabProactivity),
+            data?.chats?.unreadTotal > 0 && h('span', { className: 'ty-status-chip ty-unread-chip', 'data-unread-chip': 'true' }, '未读 ' + data.chats.unreadTotal)),
           h(Button, { icon: 'settings', className: 'ty-button-primary ty-settings-entry', 'data-open-settings': 'true', onClick: () => setEditingSettings(true) }, '设置'),
           h(Button, { icon: 'refresh', onClick: () => { setNotice(null); refresh() }, disabled: loading, 'aria-label': '刷新协作关系' }, '刷新'),
           h(Button, { icon: 'plus', className: 'ty-button-primary', disabled: !canCreate, onClick: () => { setNotice(null); setCreating(false); setCreateSeed(null); setCreatingCollab(true) } }, '发起协作'),
@@ -1874,7 +2080,7 @@ window.__ModuleLoader__.load({
           !data && error ? h(Empty, { title: '暂时没有读到协作记录', text: '连接恢复后可在这里重新读取。' }) :
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
             h(TaskRail, { tasks, allTasks, sessions, sessionId: observedSessionId, selected: task?.id, onSelect: select, filters, onFilter: patch => reset({ ...filters, ...patch }), viewMode, area, pinned }),
-            tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false), workflow, onSelectTask: select }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
+            tasks.length ? h(TaskDetail, { key: task?.id, task, sessions, relationTasks, onSelect: select, onBack: () => setMobileSelected(false), workflow, onSelectTask: select, api }) : h('main', { className: 'ty-main' }, h(Empty, { title: area === 'history' ? '没有匹配的历史档案' : area === 'pinned' ? '这里还没有固定协作' : allTasks.length ? '没有匹配的协作委托' : '还没有协作委托', text: area === 'pinned' ? '在协作详情中点“固定协作”，便可长期保留入口。' : '调整筛选，或返回所有会话查看当前全局协作。' }), h(Button, { onClick: () => { setArea('current'); reset() } }, '返回所有会话')),
             h(Inspector, { task, sessions, sessionId: observedSessionId, canAct: !error && data?.capabilities?.taskActions === true, navigate: navigate && open, onAction: kind => { setNotice(null); setAction({ task, kind }) }, onPin: !error && observedSessionId ? togglePin : undefined, pinned: task && pinned.includes(relationshipKey(task)), pinBusy, workflow, onSelectTask: select, onRedelegate: canCreate && task ? () => {
               setCreateSeed(task); setNotice(null)
               if (task.origin === 'spawn') { setCreating(false); setCreatingCollab(true) } else { setCreatingCollab(false); setCreating(true) }
@@ -2310,7 +2516,7 @@ window.__ModuleLoader__.load({
           h('path', { d: 'M8 10c8-2 15 0 24 5 9-5 16-7 24-5v36c-8-2-15 0-24 5-9-5-16-7-24-5V10Z M32 15v27 M16 21l9 3m14 0 9-3 M16 30l9 3m14 0 9-3', stroke: 'currentColor', strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }),
           h('rect', { x: 23, y: 43, width: 18, height: 13, rx: 4, fill: 'currentColor' }))))
       },
-      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, workspacePoliciesPatch, resolveWorkspacePolicy, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence, Button, buildWorkflowGraph, workflowPhaseChip, workflowNotificationChip, workflowLayout, PeerChatView, WorkflowGraph },
+      __test: { DEFAULTS, PRESET, COLLAB_ROLE_OPTIONS, mergeRoleOptions, loadSnapshot, snapshotCursorOf, mergeSnapshot, snapshotIsActive, effectivePollInterval, relationshipKey, needsAttention, inHistory, relationshipsOf, statisticsOf, statusOf, stamp, taskTitle, sessionName, participantsOf, filterTasks, normalizeSnapshot, isCollabArchivedTitle, readArchiveCollabHidden, syncArchiveCollabVisibility, applyArchiveCollabFilter, timelineOf, normalizeSettings, settingsPatch, routePoolPatch, workspacePoliciesPatch, resolveWorkspacePolicy, createApi, CollaborationView, SettingsView, TaskRail, TaskDetail, Inspector, CreateReview, CreateCollaboration, RoleManager, parseRoleRouteLines, formToRole, ActionDialog, Icon, Evidence, Button, buildWorkflowGraph, workflowPhaseChip, workflowNotificationChip, workflowLayout, PeerChatView, WorkflowGraph },
     }
   },
 })

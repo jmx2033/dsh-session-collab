@@ -74,7 +74,16 @@ function validateState(value) {
       && (typeof task.requestFingerprint !== 'string' || task.requestFingerprint !== fingerprintTaskPayload(task))) {
       throw new TypeError(`session-collab task ${task.id} request fingerprint is invalid`)
     }
+    if (task.lastMutationRevision !== undefined && (!Number.isSafeInteger(task.lastMutationRevision) || task.lastMutationRevision < 0)) {
+      throw new TypeError(`session-collab task ${task.id} last mutation revision is invalid`)
+    }
     ids.add(task.id)
+  }
+  // 1.8.3 增量快照游标：可选持久字段，缺失时由 init 补默认值，不写入 taskEvents/eventSequence。
+  for (const key of ['mutationRevision', 'snapshotGeneration', 'baseSeq']) {
+    if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key] < 0)) {
+      throw new TypeError(`session-collab state ${key} is invalid`)
+    }
   }
   if (value.eventSequence !== undefined && (!Number.isSafeInteger(value.eventSequence) || value.eventSequence < 0)) {
     throw new TypeError('session-collab state event sequence is invalid')
@@ -202,6 +211,8 @@ function applyChanges(task, changes, state) {
   const previousStopRequestedAt = task.stopRequestedAt
   const previousEventIds = new Set((task.events || []).map(event => event?.id).filter(Boolean))
   Object.assign(task, changes, { updatedAt: typeof changes?.updatedAt === 'string' ? changes.updatedAt : new Date().toISOString() })
+  // 任务级定位依据：与本次 #commit 写盘前推进的 mutationRevision 同值（state 此刻仍是旧值）。
+  task.lastMutationRevision = (state.mutationRevision || 0) + 1
   const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消', stopped: '任务已停止' }
   const events = task.events || []
   const deliveryError = typeof task.deliveryError === 'string' ? task.deliveryError : task.deliveryError?.message || ''
@@ -341,9 +352,16 @@ export class TaskStore {
         recovered.eventSequence = lastEventSeq
         changed = true
       }
+      // 1.8.3 增量快照游标：缺失字段只在内存补默认值；有恢复写时再连同修订号一起落盘。
+      if (!Number.isSafeInteger(recovered.mutationRevision)) recovered.mutationRevision = 0
+      if (!Number.isSafeInteger(recovered.snapshotGeneration)) recovered.snapshotGeneration = 1
+      if (!Number.isSafeInteger(recovered.baseSeq)) recovered.baseSeq = recovered.eventSequence || 0
+      const recoveryRevision = recovered.mutationRevision + 1
+      const recoveredTaskIds = new Set()
       for (const task of recovered.tasks) {
         if (!Number.isSafeInteger(task.sequence)) {
           task.sequence = ++recovered.sequence
+          recoveredTaskIds.add(task.id)
           changed = true
         }
         if (task.status === 'dispatching' || task.status === 'dispatched') {
@@ -358,6 +376,7 @@ export class TaskStore {
             reason: 'startup-recovery',
             deliveryError: task.deliveryError,
           }, now)
+          recoveredTaskIds.add(task.id)
           changed = true
         }
         if (['completed', 'failed'].includes(task.status) && task.notificationStatus === 'sending') {
@@ -376,10 +395,18 @@ export class TaskStore {
             reason: 'startup-recovery',
             notificationError: task.notificationError,
           }, now)
+          recoveredTaskIds.add(task.id)
           changed = true
         }
       }
-      if (changed) await this.#write(recovered)
+      if (changed) {
+        // 先推进再落盘：写盘失败时 #state 保持未加载，磁盘与内存都不出现半截修订号。
+        recovered.mutationRevision = recoveryRevision
+        for (const task of recovered.tasks) if (recoveredTaskIds.has(task.id)) task.lastMutationRevision = recoveryRevision
+        recovered.snapshotGeneration += 1
+        recovered.baseSeq = recovered.eventSequence || 0
+        await this.#write(recovered)
+      }
       // N1 启动对账：trash 里有、tasks 里还在的是假 tombstone（trash 已写而 tasks 未写，或恢复后崩溃）。
       // 对账只删假条目、不碰 taskEvents/eventSequence；写盘失败直接抛出，保持 #loaded=false（fail closed）。
       const liveIds = new Set(recovered.tasks.map(task => task.id))
@@ -406,6 +433,13 @@ export class TaskStore {
       const next = clone(this.#state)
       const result = mutator(next)
       if (result?.changed === false) return clone(result.value)
+      // 1.8.3：mutator 返回且确实要写盘后、#write 之前递增修订号；写盘失败 #state 与磁盘都不推进。
+      // 普通提交只增 mutationRevision；结构性重置（remove）才递增 snapshotGeneration 并把 baseSeq 推到当时 latestSeq。
+      next.mutationRevision = (this.#state.mutationRevision || 0) + 1
+      if (result?.structural === true) {
+        next.snapshotGeneration = (this.#state.snapshotGeneration || 1) + 1
+        next.baseSeq = next.eventSequence || 0
+      }
       await this.#write(next)
       this.#state = next
       return clone(result?.value)
@@ -430,6 +464,25 @@ export class TaskStore {
     return this.#exclusive(async () => {
       if (!this.#loaded) throw new Error('session-collab task store is not initialized')
       return this.#state.eventSequence || 0
+    })
+  }
+
+  // 1.8.3 增量快照读取：单次 #exclusive 内原子返回任务浅拷贝与游标元数据，不等待模型目录或投影。
+  // lastEventSeq 由内存里的 taskEvents 按 taskId 聚合最新 seq，只挂在返回的浅拷贝上，不落盘。
+  async snapshotRead() {
+    return this.#exclusive(async () => {
+      if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      const state = this.#state
+      const latestSeq = state.eventSequence || 0
+      const lastEventSeq = new Map()
+      for (const event of Array.isArray(state.taskEvents) ? state.taskEvents : []) lastEventSeq.set(event.taskId, event.seq)
+      return {
+        tasks: state.tasks.map(task => ({ ...task, lastEventSeq: lastEventSeq.get(task.id) || 0 })),
+        latestSeq,
+        baseSeq: Number.isSafeInteger(state.baseSeq) ? state.baseSeq : latestSeq,
+        snapshotGeneration: Number.isSafeInteger(state.snapshotGeneration) ? state.snapshotGeneration : 1,
+        mutationRevision: Number.isSafeInteger(state.mutationRevision) ? state.mutationRevision : 0,
+      }
     })
   }
 
@@ -529,6 +582,7 @@ export class TaskStore {
         createdAt: now,
         updatedAt: now,
         notificationStatus: 'none',
+        lastMutationRevision: (state.mutationRevision || 0) + 1,
         events: [{ id: randomUUID(), at: now, type: 'created', title: '发起委托', text: input.task, sessionId: input.requesterId }],
       }
       state.tasks.push(created)
@@ -570,7 +624,7 @@ export class TaskStore {
       }
       state.tasks.splice(index, 1)
       // taskEvents 是只追加的全局日志：删任务行不能删事件、不能重排或消耗 seq（M1/C1/N3）。
-      return { value: { changed: true, task } }
+      return { value: { changed: true, task }, structural: true }
     })
   }
 
@@ -606,6 +660,9 @@ export class TaskStore {
       if (!removed.length) return { removed: 0, ids: [], retained: candidates.length }
       const nextState = clone(this.#state)
       nextState.tasks = nextState.tasks.filter(task => !removeIds.has(task.id))
+      nextState.mutationRevision = (nextState.mutationRevision || 0) + 1
+      nextState.snapshotGeneration = (nextState.snapshotGeneration || 1) + 1
+      nextState.baseSeq = nextState.eventSequence || 0
       await this.#write(nextState)
       this.#state = nextState
       return { removed: removed.length, ids: removed, retained: candidates.length - removed.length }
@@ -694,6 +751,9 @@ export class TaskStore {
         const removedIds = new Set(actual.map(task => task.id))
         const nextState = clone(this.#state)
         nextState.tasks = nextState.tasks.filter(task => !removedIds.has(task.id))
+        nextState.mutationRevision = (nextState.mutationRevision || 0) + 1
+        nextState.snapshotGeneration = (nextState.snapshotGeneration || 1) + 1
+        nextState.baseSeq = nextState.eventSequence || 0
         try {
           await this.#write(nextState)
         } catch (error) {
@@ -766,6 +826,9 @@ export class TaskStore {
       }
       nextTrash.batches = nextTrash.batches.filter(batch => batch.items.length > 0)
       if (!touched) return { restored: 0, restoredTaskIds, skipped, conflicts }
+      nextState.mutationRevision = (nextState.mutationRevision || 0) + 1
+      nextState.snapshotGeneration = (nextState.snapshotGeneration || 1) + 1
+      nextState.baseSeq = nextState.eventSequence || 0
       await this.#write(nextState)
       try {
         await this.#writeTrash(nextTrash)

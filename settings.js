@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -54,6 +54,8 @@ const READ_ONLY_MIGRATION_ERROR_CODES = new Set(['EACCES', 'EROFS', 'EBUSY', 'EP
 const LEGACY_STATE_MARKERS = Symbol('legacyStateMarkers')
 const DEFAULT_FILE_OPS = { readFile, writeFile, rename, rm, mkdir }
 const migratedStateCache = new Map()
+// 1.8.3：默认文件 IO 下的读路径内存快路径，用 mtime+size 做轻量校验；自定义 fileOps（测试/只读夹具）不走缓存。
+const stateFastCache = new Map()
 const MAX_PINNED_COLLABORATIONS = 256
 const MAX_RELATION_KEY_LENGTH = 600
 const MAX_WORKSPACE_POLICIES = 256
@@ -441,7 +443,7 @@ export function resolveReviewStateFile(config = {}) {
 }
 
 function blankState(config) {
-  return { version: FORMAT_VERSION, schemaVersion: STATE_SCHEMA_VERSION, settings: initialSettings(config), requests: [] }
+  return { version: FORMAT_VERSION, schemaVersion: STATE_SCHEMA_VERSION, settings: initialSettings(config), requests: [], settingsFileGeneration: 0 }
 }
 
 function validateState(value, config) {
@@ -450,6 +452,9 @@ function validateState(value, config) {
   }
   if (value.schemaVersion !== undefined && value.schemaVersion !== STATE_SCHEMA_VERSION) {
     throw new TypeError('review state has an unsupported schemaVersion')
+  }
+  if (value.settingsFileGeneration !== undefined && (!Number.isSafeInteger(value.settingsFileGeneration) || value.settingsFileGeneration < 0)) {
+    throw new TypeError('review state settings file generation is invalid')
   }
   const rawSettings = value.settings && typeof value.settings === 'object' && !Array.isArray(value.settings) ? value.settings : {}
   const markers = {
@@ -467,6 +472,7 @@ function validateState(value, config) {
     version: FORMAT_VERSION,
     ...(value.schemaVersion === STATE_SCHEMA_VERSION ? { schemaVersion: STATE_SCHEMA_VERSION } : {}),
     settings,
+    settingsFileGeneration: value.settingsFileGeneration ?? 0,
     requests: value.requests,
   }
   Object.defineProperty(state, LEGACY_STATE_MARKERS, { value: markers, enumerable: false })
@@ -517,21 +523,53 @@ function withFileLock(file, operation) {
 
 async function writeState(file, state, config) {
   const io = fileOps(config)
+  // settingsFileGeneration 随 settings.json 原子落盘：写盘成功后才在调用方持有的 state 上生效。
+  const next = { ...state, settingsFileGeneration: (Number.isSafeInteger(state.settingsFileGeneration) ? state.settingsFileGeneration : 0) + 1 }
   await io.mkdir(path.dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await io.writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+    await io.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
     await io.rename(temporary, file)
   } catch (error) {
     await io.rm(temporary, { force: true }).catch(() => {})
     throw error
   }
+  state.settingsFileGeneration = next.settingsFileGeneration
+}
+
+async function stateSignature(file) {
+  try {
+    const info = await stat(file)
+    return `${info.mtimeMs}:${info.size}`
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 'missing'
+    throw error
+  }
+}
+
+function cacheState(file, state, signature) {
+  stateFastCache.set(file, { signature, state: structuredClone(state) })
+}
+
+// rpc 组合 snapshot generation 的 settings 分量；只读内存快路径，不回读磁盘。
+export function settingsFileGeneration(config = {}) {
+  const file = resolveReviewStateFile(config)
+  const cached = stateFastCache.get(file) || migratedStateCache.get(file)
+  return Number.isSafeInteger(cached?.state?.settingsFileGeneration ?? cached?.settingsFileGeneration)
+    ? (cached?.state?.settingsFileGeneration ?? cached?.settingsFileGeneration)
+    : 0
 }
 
 export async function loadReviewState(config = {}) {
   const file = resolveReviewStateFile(config)
   return withFileLock(file, async () => {
     if (migratedStateCache.has(file)) return structuredClone(migratedStateCache.get(file))
+    const useFastPath = !config?.fileOps
+    if (useFastPath) {
+      const signature = await stateSignature(file)
+      const cached = stateFastCache.get(file)
+      if (cached && cached.signature === signature) return structuredClone(cached.state)
+    }
     const state = await readState(file, config)
     if (migrateLegacyRuntimeSettings(state)) {
       try {
@@ -542,6 +580,7 @@ export async function loadReviewState(config = {}) {
         migratedStateCache.set(file, structuredClone(state))
       }
     }
+    if (useFastPath) cacheState(file, state, await stateSignature(file))
     return structuredClone(state)
   })
 }
@@ -556,6 +595,7 @@ export async function updateReviewState(config = {}, update) {
     state.settings = normalizeSettings(state.settings)
     await writeState(file, state, config)
     migratedStateCache.delete(file)
+    if (!config?.fileOps) cacheState(file, state, await stateSignature(file))
     return structuredClone(result)
   })
 }

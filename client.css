@@ -12,6 +12,7 @@
   --ty-rail: #102027;
   --ty-header: #112027;
   --ty-inspector: #172a32;
+  --ty-flow-soft: rgba(164, 212, 191, .2);
   --ty-radius: 8px;
   --ty-font: var(--font-sans, "Segoe UI", "Microsoft YaHei", sans-serif);
   box-sizing: border-box;
@@ -32,6 +33,7 @@
   --ty-rail: #e8e9df;
   --ty-header: #efebdf;
   --ty-inspector: #eceedf;
+  --ty-flow-soft: rgba(33, 99, 79, .16);
   color-scheme: light;
 }
 .ty-root[data-theme="paper"] .ty-top { border-bottom: 2px solid #89977e; }
@@ -49,6 +51,7 @@
   --ty-rail: #cadbd4;
   --ty-header: #d0dfd8;
   --ty-inspector: #d1e0d9;
+  --ty-flow-soft: rgba(45, 101, 91, .16);
   color-scheme: light;
 }
 .ty-root[data-theme="mist"] .ty-top { background: linear-gradient(110deg, #cbded4, #e8efeb); }
@@ -112,6 +115,7 @@
 .ty-event:last-child { border-left-color: transparent; padding-bottom: 0; }
 .ty-event::before { content: ""; position: absolute; left: -5px; top: 6px; width: 9px; height: 9px; border: 2px solid var(--ty-jade); border-radius: 50%; background: var(--ty-paper); }
 .ty-event-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.ty-event-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0; }
 .ty-event time { flex: 0 0 auto; color: var(--ty-muted); font-size: 12px; }
 .ty-prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; max-width: 76ch; font-size: 14px; }
 .ty-event-detail { padding: 12px 16px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); }
@@ -243,22 +247,42 @@
 .ty-chat-notice { color: var(--ty-jade); }
 .ty-chat-empty { color: var(--ty-muted); font-size: 13px; }
 .ty-chat .ty-button-danger { color: var(--ty-alert); }
+/* 1.8.3 工作流图：按协作关系分泳道 + SVG 连线/方向箭头；颜色全部走三主题变量。 */
 .ty-workflow { display: grid; gap: 8px; margin: 0 0 16px; padding: 12px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); min-width: 0; }
 .ty-inspector .ty-workflow { margin-bottom: 16px; }
 .ty-workflow-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ty-workflow-head h4 { margin: 0; font-size: 13px; letter-spacing: .02em; }
 .ty-workflow-focus { color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
-.ty-workflow-scroll { overflow-x: auto; padding-bottom: 4px; }
+.ty-workflow-scroll { overflow-x: auto; padding-bottom: 4px; max-width: 100%; }
 .ty-workflow-canvas { position: relative; }
-.ty-workflow-node { position: absolute; display: grid; gap: 4px; align-content: start; text-align: left; padding: 8px 10px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-paper); color: var(--ty-ink); overflow: hidden; }
-.ty-workflow-node[aria-pressed="true"] { border-color: var(--ty-jade); }
+.ty-workflow-edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.ty-workflow-edge { fill: none; stroke: var(--ty-line); stroke-width: 1.6; stroke-linecap: round; transition: stroke .2s ease; }
+.ty-workflow-edge[data-same-row="true"] { stroke: var(--ty-jade); }
+.ty-workflow-arrow { fill: var(--ty-jade); }
+.ty-workflow-lane-label { position: absolute; left: 0; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 8px; border-left: 2px solid var(--ty-line); color: var(--ty-muted); font-size: 11px; line-height: 1.35; overflow: hidden; }
+.ty-workflow-lane-source, .ty-workflow-lane-target { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ty-workflow-lane-arrow { color: var(--ty-jade); font-size: 12px; line-height: 1; }
+.ty-workflow-node { position: absolute; display: grid; gap: 4px; align-content: start; text-align: left; padding: 8px 10px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-paper); color: var(--ty-ink); overflow: hidden; transition: border-color .2s ease, background .2s ease, box-shadow .2s ease; }
+.ty-workflow-node:hover { background: var(--ty-hover); }
+.ty-workflow-node[aria-pressed="true"], .ty-workflow-node[data-focus="true"] { border-color: var(--ty-jade); background: var(--ty-surface); box-shadow: 0 0 0 2px var(--ty-flow-soft), inset 3px 0 0 var(--ty-jade); }
 .ty-workflow-node[data-active="true"] { border-left: 3px solid var(--ty-jade); }
 .ty-workflow-node[data-attention="true"] { border-left: 3px solid var(--ty-alert); }
+.ty-workflow-node[data-status="completed"] .ty-workflow-title { color: var(--ty-jade); }
+.ty-workflow-node[data-status="failed"] .ty-workflow-title, .ty-workflow-node[data-status="delivery-unknown"] .ty-workflow-title { color: var(--ty-alert); }
+.ty-workflow-node[data-status="cancelled"] .ty-workflow-title, .ty-workflow-node[data-status="stopped"] .ty-workflow-title { color: var(--ty-muted); }
 .ty-workflow-title { font-size: 13px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ty-workflow-meta { display: flex; flex-wrap: wrap; gap: 4px; }
 .ty-workflow-chip { display: inline-flex; align-items: center; max-width: 100%; padding: 1px 6px; border: 1px solid var(--ty-line); border-radius: 999px; color: var(--ty-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ty-workflow-chip[data-tone="active"] { color: var(--ty-jade); border-color: var(--ty-jade); }
 .ty-workflow-chip[data-tone="error"] { color: var(--ty-alert); border-color: var(--ty-alert); }
+.ty-workflow-chip[data-phase-chip="true"] { color: var(--ty-ink); border-color: var(--ty-jade); }
+.ty-workflow-chip[data-notice-chip="true"] { color: var(--ty-ink); }
 .ty-workflow-budget { color: var(--ty-ink); }
+.ty-workflow-event { display: block; max-width: 100%; color: var(--ty-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ty-rail-pager { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 10px; }
+.ty-rail-pager .ty-rail-page { min-height: 44px; min-width: 44px; flex: 1 1 0; padding: 6px 8px; font-size: 13px !important; }
+.ty-rail-pager .ty-rail-page:disabled { opacity: .5; }
+.ty-rail-pageinfo { flex: 0 0 auto; color: var(--ty-muted); font-size: 12px; white-space: nowrap; }
 @media (max-width: 700px) {
   .ty-chat { margin: 12px 16px 20px; padding: 14px; }
   .ty-chat-body { grid-template-columns: 1fr; }

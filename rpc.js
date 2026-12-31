@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
-import { COLLAB_PROACTIVITY_LEVELS, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies } from './settings.js'
+import { COLLAB_PROACTIVITY_LEVELS, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies, settingsFileGeneration } from './settings.js'
+import { TASK_EVENT_API_VERSION } from './session-api.js'
 import { normalizeModelRoute } from './collab-role-config.js'
 import { normalizeCleanupScope } from './archive-cleanup.js'
 
@@ -432,6 +433,24 @@ function projectResult(value, state) {
   if (changedFiles !== undefined) result.changedFiles = changedFiles
   const openIssues = projectedStrings(value.openIssues, 512, state, 50)
   if (openIssues !== undefined) result.openIssues = openIssues
+  // 1.8.3：completed 任务事件被精简时，最终结果的验证命令/状态/输出仍保留在公开投影里。
+  if (Array.isArray(value.checks)) {
+    if (value.checks.length > 30) state.clipped = true
+    result.checks = value.checks.slice(0, 30).flatMap(row => {
+      if (typeof row === 'string') return [clippedText(row, 512, state)]
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return []
+      const check = {}
+      for (const [key, limit] of [['name', 200], ['status', 64], ['command', 512], ['summary', 1024]]) {
+        const text = clippedText(row[key], limit, state)
+        if (text !== undefined) check[key] = text
+      }
+      if (Number.isSafeInteger(row.exitCode)) check.exitCode = row.exitCode
+      if (Number.isSafeInteger(row.durationMs) && row.durationMs >= 0) check.durationMs = row.durationMs
+      const output = clippedText(row.output, 2048, state)
+      if (output !== undefined) check.output = output
+      return [check]
+    })
+  }
   return result
 }
 
@@ -561,31 +580,235 @@ function projectSessionSummary(ctx, row, state) {
   return session
 }
 
-async function snapshot(ctx, service, reviews, payload, signal) {
-  fields(payload, ['sessionId', 'offset'])
-  if (payload.sessionId !== undefined) sessionId(payload.sessionId)
-  const offset = payload.offset === undefined ? 0 : payload.offset
-  check(Number.isSafeInteger(offset) && offset >= 0, '分页offset应为非负安全整数。')
-  const [candidates, settingsPacket] = await Promise.all([
-    typeof service.store.listReadOnly === 'function' ? service.store.listReadOnly() : service.store.list(),
-    typeof reviews.getSnapshotSettings === 'function' ? reviews.getSnapshotSettings() : reviews.getSettings(),
-  ])
-  const settings = settingsPacket.settings
-  const stats = taskStats(candidates, settings)
-  const stoppedCount = candidates.filter(task => task.status === 'stopped').length
+// 1.8.3 快照增量：generation 是持久二元组 {store, settings}；mutationRevision 每次提交递增并给被改任务打 lastMutationRevision。
+const SNAPSHOT_AREAS = new Set(['all', 'active', 'history'])
+const SNAPSHOT_PAGE_TASKS = 100
+const SNAPSHOT_BUDGET_CHARS = 400000
+const SNAPSHOT_ACTIVE_RECENT = 20
+const SNAPSHOT_ACTIVE_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'stop-requested', 'delivery-unknown'])
+const TASK_EVENT_REPLAY_DEFAULT_LIMIT = 100
+const TASK_EVENT_REPLAY_MAX_LIMIT = 500
+const snapshotStatsCaches = new WeakMap()
+
+function serverDayKey(now = new Date()) {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+// stats 缓存键：两个 generation 分量 + mutationRevision + settingsFingerprint + 服务端本地日。
+// 只缓存基于完整任务集算出的全局 taskStats；任一分量变化、跨日或设置改变都会失效重算。
+function snapshotStats(service, tasks, settings, generation, mutationRevision, now = new Date()) {
+  const key = JSON.stringify([generation.store, generation.settings, mutationRevision, JSON.stringify(settings ?? {}), serverDayKey(now)])
+  let cache = snapshotStatsCaches.get(service)
+  if (!cache) {
+    cache = new Map()
+    snapshotStatsCaches.set(service, cache)
+  }
+  if (cache.has(key)) return { ...cache.get(key) }
+  const stats = taskStats(tasks, settings)
+  const stoppedCount = tasks.filter(task => task.status === 'stopped').length
   if (stoppedCount) {
     stats.current = Math.max(0, stats.current - stoppedCount)
     stats.history += stoppedCount
     stats.needsAttention = Math.max(0, stats.needsAttention - stoppedCount)
   }
-  const result = { tasks: [], sessions: [], settings, stats, autonomyBudget: service.getAutonomyBudget?.({ sourceSessionId: payload.sessionId }), truncated: false, nextOffset: null, capabilities: {
+  cache.clear()
+  cache.set(key, { ...stats })
+  return stats
+}
+
+function snapshotActive(task, settings) {
+  if (task?.status === 'stopped') return false
+  if (SNAPSHOT_ACTIVE_STATUSES.has(task?.status)) return true
+  return classifyTask(task, settings).needsAttention === true
+}
+
+// 默认 area=all 保持原始 append 顺序；area=active 先放进行中/需关注任务再补最近 N 条，area=history 只放历史任务。
+function snapshotCandidates(tasks, settings, area) {
+  if (area === 'history') {
+    return tasks.filter(task => task.status === 'stopped' ? settings.moveCancelledToHistory !== false : classifyTask(task, settings).isHistory)
+  }
+  if (area !== 'active') return tasks
+  const active = tasks.filter(task => snapshotActive(task, settings))
+  const activeIds = new Set(active.map(task => task.id))
+  const recent = tasks
+    .filter(task => !activeIds.has(task.id))
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))
+    .slice(0, SNAPSHOT_ACTIVE_RECENT)
+  return [...active, ...recent]
+}
+
+// 事件精简只对 completed 且源事件 > 50 的任务启用：保留最近 50 条公开事件，并确保最后一条可信
+// result/completed 事件仍在其中（今日完成证据不削弱）。完整公开事件由 task/events/replay 按需展开，
+// 所以这种精简不算快照截断；其它任务保留全部公开事件（仍排除 thinking/reasoning）。
+function publicTaskEvents(task, full = false) {
+  const source = Array.isArray(task?.events) ? task.events : []
+  const visible = source.filter(event => event && typeof event === 'object' && !/thinking|reasoning/i.test(String(event.type || '')))
+  if (!full && task?.status === 'completed' && source.length > 50) {
+    const recent = visible.slice(-50)
+    const completion = [...visible].reverse().find(event => event.type === 'result' || event.type === 'completed')
+    return completion && !recent.includes(completion) ? [completion, ...recent] : recent
+  }
+  return visible
+}
+
+function snapshotIncrementalMeta(payload) {
+  const keys = ['afterSeq', 'generation', 'baseSeq', 'mutationRevision']
+  const present = keys.filter(key => payload[key] !== undefined)
+  if (present.length === 0) return null
+  check(present.length === keys.length, '增量快照需同时提供 afterSeq、generation、baseSeq、mutationRevision。')
+  check(Number.isSafeInteger(payload.afterSeq) && payload.afterSeq >= 0, 'afterSeq 应为非负安全整数。')
+  check(Number.isSafeInteger(payload.baseSeq) && payload.baseSeq >= 0, 'baseSeq 应为非负安全整数。')
+  check(Number.isSafeInteger(payload.mutationRevision) && payload.mutationRevision >= 0, 'mutationRevision 应为非负安全整数。')
+  const generation = payload.generation
+  check(generation && typeof generation === 'object' && !Array.isArray(generation)
+    && Object.keys(generation).every(key => key === 'store' || key === 'settings'), 'generation 仅接受 {store, settings}。')
+  check(Number.isSafeInteger(generation.store) && generation.store >= 0
+    && Number.isSafeInteger(generation.settings) && generation.settings >= 0, 'generation 分量应为非负安全整数。')
+  return {
+    afterSeq: payload.afterSeq, baseSeq: payload.baseSeq, mutationRevision: payload.mutationRevision,
+    generation: { store: generation.store, settings: generation.settings },
+  }
+}
+
+// 增量路径：只投影变更任务与其参与会话，受 100 条 / 400000 字符预算约束；任何截断或投影异常返回 null，
+// 由调用方 resetCursor:true 全量回退。这里只允许 controller.projections，绝不调用 controller.list()。
+async function incrementalSnapshot(ctx, service, payload, signal, state) {
+  const { allTasks, settings, stats, capabilities, autonomyBudget, generation, baseSeq, latestSeq, mutationRevision, incremental } = state
+  const controller = hostService(ctx, 'sessionController')
+  const changed = allTasks.filter(task => (task.lastEventSeq ?? 0) > incremental.afterSeq || (task.lastMutationRevision ?? 0) > incremental.mutationRevision)
+  if (changed.length > SNAPSHOT_PAGE_TASKS) return null
+  const result = {
+    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities,
+    generation, baseSeq, latestSeq, mutationRevision, resetCursor: false, afterSeq: latestSeq,
+  }
+  if (payload.sessionId !== undefined && typeof service.chats?.summaryFor === 'function') {
+    try {
+      result.chats = await service.chats.summaryFor(payload.sessionId)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-collab: snapshot chat summary failed: ${error?.message || error}`)
+    }
+  }
+  if (changed.length === 0) return result
+  const nextOffsetReserve = String(Number.MAX_SAFE_INTEGER).length - 'null'.length
+  let remaining = SNAPSHOT_BUDGET_CHARS - JSON.stringify(result).length - nextOffsetReserve
+  const append = (rows, item) => {
+    const size = JSON.stringify(item).length + 1
+    if (size > remaining) return false
+    remaining -= size
+    rows.push(item)
+    return true
+  }
+  const participantIds = new Set()
+  for (const task of changed) for (const id of participants(task)) if (typeof id === 'string' && id) participantIds.add(id)
+  const rows = new Map()
+  const ids = [...participantIds]
+  const concurrency = Math.min(SUMMARY_CONCURRENCY, ids.length)
+  let next = 0
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (true) {
+      const index = next++
+      if (index >= ids.length) return
+      const id = ids[index]
+      const projection = await withSummaryTimeout(controller.projections({ sessionId: id }, signal))
+      if (projection !== undefined && projection !== null) rows.set(id, targetedSummaryRow(ctx, id, projection))
+    }
+  })
+  await Promise.all(workers)
+  const linked = new Set()
+  for (const task of changed) {
+    const taskState = { clipped: false }
+    const item = projectTask(task, taskState, settings)
+    if (taskState.clipped) return null
+    for (const id of new Set(participants(item).filter(value => typeof value === 'string' && value))) {
+      const row = rows.get(id)
+      if (!row || linked.has(id)) continue
+      linked.add(id)
+      const sessionState = { clipped: false }
+      const summary = projectSessionSummary(ctx, row, sessionState)
+      if (sessionState.clipped || !append(result.sessions, summary)) return null
+    }
+    const events = []
+    const eventState = { clipped: false }
+    let eventBytes = 0
+    for (const event of publicTaskEvents(task)) {
+      const projected = projectEvent(event, eventState)
+      if (projected === undefined) continue
+      const size = JSON.stringify(projected).length + 1
+      if (eventBytes + size > remaining) return null
+      eventBytes += size
+      events.push(projected)
+    }
+    if (eventState.clipped) return null
+    item.events = events
+    if (!append(result.tasks, item)) return null
+    remaining -= eventBytes
+  }
+  return result
+}
+
+async function snapshot(ctx, service, reviews, payload, signal) {
+  fields(payload, ['sessionId', 'offset', 'afterSeq', 'generation', 'baseSeq', 'mutationRevision', 'area'])
+  if (payload.sessionId !== undefined) sessionId(payload.sessionId)
+  const offset = payload.offset === undefined ? 0 : payload.offset
+  check(Number.isSafeInteger(offset) && offset >= 0, '分页offset应为非负安全整数。')
+  const area = payload.area === undefined ? 'all' : payload.area
+  check(typeof area === 'string' && SNAPSHOT_AREAS.has(area), '快照范围 area 无效。')
+  const incremental = snapshotIncrementalMeta(payload)
+  if (incremental) check(offset === 0 && area === 'all', '增量快照只用于默认分区的首屏请求。')
+  const [storeSnapshot, settingsPacket] = await Promise.all([
+    typeof service.store.snapshotRead === 'function'
+      ? service.store.snapshotRead()
+      : (async () => {
+        const tasks = typeof service.store.listReadOnly === 'function' ? await service.store.listReadOnly() : await service.store.list()
+        return { tasks, latestSeq: 0, baseSeq: 0, snapshotGeneration: 1, mutationRevision: 0 }
+      })(),
+    typeof reviews.getSnapshotSettings === 'function' ? reviews.getSnapshotSettings() : reviews.getSettings(),
+  ])
+  const settings = settingsPacket.settings
+  const allTasks = Array.isArray(storeSnapshot.tasks) ? storeSnapshot.tasks : []
+  const latestSeq = Number.isSafeInteger(storeSnapshot.latestSeq) ? storeSnapshot.latestSeq : 0
+  const baseSeq = Number.isSafeInteger(storeSnapshot.baseSeq) ? storeSnapshot.baseSeq : latestSeq
+  const mutationRevision = Number.isSafeInteger(storeSnapshot.mutationRevision) ? storeSnapshot.mutationRevision : 0
+  const generation = {
+    store: Number.isSafeInteger(storeSnapshot.snapshotGeneration) ? storeSnapshot.snapshotGeneration : 1,
+    settings: settingsFileGeneration({ stateFile: service.store.filePath }),
+  }
+  const stats = snapshotStats(service, allTasks, settings, generation, mutationRevision)
+  const capabilities = {
     createReview: typeof reviews.create === 'function',
     taskActions: typeof service.tools.cancel === 'function' && typeof service.tools.recover === 'function',
     stopTasks: typeof service.tools.stop === 'function',
     relationshipActions: true,
-  } }
+  }
+  const autonomyBudget = service.getAutonomyBudget?.({ sourceSessionId: payload.sessionId })
+  const controller = hostService(ctx, 'sessionController')
+  if (incremental) {
+    // 增量条件写死：两个 generation 分量与 baseSeq 完全匹配、afterSeq 落在 [baseSeq, latestSeq]、有 projections。
+    const eligible = incremental.generation.store === generation.store
+      && incremental.generation.settings === generation.settings
+      && incremental.baseSeq === baseSeq
+      && baseSeq <= incremental.afterSeq && incremental.afterSeq <= latestSeq
+      && typeof controller?.projections === 'function'
+    if (eligible) {
+      try {
+        const delta = await incrementalSnapshot(ctx, service, payload, signal, {
+          allTasks, settings, stats, capabilities, autonomyBudget, generation, baseSeq, latestSeq, mutationRevision, incremental,
+        })
+        if (delta) return delta
+      } catch (error) {
+        ctx.logger?.warn?.(`session-collab: incremental snapshot fell back to full: ${error?.message || error}`)
+      }
+    }
+  }
+  // 默认全量（含连续 offset 分页与 area opt-in）；增量不满足、被截断或投影异常都回退到这里并 resetCursor:true。
+  const candidates = snapshotCandidates(allTasks, settings, area)
+  const result = {
+    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities,
+    generation, baseSeq, latestSeq, mutationRevision, resetCursor: true, afterSeq: latestSeq,
+    ...(area === 'all' ? {} : { area }),
+  }
   const nextOffsetReserve = String(Number.MAX_SAFE_INTEGER).length - 'null'.length
-  let remaining = 400000 - JSON.stringify(result).length - nextOffsetReserve
+  let remaining = SNAPSHOT_BUDGET_CHARS - JSON.stringify(result).length - nextOffsetReserve
   function append(rows, item) {
     const size = JSON.stringify(item).length + 1
     if (size > remaining) return false
@@ -688,11 +911,8 @@ async function snapshot(ctx, service, reviews, payload, signal) {
       result.truncated = true
       break
     }
-    const sourceEvents = Array.isArray(task.events) ? task.events : []
-    if (sourceEvents.length > 50) result.truncated = true
     const recent = item.events
-    for (const event of sourceEvents.slice(-50).reverse()) {
-      if (/thinking|reasoning/i.test(event?.type)) continue
+    for (const event of publicTaskEvents(task).reverse()) {
       const eventState = { clipped: false }
       const projected = projectEvent(event, eventState)
       if (projected === undefined) continue
@@ -1055,7 +1275,45 @@ async function archiveRestore(service, payload) {
   return service.restoreArchiveTasks(batchId !== undefined ? { batchId } : { taskId })
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
+// 1.8.3 受控只读事件回放：按任务展开被快照精简掉的完整公开事件。
+// 游标 after 是本任务公开事件列表（已排除 thinking/reasoning）的下标；latestSeq 是该列表的最新游标。
+// 返回形状沿用 taskEvents.replay 的 version/events/after/taskId/nextCursor/latestSeq/hasMore 命名，但不改 sessionApi.taskEvents.replay。
+async function replayTaskPublicEvents(service, payload) {
+  fields(payload, ['taskId', 'after', 'limit'])
+  const taskId = text(payload.taskId, 'taskId', 256)
+  const after = payload.after === undefined ? 0 : payload.after
+  check(Number.isSafeInteger(after) && after >= 0, 'after 应为非负安全整数。')
+  const limit = payload.limit === undefined ? TASK_EVENT_REPLAY_DEFAULT_LIMIT : payload.limit
+  check(Number.isSafeInteger(limit) && limit >= 1 && limit <= TASK_EVENT_REPLAY_MAX_LIMIT, `limit 应为 1 到 ${TASK_EVENT_REPLAY_MAX_LIMIT} 的整数。`)
+  const storeSnapshot = typeof service.store.snapshotRead === 'function'
+    ? await service.store.snapshotRead()
+    : { tasks: await service.store.list(), latestSeq: 0, snapshotGeneration: 1 }
+  const task = storeSnapshot.tasks.find(row => row.id === taskId)
+  check(task, '未找到对应协作任务。', 'not-found')
+  const publicEvents = publicTaskEvents(task, true)
+  const page = publicEvents.slice(after, after + limit)
+  const state = { clipped: false }
+  const events = page.flatMap(event => {
+    const projected = projectEvent(event, state)
+    return projected === undefined ? [] : [projected]
+  })
+  const consumed = after + page.length
+  return {
+    version: TASK_EVENT_API_VERSION,
+    events,
+    after,
+    taskId,
+    nextCursor: consumed,
+    latestSeq: publicEvents.length,
+    hasMore: consumed < publicEvents.length,
+    generation: {
+      store: Number.isSafeInteger(storeSnapshot.snapshotGeneration) ? storeSnapshot.snapshotGeneration : 1,
+      settings: settingsFileGeneration({ stateFile: service.store.filePath }),
+    },
+  }
+}
+
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
 const INVALID_RPC_ID = 'invalid-request'
 
 async function peerChatActor(service, payload) {
@@ -1174,6 +1432,7 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
       case 'task/cleanup-stale': return cleanupStaleTasks(service, payload)
       case 'task/archive-cleanup': return archiveCleanup(service, payload)
       case 'task/archive-restore': return archiveRestore(service, payload)
+      case 'task/events/replay': return replayTaskPublicEvents(service, payload)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'peer_chat_send': return peerChatSend(service, payload)
       case 'peer_chat_read': return peerChatRead(service, payload)

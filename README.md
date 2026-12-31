@@ -10,8 +10,8 @@
 
 ## 当前发布
 
-- 当前：**v1.8.2**（历史档案清理：预览 token/脱敏备份/回收站撤销/恢复幂等/全局 seq 保留、cleanup-stale 原子白名单、`deletedTaskIds`）；基线 v1.8.1（统一会话运行时 A+C、角色覆盖、4 分组设置页与显眼设置入口、Peer Chat role-session 兼容补丁）。
-- 验证：带宿主 env `npm test` 555/555（0 fail / 0 skip）；隔离 UI 验收 222/222；host-rpc 验收通过（见「本地验证」）。
+- 当前：**v1.8.3**（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级、按需加载更早公开事件）；基线 v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
+- 验证：带宿主 env `npm test` 584/584（0 fail / 0 skip）；隔离 UI 验收 243/243；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 
 ## Peer Chat 与工作流图（1.8.0）
@@ -94,6 +94,19 @@ DSH 设置页中的「同砚」可持久调节：审查供应商、模型、路�
 - **GC**：启动后一次性 unref 惰性扫描 + trash 变更时惰性清理 `retainedUntil` 已过的批次；无常驻定时器。「清空回收站」写死为只清过期条目：`{action:'purge-expired', dryRun:true}` 预览，`{action:'purge-expired', confirm:true, expectedCount}` 执行（数量不一致返回 `conflict`），不做全清；UI 第一次点击只进入确认态并显示确认提示，第二次点击才发请求。`{action:'trash-list'}` 读取脱敏回收站清单。
 - **UI**：历史档案页提供独立的「清理历史档案」入口 → 范围面板（全部历史 / 早于 N 天 / 按状态列表）→ 预览（确切数量、状态分布、日期分布 `dateDistribution`、受保护/跳过原因）→ 确切数量确认按钮（回传 `previewToken`；`conflict` 后清除预览要求重新预览）→ 结果（已清理/保留/备份路径/撤销本次清理）→ 回收站清单（脱敏字段 + 逐条恢复 + 仅清空已过期，清空需二次确认）。受保护范围在 UI 明示，不提供放开勾选；390px 布局与三主题可用，focus-visible 沿用全局样式。
 
+## 增量快照与工作流图（1.8.3）
+
+- **默认 snapshot 零改**：不带 opt-in 字段的请求仍是连续 `offset` 全量分页（100 条/页、400000 字符预算、全局 stats、首屏 `onPartial`），响应只附加 `generation:{store,settings}`、`baseSeq`、`latestSeq`、`mutationRevision`、`resetCursor`、`afterSeq`。全量响应 `resetCursor:true` 且 `afterSeq=latestSeq`，客户端据此重建基线。
+- **增量 opt-in**：请求同时带 `afterSeq`、`generation`、`baseSeq`、`mutationRevision`（字段白名单严格）。仅当两个 generation 分量与 `baseSeq` 完全匹配、`baseSeq <= afterSeq <= latestSeq` 且有 `controller.projections` 时返回 `resetCursor:false` 的增量：`(lastEventSeq > afterSeq) ∪ (lastMutationRevision > clientMutationRevision)` 的变更任务完整公开投影（内部字段被 `projectTask` 剥离）+ 变更参与者摘要 + 全局权威 stats/settings/autonomyBudget。增量受 100 条/400000 字符预算，截断/投影异常/超时/无 projections/legacy 回退一律 `resetCursor:true` 全量；增量只走 `controller.projections`，不调用 `controller.list()`。删除/清理/恢复靠 `generation.store` 变化全量重建，不建墓碑、不补事件。
+- **持久游标**：`tasks.json` 的 `mutationRevision`（每次写盘前递增，失败不推进）、`snapshotGeneration`/`baseSeq`（仅 init 恢复、remove、cleanup、archive-cleanup/restore 等结构性重置递增）与任务级 `lastMutationRevision`；`snapshotRead()` 单次 `#exclusive` 原子返回 tasks 浅拷贝 + 游标元数据 + 内存聚合 `lastEventSeq`（不落盘）。`taskEvents`/`eventSequence` 与 `replayTaskEvents` 形状零改。`settings.json` 的 `settingsFileGeneration` 随每次原子写盘递增，读路径走 mtime+size 校验的内存快路径。
+- **stats 缓存**：键 `(generation.store, generation.settings, mutationRevision, settingsFingerprint, serverDayKey)`，服务端本地日跨 0 点失效；只缓存完整全量 `taskStats`。
+- **事件精简**：仅 `completed` 且源事件 > 50 的任务：保留 `completedAt`、`result.summary/changedFiles/openIssues/checks`、最后一条可信 `result/completed` 事件与最近 50 条公开事件，且不再标记 `truncated`；其它任务保留全部公开事件；`thinking/reasoning` 一律排除。完整公开事件用 `task/events/replay`（只读，字段严格 `{taskId, after?, limit?}`，limit 1..500，返回 `version/events/after/taskId/nextCursor/latestSeq/hasMore/generation`）。
+- **area opt-in**：`snapshot` 可选 `area:'active'|'history'`（默认 `all`）。`active` 用 `classifyTask` 取进行中/需关注任务再补最近 20 条其它任务；`history` 只取历史任务；各自独立 offset 游标，stats 始终为全局权威值；不能与增量字段混用。
+- **客户端轮询**：有活跃/待关注任务时 2–5 秒（`clamp(pollIntervalMs,2000,5000)`，缺失默认 3000），无活跃 30 秒（`max(pollIntervalMs,30000)`）；`visibilitychange` 隐藏停表、可见清旧 timer 并立即刷新；连续错误指数退避 1s→30s 且保留上次成功数据；创建/动作/回传后立即刷新；卸载清理 timer/监听。旧服务端（响应无游标元数据）自动保持纯全量分页。
+- **TaskRail 50 条分页**：DOM 窗口化（非虚拟滚动），保留 `nav.ty-task-list`、按钮结构、`aria-current`、`data-list-count`（总数）与稳定 key；翻页按钮 ≥44px，选中项由上层保存，翻页不清空详情/Inspector。
+- **工作流图**：`buildWorkflowGraph` 语义不变（≤11 节点、≤8 组、phase/notification/autonomyBudget/当前组/当前任务），新增最近公开事件 chip；`workflowLayout` 改为每个协作关系一条泳道、关系内按时间正序、最多 4 列换行；`WorkflowGraph` 用 SVG `<path class="ty-workflow-edge">` + `marker` 方向箭头连接真实节点，泳道标签显示 source → target，状态色/当前高亮/焦点样式走三主题变量，390px 横向滚动、`prefers-reduced-motion` 关闭过渡、`focus-visible` 保留；顶部状态条复用 1.8.1 结构，未读角标只在 `snapshot.chats.unreadTotal>0` 时出现。
+- **基准**：`node test/snapshot-benchmark.mjs` 在隔离临时目录构造 1200 任务（1000 completed + 200 active/attention，60–80 事件/任务），用真实 TaskStore + rpc snapshot 路由、夹具 `projections` 实测：全量首屏 33 页/1200 任务/约 15.7MB；无活跃 30s 轮询 10 RPC/5min（基线模型 60×33=1980 RPC，降 99.5%）；有活跃增量 P95≈22ms、P99≈28ms、最大 ≈20KB、CPU 降 98.6%、projections 2 次/轮且并发 ≤2、`list=0`、`resetCursor=0`、`TASK_EVENT_GAP=0`。
+
 ## 模型可用的工具
 
 - `peer_chat_send` / `peer_chat_read` / `peer_chat_threads`：同级对话消息（1.8.0）；与任务账本隔离，显式回复，不自动捕获目标最终回复。
@@ -119,4 +132,7 @@ npm pack --dry-run --json
 
 1.8.2 实测（本仓库 HEAD 12e92c6 + 未提交改动）：带宿主 env `npm test` 555/555（0 失败/0 跳过）；隔离 UI 验收 222/222（React 19.3.1，含历史档案清理入口分离、预览/确认/结果/撤销/回收站、日期分布与清空回收站二次确认、390px 与三主题）；0.3.0-rc.5 参考宿主 RPC 合同通过（含新端点 403 矩阵与参数边界）；`node --check archive-cleanup.js store.js runtime.js rpc.js client.js session-api.js index.js` 通过。真实宿主隔离 smoke（隔离 DSH_HOME/临时 profile）由主会话/人工执行，本任务未执行。
 
-当前版本 `v1.8.2` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收与语法检查并已提交发布。真实宿主隔离 smoke（清理→备份路径→撤销→重启对账/GC→经纬 replay `deletedTaskIds`→seq 连续；以及 1.8.1 的旧档迁移/设置页）需人工执行并记录。1.8.3 的增量快照/资源优化与工作流图视觉升级为下一版目标。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。
+当前版本 `v1.8.3` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收、语法检查与 1200 任务性能基准并已提交发布。真实宿主隔离 smoke（清理→备份路径→撤销→重启对账/GC→经纬 replay `deletedTaskIds`→seq 连续；以及 1.8.1 的旧档迁移/设置页、1.8.3 的真实宿主投影延迟/冷启动）需人工执行并记录。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。
+
+
+1.8.3 实测（最终）：`node test/snapshot-benchmark.mjs` 全部门槛通过（数据见「增量快照与工作流图（1.8.3）」）；隔离 UI 验收 **243/243**（默认 222 项断言零改 + 新增 21 项：状态条/未读角标、工作流 SVG 连线与箭头/泳道/焦点/三主题/390px/reduced-motion、增量 opt-in 与 resetCursor 全量重建、50 条分页与选中保持、visibilitychange 立即刷新）；host-rpc 验收通过（403 矩阵含 `task/events/replay`）；`node --check store.js settings.js rpc.js client.js index.js` 通过；带宿主 env `npm test` **584/584**（含 TaskDetail 按需加载更早公开事件与服务端完整公开事件 replay 回归）。真实宿主 smoke 未执行。

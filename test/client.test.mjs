@@ -1564,3 +1564,212 @@ test('history separates archive cleanup from stale cleanup and walks preview →
   assert.equal(purgeCalls(), 1)
   assert.deepEqual(plain(calls.find(call => call.action === 'purge-expired')), { action: 'purge-expired', confirm: true, expectedCount: 1 })
 })
+
+// ===== 1.8.3：增量快照合并、自适应轮询、50 条分页、工作流图 SVG 流程示意 =====
+const withCursor = (page, extra = {}) => ({ ...page, generation: { store: 2, settings: 3 }, baseSeq: 0, latestSeq: 4, mutationRevision: 5, resetCursor: true, afterSeq: 4, ...extra })
+
+test('1.8.3 loadSnapshot uses the opt-in incremental tuple and merges changed tasks and sessions by id', async () => {
+  const previous = ui.normalizeSnapshot(withCursor({ tasks: [task, { ...task, id: 'task-two', updatedAt: '2026-12-13T15:00:00Z' }], sessions, settings: ui.DEFAULTS, capabilities: {}, nextOffset: null }), 'session-author')
+  previous.cursor = ui.snapshotCursorOf(previous)
+  assert.deepEqual(plain(previous.cursor), { generation: { store: 2, settings: 3 }, baseSeq: 0, afterSeq: 4, mutationRevision: 5 })
+  const calls = []
+  const delta = {
+    tasks: [{ ...task, id: 'task-two', title: '增量标题', updatedAt: '2026-12-13T16:30:00Z' }],
+    sessions: [{ id: 'session-reviewer', title: '新标题', status: 'running' }],
+    settings: ui.DEFAULTS, stats: { total: 2 }, capabilities: {},
+    generation: { store: 2, settings: 3 }, baseSeq: 0, latestSeq: 4, mutationRevision: 6, resetCursor: false, afterSeq: 4, nextOffset: null,
+  }
+  const api = { snapshot: async (...args) => { calls.push(args); return delta } }
+  const result = await ui.loadSnapshot(api, 'session-author', undefined, { previous })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'session-author')
+  assert.equal(calls[0][1], undefined)
+  assert.deepEqual(plain(calls[0][2]), { afterSeq: 4, generation: { store: 2, settings: 3 }, baseSeq: 0, mutationRevision: 5 })
+  assert.deepEqual(plain(result.tasks.map(row => row.id)).sort(), ['task-one', 'task-two'])
+  assert.equal(result.tasks.find(row => row.id === 'task-two').title, '增量标题')
+  assert.equal(result.sessions.find(row => row.id === 'session-reviewer').title, '新标题')
+  assert.equal(result.sessions.find(row => row.id === 'session-reviewer').status, 'running')
+  assert.deepEqual(plain(result.cursor), { generation: { store: 2, settings: 3 }, baseSeq: 0, afterSeq: 4, mutationRevision: 6 })
+  assert.equal(result.stats.total, 2)
+  // 无游标元数据的旧服务端/夹具响应不会被当成增量基线。
+  assert.equal(ui.snapshotCursorOf({ tasks: [], resetCursor: true }), null)
+  assert.equal(ui.snapshotCursorOf({ tasks: [], generation: { store: 1 }, resetCursor: true }), null)
+})
+
+test('1.8.3 resetCursor full rebuilds the baseline and drops tasks missing from the server list', async () => {
+  const previous = ui.normalizeSnapshot(withCursor({ tasks: [task, { ...task, id: 'task-two' }], sessions, settings: ui.DEFAULTS, capabilities: {}, nextOffset: null }), 'session-author')
+  previous.cursor = ui.snapshotCursorOf(previous)
+  const resetPage = withCursor({ tasks: [task], sessions, settings: ui.DEFAULTS, capabilities: {}, nextOffset: 1, truncated: true }, { generation: { store: 3, settings: 3 }, baseSeq: 4, latestSeq: 6, mutationRevision: 7, afterSeq: 6 })
+  const lastPage = { tasks: [], sessions: [], settings: ui.DEFAULTS, capabilities: {}, nextOffset: null, truncated: false }
+  const calls = []
+  const api = { snapshot: async (sessionId, offset, options) => { calls.push([offset ?? 0, options]); return offset ? lastPage : resetPage } }
+  const result = await ui.loadSnapshot(api, 'session-author', undefined, { previous })
+  assert.deepEqual(calls.map(call => call[0]), [0, 1])
+  assert.equal(calls[0][1].afterSeq, 4)
+  assert.equal(calls[1][1], undefined, 'follow-up full pages never carry incremental opt-in fields')
+  assert.deepEqual(plain(result.tasks.map(row => row.id)), ['task-one'])
+  assert.deepEqual(plain(result.cursor), { generation: { store: 3, settings: 3 }, baseSeq: 4, afterSeq: 6, mutationRevision: 7 })
+})
+
+test('1.8.3 adaptive poll interval clamps active polling to 2-5s and idles at 30s', () => {
+  assert.equal(ui.effectivePollInterval({ pollIntervalMs: 5000 }, true), 5000)
+  assert.equal(ui.effectivePollInterval({ pollIntervalMs: 2000 }, true), 2000)
+  assert.equal(ui.effectivePollInterval({ pollIntervalMs: 60000 }, true), 5000)
+  assert.equal(ui.effectivePollInterval({}, true), 3000)
+  assert.equal(ui.effectivePollInterval({ pollIntervalMs: 5000 }, false), 30000)
+  assert.equal(ui.effectivePollInterval({ pollIntervalMs: 60000 }, false), 60000)
+  assert.equal(ui.effectivePollInterval({}, false), 30000)
+  const active = { status: 'dispatched' }
+  const idle = { status: 'completed', notificationStatus: 'consumed' }
+  assert.equal(ui.snapshotIsActive({ tasks: [idle, active] }), true)
+  assert.equal(ui.snapshotIsActive({ tasks: [idle] }), false)
+  assert.equal(ui.snapshotIsActive({ tasks: [{ status: 'completed', notificationStatus: 'pending' }] }), true)
+  assert.equal(ui.snapshotIsActive(null), false)
+})
+
+test('1.8.3 TaskRail windows rows into 50-item pages with prev/next controls and stable row keys', () => {
+  const many = Array.from({ length: 120 }, (_, index) => ({
+    ...task, id: `rail-${index}`, title: `分页样本 ${index + 1}`, status: 'reviewing',
+    updatedAt: `2026-12-13T16:${String(59 - Math.floor(index / 60)).padStart(2, '0')}:${String(59 - (index % 60)).padStart(2, '0')}Z`,
+  }))
+  const props = { tasks: many, allTasks: many, sessions, sessionId: 'session-author', selected: 'rail-0', onSelect() {}, filters: { current: false, query: '', filter: 'all' }, onFilter() {}, viewMode: 'tasks', area: 'current', pinned: [] }
+  const first = component(ui.TaskRail, props, [0])
+  const nav = find(first, node => node.props?.className === 'ty-task-list')
+  assert.equal(nav.props.children.length, 50)
+  assert.equal(text(find(first, node => node.props?.['data-list-count'] === true)), '120')
+  assert.equal(text(find(first, node => node.props?.['data-rail-page-info'] === true)), '第 1 / 3 页')
+  assert.deepEqual(nav.props.children.map(row => row.props.key).slice(0, 2), ['rail-0', 'rail-1'])
+  assert.equal(nav.props.children[49].props.key, 'rail-49')
+  assert.equal(nav.props.children[0].props['aria-current'], 'true')
+  assert.equal(find(first, node => node.props?.['data-rail-page-prev'] === true).props.disabled, true)
+  const second = component(ui.TaskRail, props, [1])
+  const nav2 = find(second, node => node.props?.className === 'ty-task-list')
+  assert.equal(nav2.props.children.length, 50)
+  assert.equal(nav2.props.children[0].props.key, 'rail-50')
+  assert.equal(nav2.props.children[49].props.key, 'rail-99')
+  assert.equal(text(find(second, node => node.props?.['data-rail-page-info'] === true)), '第 2 / 3 页')
+  assert.equal(find(second, node => node.props?.['aria-current'] === 'true'), undefined, 'selection stays in the parent while the window moves')
+  const third = component(ui.TaskRail, props, [2])
+  const nav3 = find(third, node => node.props?.className === 'ty-task-list')
+  assert.equal(nav3.props.children.length, 20)
+  assert.equal(nav3.props.children[0].props.key, 'rail-100')
+  assert.equal(find(third, node => node.props?.['data-rail-page-next'] === true).props.disabled, true)
+  assert.equal(find(third, node => node.props?.['data-rail-page-prev'] === true).props.disabled, false)
+})
+
+test('1.8.3 buildWorkflowGraph lays out one lane per relationship with chronological arrows and latest-event chips', () => {
+  const older = { ...task, id: 'flow-old', status: 'completed', updatedAt: '2026-12-13T15:00:00Z', events: [{ type: 'thinking', title: '隐藏' }, { type: 'review', title: '较早记录', at: '2026-12-13T14:59:00Z' }] }
+  const newer = { ...task, id: 'flow-new', status: 'dispatched', phase: 'check', updatedAt: '2026-12-13T16:00:00Z', events: [{ type: 'check', title: '最新检查', at: '2026-12-13T15:59:00Z' }] }
+  const other = { ...task, id: 'flow-other', requesterId: 'session-other', targetSessionId: 'session-third', status: 'queued', updatedAt: '2026-12-13T16:10:00Z' }
+  const graph = ui.buildWorkflowGraph({ tasks: [newer, older, other], sessions, focusTaskId: 'flow-new' })
+  assert.equal(graph.layout.lanes.length, 2)
+  assert.ok(graph.layout.columns <= 4)
+  const placed = graph.layout.nodes
+  assert.equal(placed.length, graph.nodes.length)
+  const oldNode = placed.find(node => node.id === 'flow-old')
+  const newNode = placed.find(node => node.id === 'flow-new')
+  assert.equal(oldNode.y, newNode.y, 'same relationship stays in one lane')
+  assert.ok(oldNode.x < newNode.x, 'earlier task flows to the newer task')
+  assert.ok(graph.edges.some(edge => edge.from === 'flow-old' && edge.to === 'flow-new'), 'arrows follow chronological direction')
+  assert.equal(graph.nodes.find(node => node.id === 'flow-old').latestEvent.title, '较早记录')
+  assert.equal(graph.nodes.find(node => node.id === 'flow-new').latestEvent.title, '最新检查')
+  assert.equal(graph.nodes.find(node => node.id === 'flow-new').phase, '检查中')
+  assert.ok(placed.every(node => node.lane === node.groupKey))
+  const crowded = Array.from({ length: 6 }, (_, index) => ({ ...task, id: `crowd-${index}`, status: 'completed', updatedAt: `2026-12-13T16:0${index}:00Z` }))
+  const crowdedGraph = ui.buildWorkflowGraph({ tasks: crowded, sessions })
+  assert.ok(crowdedGraph.layout.columns <= 4)
+  assert.equal(crowdedGraph.layout.nodes.length, 6)
+  assert.ok(crowdedGraph.layout.nodes.every(node => node.x >= crowdedGraph.layout.labelWidth))
+})
+
+test('1.8.3 WorkflowGraph renders SVG edges with arrow markers, lane labels and focus styling', () => {
+  const graph = ui.buildWorkflowGraph({
+    tasks: [
+      { ...task, id: 'flow-old', status: 'completed', updatedAt: '2026-12-13T15:00:00Z' },
+      { ...task, id: 'flow-new', status: 'dispatched', updatedAt: '2026-12-13T16:00:00Z', events: [{ type: 'review', title: '最近记录' }] },
+    ],
+    sessions, focusTaskId: 'flow-new',
+  })
+  const rendered = component(ui.WorkflowGraph, { graph, taskId: 'flow-new', onSelect() {} })
+  const svg = find(rendered, node => node.type === 'svg')
+  assert.ok(svg, 'svg edge layer exists')
+  assert.equal(svg.props.className, 'ty-workflow-edges')
+  const marker = find(rendered, node => node.type === 'marker')
+  assert.ok(marker && marker.props.id.startsWith('ty-wf-arrow-'))
+  const paths = []
+  const collect = node => { if (!node || typeof node !== 'object') return; if (node.type === 'path' && node.props?.className === 'ty-workflow-edge') paths.push(node); for (const child of node.props?.children || []) collect(child) }
+  collect(svg)
+  assert.equal(paths.length, 1)
+  assert.equal(paths[0].props['data-from'], 'flow-old')
+  assert.equal(paths[0].props['data-to'], 'flow-new')
+  assert.match(paths[0].props.d, /^M [\d.]+ [\d.]+ C /)
+  assert.equal(paths[0].props.markerEnd, `url(#${marker.props.id})`)
+  const buttons = []
+  const collectButtons = node => { if (!node || typeof node !== 'object') return; if (node.type === 'button' && node.props?.['data-workflow-task-id']) buttons.push(node); for (const child of node.props?.children || []) collectButtons(child) }
+  collectButtons(rendered)
+  assert.equal(buttons.length, 2)
+  assert.ok(buttons.every(button => button.props.type === 'button'))
+  assert.equal(buttons.find(button => button.props['data-workflow-task-id'] === 'flow-new').props['aria-pressed'], true)
+  assert.match(text(rendered), /最近记录/)
+  assert.ok(find(rendered, node => node.props?.className === 'ty-workflow-lane-label'))
+})
+
+test('1.8.3 slimmed completed tasks keep completion-day evidence and report search coverage', () => {
+  const completedAt = new Date().toISOString()
+  const completed = {
+    ...task, id: 'slim', status: 'completed', notificationStatus: 'consumed', completedAt,
+    result: { summary: '报告正文', openIssues: ['遗留问题'], changedFiles: ['a.js'], checks: [{ name: 'c', status: 'passed', command: 'npm test', output: 'ok' }] },
+    events: [{ type: 'result', at: completedAt, title: '结果回传', text: '完成' }],
+  }
+  assert.equal(ui.statisticsOf([completed], new Date()).completedToday, 1)
+  const legacy = {
+    ...task, id: 'legacy', status: 'completed', notificationStatus: 'consumed',
+    events: Array.from({ length: 50 }, (_, index) => ({ type: 'check', title: `check-${index}`, text: '公开' })).concat([{ type: 'result', at: completedAt, title: '结果回传', text: '完成' }]),
+  }
+  assert.equal(ui.statisticsOf([legacy], new Date()).completedToday, 1, 'the last trustworthy result event time still proves completion')
+  for (const needle of ['遗留问题', 'a.js', 'npm test', 'ok', '报告正文']) {
+    assert.equal(ui.filterTasks([completed], sessions, 'session-author', { current: false, query: needle, filter: 'all' }).length, 1, needle)
+  }
+  assert.equal(ui.filterTasks([legacy], sessions, 'session-author', { current: false, query: 'check-49', filter: 'all' }).length, 1)
+})
+
+test('1.8.3 createApi snapshot keeps default payloads and appends opt-in incremental fields only when asked', async () => {
+  const calls = []
+  const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: { tasks: [] } } })
+  await api.snapshot('session-author')
+  await api.snapshot('session-author', undefined, { afterSeq: 3, generation: { store: 2, settings: 1 }, baseSeq: 0, mutationRevision: 4 })
+  assert.deepEqual(plain(calls[0][2]), { sessionId: 'session-author' })
+  assert.deepEqual(plain(calls[1][2]), { sessionId: 'session-author', afterSeq: 3, generation: { store: 2, settings: 1 }, baseSeq: 0, mutationRevision: 4 })
+})
+
+test('1.8.3 createApi exposes task/events/replay with receipt validation', async () => {
+  const calls = []
+  const receipt = { version: 1, events: [{ id: 'e1', type: 'review', text: '公开' }], after: 0, taskId: 'task-one', nextCursor: 1, latestSeq: 1, hasMore: false, generation: { store: 1, settings: 0 } }
+  const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: receipt } })
+  assert.deepEqual(plain(await api.replayTaskEvents({ taskId: 'task-one', after: 0, limit: 50 })), receipt)
+  assert.deepEqual(plain(calls[0]), ['/api', 'session-collab/task/events/replay', { taskId: 'task-one', after: 0, limit: 50 }])
+  const broken = ui.createApi(async () => ({ ok: true, value: { ...receipt, events: 'nope' } }))
+  await assert.rejects(() => broken.replayTaskEvents({ taskId: 'task-one' }), /回放回执不完整/)
+  const mismatched = ui.createApi(async () => ({ ok: true, value: { ...receipt, taskId: 'other' } }))
+  await assert.rejects(() => mismatched.replayTaskEvents({ taskId: 'task-one' }), /回放回执不完整/)
+  const failed = ui.createApi(async () => ({ ok: false, error: { code: 'not-found', message: '未找到对应协作任务。' } }))
+  await assert.rejects(() => failed.replayTaskEvents({ taskId: 'task-one' }), /未找到对应协作任务/)
+})
+
+test('1.8.3 TaskDetail loads older public events on demand for trimmed completed tasks', async () => {
+  const recent = Array.from({ length: 50 }, (_, index) => ({ id: `recent-${index}`, type: 'review', at: '2026-12-30T10:00:00Z', title: `近期记录 ${index}`, text: '近期内容' }))
+  const trimmed = { ...task, status: 'completed', events: recent }
+  const calls = []
+  const api = { replayTaskEvents: async payload => { calls.push(plain(payload)); return { events: [{ id: 'old-1', type: 'review', at: '2026-12-30T09:00:00Z', title: '更早记录', text: '早先证据' }, { id: 'old-r', type: 'reasoning', at: '2026-12-30T09:01:00Z', title: '隐藏推理', text: '不应显示' }], nextCursor: 2, latestSeq: 52, hasMore: false, generation: {} } } }
+  const states = []
+  let detail = component(ui.TaskDetail, { task: trimmed, sessions: [], api, onBack() {} }, states)
+  const button = find(detail, node => node.props?.['data-load-older-events'])
+  assert.ok(button, 'trimmed task shows load older events button')
+  assert.equal(text(detail).includes('更早记录'), false)
+  await button.props.onClick()
+  assert.deepEqual(calls[0], { taskId: trimmed.id, after: 0, limit: 100 })
+  detail = component(ui.TaskDetail, { task: trimmed, sessions: [], api, onBack() {} }, states)
+  assert.ok(text(detail).includes('更早记录'))
+  assert.equal(text(detail).includes('隐藏推理'), false)
+  assert.equal(find(detail, node => node.props?.['data-load-older-events']).props.disabled, true)
+})
