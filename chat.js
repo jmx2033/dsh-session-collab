@@ -64,11 +64,16 @@ export function createChatService({ ctx, store, getService, registerChatMessage,
   // addressed by peer chat: a chat turn there would collide with their task loop.
   async function roleSessionIds() {
     const source = roleSessions ?? get('roleSessions')
-    if (typeof source?.list !== 'function') return new Set()
+    if (typeof source?.list !== 'function') {
+      throw chatError('CHAT_ROLE_STATE_UNAVAILABLE', 'role session state is unavailable')
+    }
     let records
     try {
       records = await source.list()
     } catch {
+      throw chatError('CHAT_ROLE_STATE_UNAVAILABLE', 'role session state is unavailable')
+    }
+    if (!Array.isArray(records)) {
       throw chatError('CHAT_ROLE_STATE_UNAVAILABLE', 'role session state is unavailable')
     }
     const ids = new Set()

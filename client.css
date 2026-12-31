@@ -252,6 +252,14 @@
 .ty-inspector .ty-workflow { margin-bottom: 16px; }
 .ty-workflow-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ty-workflow-head h4 { margin: 0; font-size: 13px; letter-spacing: .02em; }
+.ty-workflow-mainflow { display: flex; align-items: stretch; flex-wrap: wrap; gap: 6px; padding: 10px 12px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-jade); border-radius: var(--ty-radius); background: var(--ty-paper); }
+.ty-workflow-stage { flex: 1 1 140px; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 10px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); text-align: left; }
+.ty-workflow-stage[data-tone="active"] { border-color: var(--ty-jade); }
+.ty-workflow-stage[data-tone="error"] { border-color: var(--ty-alert); }
+.ty-workflow-stage[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--ty-flow-soft); }
+.ty-workflow-stage-label { color: var(--ty-muted); font-size: 11px; letter-spacing: .04em; }
+.ty-workflow-stage-value { color: var(--ty-ink); font-size: 13px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.ty-workflow-main-arrow { display: inline-flex; align-items: center; color: var(--ty-jade); font-size: 18px; font-weight: 650; padding: 0 2px; }
 .ty-workflow-focus { color: var(--ty-muted); font-size: 12px; overflow-wrap: anywhere; }
 .ty-workflow-scroll { overflow-x: auto; padding-bottom: 4px; max-width: 100%; }
 .ty-workflow-canvas { position: relative; }

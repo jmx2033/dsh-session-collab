@@ -653,10 +653,13 @@ window.__ModuleLoader__.load({
       return Number.isFinite(at) && now - at >= STALE_UNRESOLVED_MS
     }
     function needsAttention(task, now = Date.now()) {
+      // 1.8.4 已标记处理的失败/交接待核实任务归历史档案，不再需要关注；状态本身不变。
+      if (task?.acknowledgedAt && ['failed', 'delivery-unknown'].includes(task.status)) return false
       if (staleUnresolved(task, now)) return false
       return task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status) || !Object.hasOwn(STATES, task.status) || ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)
     }
     function inHistory(task, settings, now = Date.now()) {
+      if (task?.acknowledgedAt && ['failed', 'delivery-unknown'].includes(task.status)) return true
       if (staleUnresolved(task, now)) return true
       if (needsAttention(task, now)) return false
       if (typeof task.isHistory === 'boolean') return task.isHistory
@@ -764,6 +767,10 @@ window.__ModuleLoader__.load({
         } else if (endpoint === 'task/archive-restore') {
           if (!value || !Number.isSafeInteger(value.restored) || value.restored < 0 || !Array.isArray(value.restoredTaskIds) || value.restoredTaskIds.length !== value.restored
             || !Array.isArray(value.skipped) || !Array.isArray(value.conflicts)) throw new Error('历史档案恢复回执不完整，请刷新核对。')
+        } else if (endpoint === 'task/action' && payload?.action === 'acknowledge') {
+          if (value?.taskId !== payload.taskId || !['failed', 'delivery-unknown'].includes(value.status)
+            || typeof value.acknowledgedAt !== 'string' || !value.acknowledgedAt || !Number.isFinite(Date.parse(value.acknowledgedAt))
+            || value.acknowledgedBy !== payload.sourceSessionId) throw new Error('归档回执不完整，请刷新核对。')
         } else if (endpoint.startsWith('peer_chat_')) {
           if (endpoint === 'peer_chat_send' && (value?.ok !== true || !value.message || !value.thread)) throw new Error('对等对话发送回执不完整，请刷新核对。')
           if (endpoint === 'peer_chat_read' && (value?.ok !== true || !value.thread || !Array.isArray(value.messages))) throw new Error('对等对话读取回执不完整，请重试。')
@@ -887,10 +894,7 @@ window.__ModuleLoader__.load({
         return rank(a) - rank(b) || String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
       })
       let ordered = ranked.slice(0, 11)
-      if (focusTask && !ordered.some(task => task.id === focusTask.id)) {
-        // The current task stays visible even when its group or its rank falls outside the recent window.
-        ordered = [...ranked.slice(0, 10), focusTask]
-      }
+      if (focusTask && !ordered.some(task => task.id === focusTask.id)) ordered = [...ranked.slice(0, 10), focusTask]
       const nodes = ordered.map(task => ({
         id: task.id, groupKey: relationshipKey(task), title: taskTitle(task),
         focus: task.id === focusTask?.id,
@@ -905,17 +909,30 @@ window.__ModuleLoader__.load({
       }))
       const edges = []
       for (const group of groups) {
-        // 方向箭头沿时间正向：关系内较早的任务 → 较新的任务（source → 当前任务 → 回传/最近组）。
         const rows = nodes.filter(node => node.groupKey === group.key).sort((a, b) => String(a.updatedAt || '').localeCompare(String(b.updatedAt || '')))
         for (let index = 1; index < rows.length; index++) edges.push({ from: rows[index - 1].id, to: rows[index].id, groupKey: group.key })
       }
       const budgetChip = budget
         ? { raw: budget, text: `自主协作预算 ${budget.used ?? 0}/${budget.limit ?? 0}${budget.blocked ? ' · 已受限' : ''}` }
         : null
+      const current = focusTask || ordered[0] || null
+      const currentNode = current ? nodes.find(node => node.id === current.id) : null
+      const main = currentNode ? [
+        { id: 'source', label: '来源会话', value: currentNode.requesterName, kind: 'source' },
+        { id: 'task', label: '当前委托', value: currentNode.title, kind: 'task', taskId: currentNode.id, status: currentNode.status, statusLabel: currentNode.statusLabel, tone: currentNode.statusTone, phase: currentNode.phase },
+        { id: 'target', label: '目标会话', value: currentNode.targetName, kind: 'target' },
+        { id: 'delivery', label: '回传状态', value: currentNode.notification || currentNode.statusLabel, kind: 'delivery', tone: currentNode.notification ? 'active' : currentNode.statusTone },
+      ] : []
+      const lanes = main.map((stage, index) => ({
+        key: stage.id, label: stage.label, value: stage.value, kind: stage.kind, tone: stage.tone || '',
+        taskId: stage.taskId || '', phase: stage.phase || '', from: index > 0 ? main[index - 1].id : '', to: index < main.length - 1 ? main[index + 1].id : '',
+      }))
+      const lanesEdges = main.slice(1).map((stage, index) => ({ from: main[index].id, to: stage.id, groupKey: 'main' }))
       return {
         nodes, edges, groupCount: groups.length, truncated: ordered.length < tasks.length,
         focusTaskId: focusTask?.id ?? null, focusGroupKey: focusKey ?? null,
         autonomyBudget: budget, budgetChip, layout: workflowLayout(nodes),
+        main, lanes, lanesEdges, currentNode,
       }
     }
     function WorkflowGraph({ graph, taskId, compact = false, onSelect }) {
@@ -925,7 +942,6 @@ window.__ModuleLoader__.load({
       const layout = graph.layout
       const placed = layout.nodes
       const byId = new Map(placed.map(node => [node.id, node]))
-      // SVG 箭头 marker 的 id 在 TaskDetail / Inspector 两份图之间必须唯一。
       const markerId = 'ty-wf-arrow-' + String(taskId || focusId || 'g').replace(/[^A-Za-z0-9_-]/g, '-') + (compact ? '-c' : '-d')
       const edgePaths = (graph.edges || []).flatMap((edge, index) => {
         const from = byId.get(edge.from)
@@ -953,13 +969,34 @@ window.__ModuleLoader__.load({
         h('span', { className: 'ty-workflow-lane-arrow', 'aria-hidden': 'true' }, '→'),
         h('span', { className: 'ty-workflow-lane-target' }, first?.targetName || '目标'))
       })
+      const mainStages = (graph.main || []).map(stage => {
+        const content = [
+          h('span', { className: 'ty-workflow-stage-label' }, stage.label),
+          h('strong', { className: 'ty-workflow-stage-value' }, stage.value),
+          stage.phase && h('span', { className: 'ty-workflow-chip', 'data-phase-chip': 'true' }, stage.phase),
+        ]
+        return stage.taskId && onSelect
+          ? h('button', {
+            key: stage.id, type: 'button', className: 'ty-workflow-stage', 'data-stage': stage.id,
+            'data-tone': stage.tone || '', 'aria-pressed': stage.taskId === focusId,
+            onClick: () => onSelect(stage.taskId),
+          }, ...content)
+          : h('div', {
+            key: stage.id, className: 'ty-workflow-stage', 'data-stage': stage.id,
+            'data-tone': stage.tone || '',
+          }, ...content)
+      })
+      const mainFlow = (graph.main || []).length ? h('div', { className: 'ty-workflow-mainflow', role: 'group', 'aria-label': '主流程' },
+        mainStages.flatMap((stage, index) => index === 0 ? [stage] : [
+          h('span', { key: 'arrow-' + index, className: 'ty-workflow-main-arrow', 'aria-hidden': 'true' }, '→'), stage])) : null
       return h('section', { className: 'ty-workflow', 'data-compact': compact ? 'true' : 'false', 'aria-label': '实时工作流示意图' },
         h('div', { className: 'ty-workflow-head' },
           h('h4', null, '实时工作流'),
           graph.budgetChip && h('span', { className: 'ty-workflow-chip ty-workflow-budget', 'data-budget-chip': 'true' }, graph.budgetChip.text),
           graph.truncated && h('span', { className: 'ty-workflow-chip', 'data-truncated': 'true' }, `仅显示 ${graph.nodes.length} 个节点`)),
+        mainFlow,
         focus && h('p', { className: 'ty-workflow-focus' }, `当前：${focus.title} · ${focus.statusLabel}`, focus.phase ? ` · ${focus.phase}` : '', focus.notification ? ` · ${focus.notification}` : ''),
-        h('div', { className: 'ty-workflow-scroll' },
+        compact ? null : h('div', { className: 'ty-workflow-scroll' },
           h('div', { className: 'ty-workflow-canvas', 'data-nodes': String(graph.nodes.length), 'data-edges': String(edgePaths.length), style: { width: layout.totalWidth + 'px', height: layout.totalHeight + 'px' } },
             h('svg', { className: 'ty-workflow-edges', width: layout.totalWidth, height: layout.totalHeight, viewBox: `0 0 ${layout.totalWidth} ${layout.totalHeight}`, 'aria-hidden': 'true', focusable: 'false' },
               h('defs', null, h('marker', { id: markerId, markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: 'auto', markerUnits: 'userSpaceOnUse' }, h('path', { className: 'ty-workflow-arrow', d: 'M0,0 L8,4 L0,8 Z' }))),
@@ -990,10 +1027,27 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState('')
       const [confirmDelete, setConfirmDelete] = useState(false)
       const active = summary.threads.find(row => row.id === threadId) || null
+      async function readFullThread(id) {
+        let after = 0
+        let last = null
+        const messages = []
+        for (;;) {
+          const page = await api.peerChatRead({ sessionId, threadId: id, after, limit: 200 })
+          last = page
+          const batch = Array.isArray(page.messages) ? page.messages : []
+          messages.push(...batch)
+          const cursor = Number.isSafeInteger(page.readThrough) ? page.readThrough
+            : batch.length ? Number(batch.at(-1).seq) : Number.NaN
+          if (!page.hasMore) break
+          if (!Number.isSafeInteger(cursor) || cursor <= after) break
+          after = cursor
+        }
+        return { ...last, messages, hasMore: false }
+      }
       async function openThread(id) {
         setThreadId(id); setError(''); setNotice(''); setConfirmDelete(false)
         try {
-          setThread(await api.peerChatRead({ sessionId, threadId: id, after: 0, limit: 50 }))
+          setThread(await readFullThread(id))
         } catch (err) {
           setThread(null); setError(err?.message || '无法读取对等对话。')
         }
@@ -1005,7 +1059,7 @@ window.__ModuleLoader__.load({
         try {
           await api.peerChatSend({ sessionId, to: active.peer, text, ...(threadId ? { threadId } : {}) })
           setDraft('')
-          setThread(await api.peerChatRead({ sessionId, threadId, after: 0, limit: 50 }))
+          setThread(await readFullThread(threadId))
           onRefresh?.()
         } catch (err) {
           setError(err?.message || '消息未确认送达，请刷新核对。')
@@ -1133,7 +1187,7 @@ window.__ModuleLoader__.load({
     }
     function snapshotIsActive(data) {
       const tasks = Array.isArray(data?.tasks) ? data.tasks : []
-      return tasks.some(task => task && (ACTIVE.has(task.status) || task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status)
+      return tasks.some(task => task && !(task.acknowledgedAt && ['failed', 'delivery-unknown'].includes(task.status)) && (ACTIVE.has(task.status) || task.needsAttention === true || ['failed', 'delivery-unknown'].includes(task.status)
         || ['pending', 'sending', 'unknown', 'failed'].includes(task.notificationStatus)))
     }
     // 自适应轮询：有活跃/待关注任务时 2–5 秒（不慢于用户配置）；无活跃时放慢到 30 秒（用户设得更慢则尊重）。
@@ -1435,6 +1489,7 @@ window.__ModuleLoader__.load({
           task.modelRoute && h('dt', null, '模型路由'), task.modelRoute && h('dd', null, h('code', null, `${task.modelRoute.provider || '?'}/${task.modelRoute.model || '?'}${task.modelRoute.reasoningEffort ? ` (${task.modelRoute.reasoningEffort})` : ''}`)),
           h('dt', null, '来源回传'), h('dd', { 'data-notification-status': task.notificationStatus || 'none', ...(notificationError ? { role: 'alert', className: 'ty-form-error' } : {}) }, notification, notificationError && h('span', null, notificationError), hasNotificationTurn && h('span', null, `来源轮次：${task.notificationTurn}`), task.notificationConsumedAt && h('span', null, `取出时间：${stamp(task.notificationConsumedAt, true)}`)),
            currentDeliveryError && h(React.Fragment, null, h('dt', null, '当前交接错误'), h('dd', { role: 'alert', className: 'ty-form-error', 'data-current-delivery-error': true }, currentDeliveryError)),
+           task.acknowledgedAt && h(React.Fragment, null, h('dt', null, '异常处理'), h('dd', { 'data-acknowledged-at': task.acknowledgedAt }, `已标记为已处理 · ${stamp(task.acknowledgedAt, true)}（移入历史档案，任务与事件未删除）`)),
            task.queuePosition > 0 && h(React.Fragment, null, h('dt', null, '审查对话队列'), h('dd', null, `第 ${task.queuePosition} 位`)),
           h('dt', null, '最近更新'), h('dd', null, stamp(task.updatedAt, true)),
           h('dt', null, '任务编号'), h('dd', null, task.id))),
@@ -1444,7 +1499,8 @@ window.__ModuleLoader__.load({
           onRedelegate && h('div', { className: 'ty-actions' }, h(Button, { icon: 'plus', onClick: onRedelegate }, '再委派')),
           canAct && mine && task.status === 'queued' && h('div', { className: 'ty-actions' }, h(Button, { className: 'ty-button-danger', onClick: () => onAction('cancel') }, '取消排队')),
           canAct && mine && recoverable && h('div', { className: 'ty-actions' }, h(Button, { onClick: () => onAction('retry') }, '核实后重新交接'), h(Button, { className: 'ty-button-danger', onClick: () => onAction('abandon') }, '核实后结束委托')),
-          h('p', { className: 'ty-note' }, !canAct ? '此连接尚未开放任务操作。' : !mine ? '任务操作由发起会话管理。' : recoverable ? '先检查协作会话和仓库，确认没有仍在执行的任务。' : task.status === 'queued' ? '取消将移出该审查对话的队列。' : ACTIVE.has(task.status) ? '当前任务状态见上方；完成后可查看回传记录。' : ['completed', 'cancelled', 'stopped', 'failed'].includes(task.status) ? '本次协作已结束。' : '任务状态未知，请刷新核对。')))
+          canAct && mine && recoverable && !task.acknowledgedAt && h('div', { className: 'ty-actions' }, h(Button, { 'data-acknowledge': 'true', 'aria-label': '标记已处理：移入历史档案，不删除任务与事件', title: '移入历史档案，不删除任务与事件', onClick: () => onAction('acknowledge') }, '标记已处理')),
+          h('p', { className: 'ty-note' }, !canAct ? '此连接尚未开放任务操作。' : !mine ? '任务操作由发起会话管理。' : recoverable ? (task.acknowledgedAt ? '已标记为已处理并移入历史档案；任务、结果与事件均未删除。' : '先检查协作会话和仓库，确认没有仍在执行的任务。') : task.status === 'queued' ? '取消将移出该审查对话的队列。' : ACTIVE.has(task.status) ? '当前任务状态见上方；完成后可查看回传记录。' : ['completed', 'cancelled', 'stopped', 'failed'].includes(task.status) ? '本次协作已结束。' : '任务状态未知，请刷新核对。')))
     }
     function workspaceLabel(workspace) {
       if (!workspace) return '工作区元数据未记录'
@@ -1812,21 +1868,23 @@ window.__ModuleLoader__.load({
       const close = useCallback(() => { if (!busy) onClose() }, [busy, onClose])
       useDialogFocus(ref, close)
       useBusyDialogFocus(ref, busy)
-      const label = { cancel: '取消排队', retry: '重新交接', abandon: '结束委托' }[action]
-      const needCheck = action !== 'cancel'
+      const label = { cancel: '取消排队', retry: '重新交接', abandon: '结束委托', acknowledge: '标记已处理' }[action]
+      const needCheck = action === 'retry' || action === 'abandon'
       async function submit(event) {
         event.preventDefault()
         if (busy || (needCheck && !checked) || !sessionId || sessionId !== task.requesterId) return
         setBusy(true); setError('')
-        try { onDone(await api.taskAction({ taskId: task.id, sourceSessionId: sessionId, action, ...(needCheck ? { confirmedSafe: true } : {}) })) }
+        try {
+          onDone(await api.taskAction({ taskId: task.id, sourceSessionId: sessionId, action, ...(needCheck ? { confirmedSafe: true } : {}), ...(action === 'acknowledge' && typeof task.updatedAt === 'string' ? { expectedUpdatedAt: task.updatedAt } : {}) }))
+        }
         catch (err) { setError(err?.message || '没有收到任务回执，请刷新核对。'); setBusy(false) }
       }
       return h('div', { className: 'ty-dialog-backdrop' }, h('section', { ref, tabIndex: -1, className: 'ty-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ty-action-title' },
         h('h3', { id: 'ty-action-title' }, label), h('p', { className: 'ty-prose' }, taskTitle(task)),
-        h('p', null, needCheck ? '请先查看协作会话与仓库。交接状态不明时，重复交接可能让两个会话同时修改代码。' : '这项委托将从该审查对话的队列中移出。'),
+        h('p', null, action === 'acknowledge' ? '移入历史档案，不删除任务与事件；任务状态、结果和回传记录保持不变，也不会触发通知或自动续跑。' : needCheck ? '请先查看协作会话与仓库。交接状态不明时，重复交接可能让两个会话同时修改代码。' : '这项委托将从该审查对话的队列中移出。'),
         h('form', { className: 'ty-form', onSubmit: submit }, needCheck && h('label', { className: 'ty-checkbox' }, h('input', { type: 'checkbox', checked, disabled: busy, onChange: event => setChecked(event.target.checked) }), '我已核实，协作会话没有继续执行这项任务'),
           error && h('p', { role: 'alert', className: 'ty-form-error' }, error),
-          h('div', { className: 'ty-savebar' }, h(Button, { disabled: busy, onClick: close }, '返回'), h(Button, { type: 'submit', className: action === 'retry' ? 'ty-button-primary' : 'ty-button-danger', disabled: busy || (needCheck && !checked) }, busy ? '处理中…' : label)))))
+          h('div', { className: 'ty-savebar' }, h(Button, { disabled: busy, onClick: close }, '返回'), h(Button, { type: 'submit', className: action === 'retry' || action === 'acknowledge' ? 'ty-button-primary' : 'ty-button-danger', disabled: busy || (needCheck && !checked) }, busy ? '处理中…' : label)))))
     }
     const emptyFilters = { current: false, query: '', filter: 'all' }
     function CollaborationView({ api, sessionId, navigate }) {
@@ -1881,7 +1939,15 @@ window.__ModuleLoader__.load({
       const closeAction = useCallback(() => setAction(null), [])
       useEffect(() => { setSavedSettings(null) }, [data?.settings])
       function reset(patch = {}) { setFilters({ ...emptyFilters, ...patch }); setSelected(null); setMobileSelected(false); setNotice(null) }
-      function received({ taskId, status, requesterId, task }) {
+      function received({ taskId, status, requesterId, task, acknowledgedAt }) {
+        if (typeof acknowledgedAt === 'string' && acknowledgedAt) {
+          // 1.8.4 标记已处理：任务仍保留在历史档案；停留在当前区域，刷新后它从当前协作消失。
+          closeCreate(); closeCollab(); closeAction()
+          setSelected(null); setMobileSelected(false)
+          setNotice({ error: false, text: '任务 ' + taskId + ' 已标记为已处理并移入历史档案；任务、结果与事件均未删除。' })
+          refresh()
+          return
+        }
         const sourceId = requesterId || task?.requesterId || observedSessionId
         setObservedSessionId(sourceId)
         if (task?.id) setCreatedTask(task)

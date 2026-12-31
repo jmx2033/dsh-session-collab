@@ -285,12 +285,54 @@ try {
   assert.ok(Array.isArray(restorePacket.result.value.restoredTaskIds))
   assert.ok(Array.isArray(restorePacket.result.value.conflicts))
 
+  // 1.8.4 acknowledge: requester-only forbidden, parameter boundaries, idempotent receipt and untouched status/event log.
+  const { task: ackTask } = await service.store.create({ requesterId: requester.id, targetSessionId: 'session-contract-ack', repoPath: temp, task: 'acknowledge failed route 503', acceptance: 'archived without deleting events' })
+  await service.store.update(ackTask.id, { status: 'failed', failureStage: 'route', deliveryError: 'model route 503' })
+  const ackCurrent = (await service.store.list()).find(row => row.id === ackTask.id)
+  const seqBeforeAck = await service.latestTaskEventSeq()
+  const postAction = async (payload, rpcId) => {
+    const response = await post('/api/session-collab/task/action', envelope('session-collab/task/action', payload, rpcId))
+    assert.equal(response.status, 200)
+    const packet = await response.json()
+    assert.equal(packet.rpcId, rpcId)
+    return packet.result
+  }
+  const foreignAck = await postAction({ taskId: ackTask.id, sourceSessionId: 'session-foreign', action: 'acknowledge', expectedUpdatedAt: ackCurrent.updatedAt }, 'ack-forbidden')
+  assert.equal(foreignAck.ok, false)
+  assert.equal(foreignAck.error.code, 'forbidden')
+  for (const [bad, code] of [
+    [{ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', expectedUpdatedAt: 42 }, 'invalid-input'],
+    [{ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', expectedUpdatedAt: 'x'.repeat(65) }, 'invalid-input'],
+    [{ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', extra: true }, 'invalid-input'],
+    [{ taskId: ackTask.id, sourceSessionId: requester.id, action: 'archive' }, 'invalid-input'],
+    [{ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', expectedUpdatedAt: '2000-01-01T00:00:00.000Z' }, 'conflict'],
+  ]) {
+    const result = await postAction(bad, 'ack-boundary')
+    assert.equal(result.ok, false, JSON.stringify(bad))
+    assert.equal(result.error.code, code, JSON.stringify(bad))
+  }
+  assert.equal((await service.store.list()).find(row => row.id === ackTask.id).acknowledgedAt, undefined)
+  const acked = await postAction({ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', expectedUpdatedAt: ackCurrent.updatedAt }, 'ack-ok')
+  assert.equal(acked.ok, true, JSON.stringify(acked))
+  assert.equal(acked.value.taskId, ackTask.id)
+  assert.equal(acked.value.status, 'failed')
+  assert.equal(acked.value.acknowledgedBy, requester.id)
+  assert.ok(Number.isFinite(Date.parse(acked.value.acknowledgedAt)))
+  const repeatedAck = await postAction({ taskId: ackTask.id, sourceSessionId: requester.id, action: 'acknowledge', expectedUpdatedAt: ackCurrent.updatedAt }, 'ack-again')
+  assert.equal(repeatedAck.ok, true, JSON.stringify(repeatedAck))
+  assert.equal(repeatedAck.value.alreadyAcknowledged, true)
+  assert.equal(repeatedAck.value.acknowledgedAt, acked.value.acknowledgedAt)
+  const ackSaved = (await service.store.list()).find(row => row.id === ackTask.id)
+  assert.equal(ackSaved.status, 'failed')
+  assert.equal(ackSaved.acknowledgedAt, acked.value.acknowledgedAt)
+  assert.equal(await service.latestTaskEventSeq(), seqBeforeAck)
+
   await fiber.dispose()
   fiber = undefined
   assert.equal((await post('/api/session-collab/styles', envelope('session-collab/styles', null))).status, 404)
   assert.equal((await post('/api/session-collab/session/catalog', envelope('session-collab/session/catalog', null))).status, 404)
   assert.equal((await post('/api/session-collab/relationship/action', envelope('session-collab/relationship/action', null))).status, 404)
-  console.log('HostConnectionService acceptance passed: plugin ESM load, catalog correlation, product settings readback/input boundaries, relationship pin/unpin/idempotency and payload-source mismatch, visitor 403, official claim -> consumed, unowned/disposed routes 404.')
+  console.log('HostConnectionService acceptance passed: plugin ESM load, catalog correlation, product settings readback/input boundaries, relationship pin/unpin/idempotency and payload-source mismatch, task acknowledge requester-only/boundaries/idempotency, visitor 403, official claim -> consumed, unowned/disposed routes 404.')
 } finally {
   if (fiber) await fiber.dispose()
   await rm(temp, { recursive: true, force: true })

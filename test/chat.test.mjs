@@ -9,7 +9,7 @@ import { createChatService } from '../chat.js'
 const ALICE = 'session-alice'
 const BOB = 'session-bob'
 
-async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl, roleSessions } = {}) {
+async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl, roleSessions = { list: async () => [] } } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-chat-'))
   t.after(async () => {
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -295,6 +295,15 @@ test('chat hides and refuses threads that involve a role session while normal pe
 test('chat fails closed when role session state is unavailable', async t => {
   const roleSessions = { list: async () => { throw new Error('role state broken') } }
   const { service, followups } = await setup(t, { roleSessions })
+  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.read(ALICE, { threadId: 'thread-any' }), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.threads(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  await assert.rejects(() => service.summaryFor(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
+  assert.equal(followups.length, 0)
+})
+
+test('chat fails closed when roleSessions.list is missing', async t => {
+  const { service, followups } = await setup(t, { roleSessions: {} })
   await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
   await assert.rejects(() => service.read(ALICE, { threadId: 'thread-any' }), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
   await assert.rejects(() => service.threads(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')

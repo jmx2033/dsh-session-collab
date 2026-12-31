@@ -102,7 +102,8 @@ async function setup(t, ready) {
   }
   const sessionController = { async list(_request, signal) { signal?.throwIfAborted(); return { items } } }
   const workspaceRegistry = { list() { return workspaces }, get archivedSessionIds() { return archivedSessionIds } }
-  const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : name === 'workspaceRegistry' ? workspaceRegistry : undefined } }
+  const roleSessionsFixture = { list: async () => Array.isArray(service?.roleSessions?.records) ? service.roleSessions.records : [] }
+  const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : name === 'workspaceRegistry' ? workspaceRegistry : name === 'roleSessions' ? roleSessionsFixture : undefined } }
   const service = createCollaborationService(runtimeCtx, { stateFile })
   t.after(async () => {
     await service.dispose()
@@ -113,7 +114,7 @@ async function setup(t, ready) {
   await service.initialize()
   const chatStore = new ChatStore({ filePath: path.join(root, 'chats.json'), ownerId: 'rpc-owner' })
   await chatStore.init()
-  service.chats = createChatService({ store: chatStore, registerChatMessage: service.registerChatMessage, getService: name => runtimeCtx.get(name) })
+  service.chats = createChatService({ store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions: roleSessionsFixture, getService: name => runtimeCtx.get(name) })
   const testWriteSafety = async () => {}
   testWriteSafety.ensureAgent = async () => {}
   service.setWriteSafetyInstaller(testWriteSafety)
@@ -1119,6 +1120,7 @@ test('rejects malformed envelopes and non-JSON requests before review side effec
 
 test('task/cleanup-stale removes only stale unresolved tasks after confirmation', async t => {
   const { call, service, root } = await setup(t)
+  service.roleSessions = { list: async () => [] }
   const old = '2026-12-01T00:00:00.000Z'
   const recent = new Date().toISOString()
   const base = { requesterId: source, targetSessionId: target, repoPath: root, task: 'sample', acceptance: 'ok' }
@@ -1807,4 +1809,90 @@ test('1.8.3 snapshot validates incremental opt-in fields strictly', async t => {
     assert.equal(result.ok, false, JSON.stringify(payload))
     assert.equal(result.error.code, 'invalid-input', JSON.stringify(payload))
   }
+})
+
+test('1.8.4 task/action acknowledge archives failed tasks requester-only with validation, idempotency and snapshot projection', async t => {
+  const { call, createTask, service, stateFile } = await setup(t)
+  const failed = await createTask({ requestId: 'ack-rpc-failed' })
+  await service.store.update(failed.id, { status: 'failed', failureStage: 'route', deliveryError: 'model route 503' })
+  const queued = await createTask({ requestId: 'ack-rpc-queued' })
+  const saved = (await service.store.list()).find(row => row.id === failed.id)
+  const action = { taskId: failed.id, sourceSessionId: source, action: 'acknowledge', expectedUpdatedAt: saved.updatedAt }
+  const seqBefore = await service.latestTaskEventSeq()
+  const eventsBefore = await service.replayTaskEvents({ limit: 500 })
+  const storedBefore = JSON.parse(await readFile(stateFile, 'utf8'))
+
+  const beforeSnapshot = await call('snapshot', { sessionId: source })
+  assert.equal(beforeSnapshot.ok, true)
+  assert.equal(beforeSnapshot.value.stats.needsAttention, 1)
+  assert.equal(beforeSnapshot.value.stats.history, 0)
+  const beforeProjected = beforeSnapshot.value.tasks.find(row => row.id === failed.id)
+  assert.equal(beforeProjected.needsAttention, true)
+  assert.equal(beforeProjected.isHistory, false)
+  assert.equal(beforeProjected.acknowledgedAt, undefined)
+
+  for (const bad of [
+    { ...action, action: 'archive' },
+    { ...action, expectedUpdatedAt: 123 },
+    { ...action, expectedUpdatedAt: '' },
+    { ...action, expectedUpdatedAt: 'x'.repeat(65) },
+    { ...action, unexpected: true },
+    { ...action, taskId: '' },
+  ]) {
+    const denied = await call('task/action', bad)
+    assert.equal(denied.ok, false, JSON.stringify(bad))
+    assert.equal(denied.error.code, 'invalid-input', JSON.stringify(bad))
+  }
+  assert.equal((await call('task/action', { ...action, sourceSessionId: target })).error.code, 'forbidden')
+  assert.equal((await call('task/action', { ...action, taskId: queued.id, expectedUpdatedAt: queued.updatedAt })).error.code, 'conflict')
+  assert.equal((await call('task/action', { ...action, expectedUpdatedAt: '2000-01-01T00:00:00.000Z' })).error.code, 'conflict')
+  assert.equal((await service.store.list()).find(row => row.id === failed.id).acknowledgedAt, undefined)
+
+  const acked = await call('task/action', action)
+  assert.equal(acked.ok, true)
+  assert.equal(acked.value.taskId, failed.id)
+  assert.equal(acked.value.status, 'failed')
+  assert.equal(acked.value.requesterId, source)
+  assert.equal(acked.value.acknowledgedBy, source)
+  assert.equal(acked.value.alreadyAcknowledged, false)
+  assert.ok(Number.isFinite(Date.parse(acked.value.acknowledgedAt)))
+
+  const after = (await service.store.list()).find(row => row.id === failed.id)
+  assert.equal(after.status, 'failed')
+  assert.equal(after.deliveryError, 'model route 503')
+  assert.equal(after.notificationStatus, saved.notificationStatus)
+  assert.equal(after.acknowledgedAt, acked.value.acknowledgedAt)
+  assert.deepEqual(after.events, saved.events)
+  assert.equal(await service.latestTaskEventSeq(), seqBefore)
+  assert.deepEqual(await service.replayTaskEvents({ limit: 500 }), eventsBefore)
+  const persisted = JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.equal(persisted.eventSequence, storedBefore.eventSequence)
+  assert.equal(persisted.tasks.find(row => row.id === failed.id).acknowledgedAt, acked.value.acknowledgedAt)
+  assert.equal(persisted.tasks.find(row => row.id === failed.id).acknowledgedBy, source)
+  assert.equal(persisted.tasks.find(row => row.id === failed.id).status, 'failed')
+
+  const repeated = await call('task/action', action)
+  assert.equal(repeated.ok, true)
+  assert.equal(repeated.value.alreadyAcknowledged, true)
+  assert.equal(repeated.value.acknowledgedAt, acked.value.acknowledgedAt)
+  assert.equal((await service.store.list()).find(row => row.id === failed.id).updatedAt, after.updatedAt)
+
+  const snapshot = await call('snapshot', { sessionId: source })
+  assert.equal(snapshot.ok, true)
+  const projected = snapshot.value.tasks.find(row => row.id === failed.id)
+  assert.equal(projected.acknowledgedAt, acked.value.acknowledgedAt)
+  assert.equal(projected.acknowledgedBy, source)
+  assert.equal(projected.status, 'failed')
+  assert.equal(projected.needsAttention, false)
+  assert.equal(projected.isHistory, true)
+  assert.equal(snapshot.value.stats.history, 1)
+  assert.equal(snapshot.value.stats.needsAttention, 0)
+  assert.equal(snapshot.value.stats.current, 1)
+
+  const unknown = await createTask({ requestId: 'ack-rpc-unknown' })
+  await service.store.transition(unknown.id, ['queued'], { status: 'delivery-unknown' })
+  const unknownAck = await call('task/action', { taskId: unknown.id, sourceSessionId: source, action: 'acknowledge' })
+  assert.equal(unknownAck.ok, true)
+  assert.equal(unknownAck.value.status, 'delivery-unknown')
+  assert.equal(unknownAck.value.acknowledgedBy, source)
 })

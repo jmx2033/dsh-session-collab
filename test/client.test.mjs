@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { classifyTask, taskStats } from '../collaboration.js'
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 let stateValues = []
@@ -1372,6 +1373,39 @@ test('PeerChatView lists snapshot threads without fetching and reads only when o
   assert.match(text(view), /hi/)
 })
 
+test('PeerChatView paginates long threads using readThrough until hasMore is false', async () => {
+  const calls = []
+  const total = 450
+  const api = {
+    peerChatRead: async input => {
+      calls.push(plain(input))
+      const after = input.after || 0
+      const messages = Array.from({ length: Math.min(200, total - after) }, (_, index) => ({
+        id: `m${after + index + 1}`, seq: after + index + 1, from: 'session-peer', to: 'session-author',
+        text: `消息 ${after + index + 1}`, delivery: { state: 'sent' }, createdAt: '2026-12-13T16:00:00Z',
+      }))
+      const readThrough = messages.length ? messages.at(-1).seq : after
+      return { thread: { id: input.threadId, a: 'session-author', b: 'session-peer', lastSeq: total, updatedAt: '2026-12-13T16:00:00Z', peer: 'session-peer' }, messages, readThrough, unread: 0, hasMore: total > readThrough }
+    },
+    peerChatSend: async () => { throw new Error('must not send') },
+    peerChatDeleteThread: async () => { throw new Error('must not delete') },
+  }
+  const chats = { threads: [{ id: 'thread-1', peer: 'session-peer', lastSeq: total, updatedAt: '2026-12-13T16:00:00Z', unread: 0, lastReadSeq: 0, a: 'session-author', b: 'session-peer' }], unreadTotal: 0 }
+  const props = { api, sessionId: 'session-author', sessions: [{ id: 'session-peer', title: '对等会话' }], chats, onRefresh() {} }
+  let view = component(ui.PeerChatView, props, [null, null, '', false, '', '', false])
+  const threadButton = find(view, node => node.type === 'button' && node.props['data-thread-id'] === 'thread-1')
+  await threadButton.props.onClick()
+  assert.deepEqual(calls, [
+    { sessionId: 'session-author', threadId: 'thread-1', after: 0, limit: 200 },
+    { sessionId: 'session-author', threadId: 'thread-1', after: 200, limit: 200 },
+    { sessionId: 'session-author', threadId: 'thread-1', after: 400, limit: 200 },
+  ])
+  view = component(ui.PeerChatView, props, stateValues)
+  const log = find(view, node => node.props?.role === 'log')
+  assert.equal(log.props.children.length, 450)
+  assert.match(text(view), /消息 450/)
+})
+
 test('PeerChatView textarea does not hijack bare Enter, Ctrl+Enter sends, delete requires confirmation', async () => {
   const calls = []
   const api = {
@@ -1772,4 +1806,162 @@ test('1.8.3 TaskDetail loads older public events on demand for trimmed completed
   assert.ok(text(detail).includes('更早记录'))
   assert.equal(text(detail).includes('隐藏推理'), false)
   assert.equal(find(detail, node => node.props?.['data-load-older-events']).props.disabled, true)
+})
+
+function countNodes(node, predicate) {
+  if (!node || typeof node !== 'object') return 0
+  let total = predicate(node) ? 1 : 0
+  for (const child of node.props?.children || []) total += countNodes(child, predicate)
+  return total
+}
+
+test('1.8.4 acknowledged failed/delivery-unknown tasks leave attention and move to history consistently with server taskStats', () => {
+  const recent = new Date('2026-12-14T01:00:00+08:00').getTime()
+  const ack = { acknowledgedAt: '2026-12-14T00:40:00+08:00', acknowledgedBy: task.requesterId }
+  const failed = { ...task, status: 'failed', notificationStatus: 'failed', updatedAt: '2026-12-14T00:30:00+08:00' }
+  const unknown = { ...task, id: 'task-two', status: 'delivery-unknown', updatedAt: '2026-12-14T00:30:00+08:00' }
+  assert.equal(ui.needsAttention(failed, recent), true)
+  assert.equal(ui.inHistory(failed, ui.DEFAULTS, recent), false)
+  assert.equal(ui.needsAttention(unknown, recent), true)
+  assert.equal(ui.inHistory(unknown, ui.DEFAULTS, recent), false)
+  for (const base of [failed, unknown]) {
+    const acknowledged = { ...base, ...ack }
+    assert.equal(ui.needsAttention(acknowledged, recent), false)
+    assert.equal(ui.inHistory(acknowledged, ui.DEFAULTS, recent), true)
+    assert.deepEqual(plain(classifyTask(acknowledged, ui.DEFAULTS)), { isHistory: true, needsAttention: false })
+    assert.equal(ui.inHistory(acknowledged, { ...ui.DEFAULTS, moveCancelledToHistory: false, moveCompletedToHistory: false }, recent), true)
+    assert.equal(ui.needsAttention(acknowledged, recent + 72 * 3600 * 1000), false)
+  }
+  assert.deepEqual(plain(classifyTask(failed, ui.DEFAULTS)), { isHistory: false, needsAttention: true })
+  assert.deepEqual(plain(classifyTask(unknown, ui.DEFAULTS)), { isHistory: false, needsAttention: true })
+  // 普通任务与其它状态不受 acknowledgedAt 字段影响：与去掉该字段的同状态任务结果一致。
+  for (const status of ['queued', 'dispatched', 'completed', 'cancelled', 'reviewing', 'stopped', 'future-state']) {
+    const plainTask = { ...task, status, notificationStatus: 'none', updatedAt: '2026-12-14T00:30:00+08:00' }
+    const stray = { ...plainTask, ...ack }
+    assert.equal(ui.needsAttention(stray, recent), ui.needsAttention(plainTask, recent), status)
+    assert.equal(ui.inHistory(stray, ui.DEFAULTS, recent), ui.inHistory(plainTask, ui.DEFAULTS, recent), status)
+    assert.deepEqual(plain(classifyTask(stray, ui.DEFAULTS)), plain(classifyTask(plainTask, ui.DEFAULTS)), status)
+  }
+  for (const status of ['queued', 'dispatched', 'reviewing', 'completed', 'cancelled', 'future-state']) {
+    const plainTask = { ...task, status, notificationStatus: 'none', updatedAt: '2026-12-14T00:30:00+08:00' }
+    assert.deepEqual(plain(classifyTask({ ...plainTask, ...ack }, ui.DEFAULTS)), plain(classifyTask(plainTask, ui.DEFAULTS)), status)
+  }
+  assert.equal(ui.inHistory({ ...task, status: 'completed', ...ack }, ui.DEFAULTS, recent), true)
+  assert.equal(ui.inHistory({ ...task, status: 'completed', ...ack }, { ...ui.DEFAULTS, moveCompletedToHistory: false }, recent), false)
+
+  const tasks = [failed, unknown, { ...task, id: 'task-three', status: 'completed', notificationStatus: 'none' }, { ...task, id: 'task-four', status: 'queued' }]
+  const before = taskStats(tasks, ui.DEFAULTS)
+  assert.equal(before.needsAttention, 2)
+  assert.equal(before.history, 1)
+  assert.equal(before.current, 3)
+  assert.equal(ui.statisticsOf(tasks, new Date(recent)).attention, 2)
+  assert.equal(ui.snapshotIsActive({ tasks }), true)
+  const archived = tasks.map(row => ['failed', 'delivery-unknown'].includes(row.status) ? { ...row, ...ack } : row)
+  const after = taskStats(archived, ui.DEFAULTS)
+  assert.equal(after.needsAttention, 0)
+  assert.equal(after.history, 3)
+  assert.equal(after.current, 1)
+  assert.equal(after.failed, 1)
+  assert.equal(ui.statisticsOf(archived, new Date(recent)).attention, 0)
+  assert.equal(archived.filter(row => ui.inHistory(row, ui.DEFAULTS, recent)).length, after.history)
+  assert.equal(archived.filter(row => !ui.inHistory(row, ui.DEFAULTS, recent)).length, after.current)
+  assert.equal(ui.snapshotIsActive({ tasks: archived.filter(row => ['failed', 'delivery-unknown'].includes(row.status)) }), false)
+  assert.equal(ui.snapshotIsActive({ tasks: [{ ...failed }] }), true)
+})
+
+test('1.8.4 inspector offers exactly one acknowledge button only for the requester on unacknowledged failed/delivery-unknown tasks', () => {
+  const clicks = []
+  const failed = { ...task, status: 'failed' }
+  const owner = component(ui.Inspector, { task: failed, sessions, sessionId: task.requesterId, canAct: true, onAction: kind => clicks.push(kind) })
+  const buttons = []
+  const collect = node => {
+    if (!node || typeof node !== 'object') return
+    if (node.props?.['data-acknowledge']) buttons.push(node)
+    for (const child of node.props?.children || []) collect(child)
+  }
+  collect(owner)
+  assert.equal(buttons.length, 1)
+  assert.match(buttons[0].props['aria-label'], /移入历史档案/)
+  assert.match(buttons[0].props['aria-label'], /不删除任务与事件/)
+  assert.match(buttons[0].props.title, /移入历史档案/)
+  assert.match(buttons[0].props.title, /不删除任务与事件/)
+  assert.match(text(owner), /标记已处理/)
+  assert.match(text(owner), /核实后重新交接/)
+  buttons[0].props.onClick()
+  assert.deepEqual(clicks, ['acknowledge'])
+  // TaskDetail 不重复渲染归档按钮。
+  assert.equal(countNodes(component(ui.TaskDetail, { task: failed, sessions, onBack() {} }), node => Boolean(node.props?.['data-acknowledge'])), 0)
+
+  const unknown = component(ui.Inspector, { task: { ...task, status: 'delivery-unknown' }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} })
+  assert.equal(countNodes(unknown, node => Boolean(node.props?.['data-acknowledge'])), 1)
+  for (const props of [
+    { task: failed, sessionId: task.targetSessionId, canAct: true },
+    { task: failed, sessionId: task.requesterId, canAct: false },
+    { task: { ...failed, acknowledgedAt: '2026-12-14T00:40:00+08:00', acknowledgedBy: task.requesterId }, sessionId: task.requesterId, canAct: true },
+    { task: { ...task, status: 'queued' }, sessionId: task.requesterId, canAct: true },
+    { task: { ...task, status: 'dispatched' }, sessionId: task.requesterId, canAct: true },
+    { task: { ...task, status: 'completed' }, sessionId: task.requesterId, canAct: true },
+    { task: { ...task, status: 'cancelled' }, sessionId: task.requesterId, canAct: true },
+  ]) {
+    const output = component(ui.Inspector, { ...props, sessions, onAction() {} })
+    assert.equal(countNodes(output, node => Boolean(node.props?.['data-acknowledge'])), 0, JSON.stringify(props.task.status) + ':' + props.sessionId + ':' + props.canAct)
+    assert.ok(!text(output).includes('标记已处理'), 'button label absent when not actionable')
+  }
+  const archived = text(component(ui.Inspector, { task: { ...failed, acknowledgedAt: '2026-12-14T00:40:00+08:00', acknowledgedBy: task.requesterId }, sessions, sessionId: task.requesterId, canAct: true, onAction() {} }))
+  assert.match(archived, /已标记为已处理/)
+  assert.match(archived, /移入历史档案/)
+})
+
+test('1.8.4 acknowledge dialog submits expectedUpdatedAt without a confirmation checkbox and surfaces failures as role=alert', async () => {
+  const failed = { ...task, status: 'failed', updatedAt: '2026-12-13T16:05:00Z' }
+  const receipt = { taskId: failed.id, status: 'failed', requesterId: failed.requesterId, acknowledgedAt: '2026-12-13T16:06:00Z', acknowledgedBy: failed.requesterId, alreadyAcknowledged: false }
+  const calls = []
+  let done = null
+  const api = { taskAction: async value => { calls.push(value); return receipt } }
+  let dialog = component(ui.ActionDialog, { api, sessionId: failed.requesterId, task: failed, action: 'acknowledge', onClose() {}, onDone(value) { done = value } }, [false, false, ''])
+  const output = text(dialog)
+  assert.match(output, /标记已处理/)
+  assert.match(output, /移入历史档案，不删除任务与事件/)
+  assert.match(output, /不会触发通知或自动续跑/)
+  assert.equal(find(dialog, node => node.props?.type === 'checkbox'), undefined)
+  await find(dialog, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(plain(calls), [{ taskId: failed.id, sourceSessionId: failed.requesterId, action: 'acknowledge', expectedUpdatedAt: failed.updatedAt }])
+  assert.deepEqual(plain(done), receipt)
+
+  const failing = { taskAction: async () => { throw new Error('归档回执不完整，请刷新核对。') } }
+  let finished = false
+  const states = [false, false, '']
+  let dialogFail = component(ui.ActionDialog, { api: failing, sessionId: failed.requesterId, task: failed, action: 'acknowledge', onClose() {}, onDone() { finished = true } }, states)
+  await find(dialogFail, node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  dialogFail = component(ui.ActionDialog, { api: failing, sessionId: failed.requesterId, task: failed, action: 'acknowledge', onClose() {}, onDone() { finished = true } }, states)
+  const alert = find(dialogFail, node => node.props?.role === 'alert')
+  assert.ok(alert)
+  assert.match(text(alert), /归档回执不完整/)
+  assert.equal(finished, false)
+})
+
+test('1.8.4 acknowledge receipts require task id, failed status, ISO time and matching requester while other task actions stay compatible', async () => {
+  const payload = { taskId: task.id, sourceSessionId: task.requesterId, action: 'acknowledge', expectedUpdatedAt: task.updatedAt }
+  const good = { taskId: task.id, status: 'failed', acknowledgedAt: '2026-12-13T16:06:00.000Z', acknowledgedBy: task.requesterId, alreadyAcknowledged: false }
+  const api = ui.createApi(async () => ({ ok: true, value: good }))
+  assert.deepEqual(plain(await api.taskAction(payload)), good)
+  for (const value of [
+    undefined, {},
+    { ...good, taskId: 'other-task' },
+    { ...good, status: 'completed' },
+    { ...good, status: 'cancelled' },
+    { ...good, status: 'queued' },
+    { ...good, acknowledgedAt: '' },
+    { ...good, acknowledgedAt: 'not-a-date' },
+    { ...good, acknowledgedAt: undefined },
+    { ...good, acknowledgedBy: 'session-someone-else' },
+    { ...good, acknowledgedBy: undefined },
+  ]) {
+    const bad = ui.createApi(async () => ({ ok: true, value }))
+    await assert.rejects(bad.taskAction(payload), /归档回执不完整/, JSON.stringify(value))
+  }
+  const unknown = ui.createApi(async () => ({ ok: true, value: { ...good, status: 'delivery-unknown' } }))
+  assert.equal((await unknown.taskAction(payload)).status, 'delivery-unknown')
+  const cancel = ui.createApi(async () => ({ ok: true, value: { taskId: task.id, status: 'cancelled' } }))
+  assert.deepEqual(plain(await cancel.taskAction({ taskId: task.id, sourceSessionId: task.requesterId, action: 'cancel' })), { taskId: task.id, status: 'cancelled' })
 })

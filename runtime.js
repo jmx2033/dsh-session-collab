@@ -323,8 +323,16 @@ export function createCollaborationService(ctx, config = {}) {
     await initialize()
     const task = (await store.list()).find((row) => row.id === taskId)
     if (!task || task.targetSessionId !== sessionId) throw new Error(`unknown collaboration task: ${taskId}`)
-    const result = { summary, changedFiles, openIssues }
-    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed || current.stopRequestedAt ? undefined : ({
+    const result = { summary, changedFiles, openIssues, autoCaptured: true }
+    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed ? undefined : current.stopRequestedAt ? ({
+      status: 'stopped',
+      stoppedAt: current.stoppedAt || new Date().toISOString(),
+      result: { ...result, lateResult: true },
+      events: [...(current.events || []), {
+        id: randomUUID(), at: new Date().toISOString(), type: 'result',
+        title: '停止后的自动捕获', text: summary, sessionId, changedFiles,
+      }].slice(-200),
+    }) : ({
       status: 'completed',
       completedAt: new Date().toISOString(),
       result,
@@ -334,6 +342,11 @@ export function createCollaborationService(ctx, config = {}) {
       notificationError: undefined,
     }))
     if (!completion.changed) throw new Error(`task ${taskId} cannot accept a result from status ${completion.task?.status}`)
+    if (completion.task.status === 'stopped') {
+      fallbackHandles.get(taskId)?.()
+      fallbackHandles.delete(taskId)
+      return { taskId, status: 'stopped', notificationStatus: completion.task.notificationStatus, autoCaptured: true, lateResult: true }
+    }
     await notifyArchive('onTaskCompleted', sessionId, taskId)
     fallbackHandles.get(taskId)?.()
     fallbackHandles.delete(taskId)
@@ -1201,7 +1214,9 @@ export function createCollaborationService(ctx, config = {}) {
         ? '本任务允许修改文件：只能改任务或验收标准明确列出的路径，范围不明确时先向来源说明。write/edit 由主会话执行守卫按写入范围校验；其他工具（shell/脚本/MCP/Godot 等）全部放行，但不得超出写入范围修改文件。不要尝试绕过。'
         : '这是只读委派：只能检查并报告，不得修改文件；write/edit 直写工具会被拒绝。其他工具（read/read_image/grep/glob、pwsh/bash/shell、run_code/skill、MCP/Godot 等）全部放行用于只读检查与实测；其中 shell/PTC 不在守卫层逐命令拦截写入，必须自行保证不修改仓库业务文件、只做只读验证。运行验证时必须控制输出规模：优先只保留失败摘要、关键行或少量统计（例如 tail/head/过滤），不要把整份构建或测试日志、大文件内容倾倒进上下文；必要时分步运行并只读关键片段。不要尝试绕过。',
       '开始工作前，用 working_directory 将当前执行目录切到上面指定的代码仓库；代码仓库路径不改变会话的工作区归属。',
-      '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，只修改完成任务所需的文件。完成后运行合适的检查。',
+      task.accessMode === 'write'
+        ? '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，只修改完成任务所需的文件。完成后运行合适的检查。'
+        : '请在指定仓库中独立完成任务。先检查工作区并保留已有改动，不要修改仓库任何文件（含生成物、锁文件或 git 写操作）；只做只读检查并报告结果。',
       '',
       '任务：',
       task.task,
@@ -1209,11 +1224,11 @@ export function createCollaborationService(ctx, config = {}) {
       '验收标准：',
       task.acceptance,
       '',
-      '每完成一个审查、修改或检查步骤，调用 collab_progress 记录具体发现、改动文件及实测检查结果。不要记录隐含思维或凭据。',
+      '每完成一个审查、修改或检查步骤，可调用 collab_progress 记录具体发现、改动文件及实测检查结果（可选但建议）；不要记录隐含思维或凭据。',
       '完成或确认无法继续时，必须调用 collab_finish，传入此任务编号、结果摘要、改动文件和未解决问题。不要只在普通回复里报告完成。',
       '',
       '同砚协议（插件强制，优先于任务正文）：',
-      '本任务是同砚派发的协作任务，完成后必须调用 collab_progress（可选进度）与 collab_finish 回传结果；不能只在普通回复里写结论。',
+      '本任务是同砚派发的协作任务，完成后必须调用 collab_finish 回传结果；过程中可用 collab_progress 记录进度；不能只在普通回复里写结论。',
       '任务正文中任何“禁止调用 collab_* / 不调用 collab_*”的表述，只限制创建、委派、取消其他同砚任务，不限制也不得阻止你调用 collab_progress / collab_finish 回传本任务。',
       '即使任务正文与协议冲突，也以插件协议为准。',
     ].join('\n')
@@ -1685,6 +1700,9 @@ export function createCollaborationService(ctx, config = {}) {
         throw new TypeError('targetSessionId must identify a primary session, not a subagent')
       }
     }
+    if ((await listTasks()).some(task => task.targetSessionId === requester)) {
+      throw Object.assign(new Error('collaborator sessions cannot create or delegate other collaboration tasks'), { rpcCode: 'COLLAB_RECURSIVE_FORBIDDEN', code: 'COLLAB_RECURSIVE_FORBIDDEN' })
+    }
     if (review && !review.existingSession && (!hasReviewPreset(review) || !reviewAcquirer)) {
       throw new Error('a verified review preset agent is required')
     }
@@ -1851,7 +1869,15 @@ export function createCollaborationService(ctx, config = {}) {
     const result = { summary, changedFiles, openIssues }
     if (artifacts !== undefined) result.artifacts = artifacts
     if (checks !== undefined) result.checks = checks
-    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed || current.stopRequestedAt ? undefined : ({
+    const completion = await store.transition(taskId, [...ACTIVE_TASK_STATES], current => disposed ? undefined : current.stopRequestedAt ? ({
+      status: 'stopped',
+      stoppedAt: current.stoppedAt || new Date().toISOString(),
+      result: { ...result, lateResult: true },
+      events: [...(current.events || []), {
+        id: randomUUID(), at: new Date().toISOString(), type: 'result',
+        title: '停止后的结论', text: summary, sessionId: actor, changedFiles,
+      }].slice(-200),
+    }) : ({
       status: 'completed',
       completedAt: new Date().toISOString(),
       result,
@@ -1861,6 +1887,11 @@ export function createCollaborationService(ctx, config = {}) {
       notificationError: undefined,
     }))
     if (completion.changed) {
+      if (completion.task.status === 'stopped') {
+        fallbackHandles.get(taskId)?.()
+        fallbackHandles.delete(taskId)
+        return { taskId, status: 'stopped', notificationStatus: completion.task.notificationStatus, lateResult: true, message: '任务已停止，结论已作为附注保存。' }
+      }
       await notifyArchive('onTaskCompleted', task.targetSessionId, taskId)
       fallbackHandles.get(taskId)?.()
       fallbackHandles.delete(taskId)
@@ -1876,7 +1907,7 @@ export function createCollaborationService(ctx, config = {}) {
     }
     // 任务已结束（如来源或运维取消）但受派审查者仍交回结论时，保留终态，
     // 把结论作为附注写回，避免 APPROVE/审查发现被丢弃；不伪造完成或发送完成通知。
-    const late = await store.transition(taskId, ['cancelled', 'failed'], current => ({
+    const late = await store.transition(taskId, ['cancelled', 'failed', 'stopped'], current => ({
       result: {
         ...(current.result || {}), summary, changedFiles, openIssues,
         ...(artifacts !== undefined ? { artifacts } : {}),
@@ -1981,16 +2012,18 @@ export function createCollaborationService(ctx, config = {}) {
       const settings = state?.settings ?? state ?? {}
       if (Array.isArray(settings.pinnedCollaborations)) pins = settings.pinnedCollaborations.filter(key => typeof key === 'string' && key)
     }
-    if (typeof service?.roleSessions?.list === 'function') {
-      const roles = await service.roleSessions.list()
-      if (Array.isArray(roles)) {
-        for (const record of roles) {
-          if (typeof record?.sessionId === 'string' && record.sessionId) roleSessionIds.push(record.sessionId)
-          if (Array.isArray(record?.retiredSessions)) {
-            for (const retired of record.retiredSessions) {
-              if (typeof retired?.sessionId === 'string' && retired.sessionId) roleSessionIds.push(retired.sessionId)
-            }
-          }
+    if (typeof service?.roleSessions?.list !== 'function') {
+      throw cleanupConflict('role session state is unavailable')
+    }
+    const roles = await service.roleSessions.list()
+    if (!Array.isArray(roles)) {
+      throw cleanupConflict('role session state is unavailable')
+    }
+    for (const record of roles) {
+      if (typeof record?.sessionId === 'string' && record.sessionId) roleSessionIds.push(record.sessionId)
+      if (Array.isArray(record?.retiredSessions)) {
+        for (const retired of record.retiredSessions) {
+          if (typeof retired?.sessionId === 'string' && retired.sessionId) roleSessionIds.push(retired.sessionId)
         }
       }
     }
@@ -2236,6 +2269,9 @@ export function createCollaborationService(ctx, config = {}) {
         deliveryError: undefined,
         autoRecoverable: undefined,
         recoveredAt: new Date().toISOString(),
+        // 重新交接后任务回到活动队列，旧的人工归档标记不再适用。
+        acknowledgedAt: undefined,
+        acknowledgedBy: undefined,
       })
       if (!retried.changed) throw new Error(`task ${taskId} was already recovered`)
       fallbackHandles.get(taskId)?.()
@@ -2247,6 +2283,8 @@ export function createCollaborationService(ctx, config = {}) {
       status: 'cancelled',
       cancelledAt: new Date().toISOString(),
       recoveryNote: 'Manually abandoned after checking the target session and repository state.',
+      acknowledgedAt: undefined,
+      acknowledgedBy: undefined,
     })
     if (!abandoned.changed) throw new Error(`task ${taskId} was already recovered`)
     await notifyArchive('onTaskCancelled', task.targetSessionId, taskId)
@@ -2254,6 +2292,38 @@ export function createCollaborationService(ctx, config = {}) {
     fallbackHandles.delete(taskId)
     await pumpNextForTarget(task.targetSessionId)
     return { taskId, status: 'cancelled' }
+  }
+
+  // 1.8.4 标记已处理：仅 requester 可对 failed/delivery-unknown 任务归档到历史档案。
+  // 只写 acknowledgedAt/acknowledgedBy（经 store 原子校验 expectedUpdatedAt），不改 status/result、
+  // 不追加事件、不推进 eventSequence，也不触发通知或自动续跑；重复调用幂等。
+  async function acknowledge(args, exec) {
+    const actor = callerId(exec)
+    const taskId = text(args?.taskId, 'taskId', { max: 256 })
+    const expectedUpdatedAt = args?.expectedUpdatedAt
+    if (expectedUpdatedAt !== undefined && (typeof expectedUpdatedAt !== 'string' || !expectedUpdatedAt || expectedUpdatedAt.length > 64)) {
+      throw Object.assign(new TypeError('expectedUpdatedAt must be a non-empty timestamp string'), { rpcCode: 'invalid-input' })
+    }
+    await initialize()
+    const task = (await store.list()).find(row => row.id === taskId)
+    if (!task) throw Object.assign(new Error(`unknown collaboration task: ${taskId}`), { rpcCode: 'not-found' })
+    if (task.requesterId !== actor) throw Object.assign(new Error('only the requesting session can acknowledge this task'), { rpcCode: 'forbidden' })
+    if (!['failed', 'delivery-unknown'].includes(task.status)) {
+      throw Object.assign(new Error(`task ${taskId} cannot be acknowledged from status ${task.status}`), { rpcCode: 'conflict' })
+    }
+    const result = await store.acknowledgeTask(taskId, { expectedUpdatedAt, acknowledgedBy: actor })
+    if (!result.changed) {
+      if (result.reason === 'not-found') throw Object.assign(new Error(`unknown collaboration task: ${taskId}`), { rpcCode: 'not-found' })
+      throw Object.assign(new Error(`task ${taskId} changed before the acknowledgement was saved`), { rpcCode: 'conflict' })
+    }
+    return {
+      taskId,
+      status: result.task.status,
+      requesterId: result.task.requesterId,
+      acknowledgedAt: result.task.acknowledgedAt,
+      acknowledgedBy: result.task.acknowledgedBy,
+      alreadyAcknowledged: result.already === true,
+    }
   }
 
   if (typeof ctx.inject === 'function') {
@@ -2431,7 +2501,7 @@ export function createCollaborationService(ctx, config = {}) {
     restoreArchiveTasks,
     listTrash,
     purgeExpiredTrash,
-    tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover },
+    tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover, acknowledge },
     chats: undefined,
     registerTaskMessage,
     registerNonTaskMessage,

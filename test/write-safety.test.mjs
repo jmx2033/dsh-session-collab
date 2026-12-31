@@ -325,6 +325,52 @@ testHost('unknown task state fails closed instead of restoring unrestricted tool
   assert.equal(failedRead.kind, 'post-result')
 })
 
+testHost('removing the last task releases the session instead of leaving it permanently unknown', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
+  const before = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(before.kind, 'dispatch')
+  worker.setTasks([])
+  const after = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(after.kind, 'dispatch')
+  const bash = await worker.prepare('bash', { command: 'echo ok' })
+  assert.equal(bash.kind, 'dispatch')
+})
+
+testHost('stopped tasks do not lock the target session', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { status: 'stopped' })])
+  const read = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(read.kind, 'dispatch')
+})
+
+testHost('task-list failure after cleanup still fails closed for a known target', async t => {
+  let fail = false
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))], {
+    onListTasks: async () => { if (fail) throw new Error('EIO') },
+  })
+  await worker.prepare('read', { file_path: 'src/file.js' })
+  worker.setTasks([])
+  const cleared = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(cleared.kind, 'dispatch')
+  worker.setTasks([activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
+  fail = true
+  const write = await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })
+  assert.equal(write.kind, 'post-result')
+  assert.match(write.result.error.message, /task state is unknown/)
+})
+
+testHost('known targets survive a fresh guard installation across HMR', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const first = await setup(t, [activeTask(repoPath)])
+  await first.prepare('read', { file_path: 'src/file.js' })
+  await first.dispose()
+  let fail = false
+  const second = await setup(t, [], { onListTasks: async () => { if (fail) throw new Error('EIO') } })
+  fail = true
+  const write = await second.prepare('write', { file_path: 'src/file.js', content: 'x' })
+  assert.equal(write.kind, 'post-result')
+  assert.match(write.result.error.message, /task state is unknown/)
+})
+
 testHost('tools/execute serializes writes to the same resolved path and releases after completion', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   let active = 0

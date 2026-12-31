@@ -1,4 +1,4 @@
-const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'failed'])
+const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'stopped', 'failed'])
 const NOTICE_STATUSES = new Set(['none', 'sending', 'pending', 'sent', 'consumed', 'unknown', 'failed'])
 const ATTENTION_NOTICE_STATUSES = new Set(['sending', 'pending', 'unknown', 'failed'])
 const MAX_WRITE_SCOPES = 50
@@ -71,17 +71,20 @@ export function relationshipKey(task) {
 export function classifyTask(task, settings = {}) {
   const statusKnown = TASK_STATUSES.has(task?.status)
   const notificationStatus = task?.notificationStatus
-  const terminal = task?.status === 'completed' || task?.status === 'cancelled'
+  const failure = task?.status === 'failed' || task?.status === 'delivery-unknown'
+  // 1.8.4 已标记处理的失败/交接待核实任务归历史档案，不再需要关注；状态本身不变。
+  const acknowledged = failure && typeof task?.acknowledgedAt === 'string' && task.acknowledgedAt.length > 0
+  const terminal = task?.status === 'completed' || task?.status === 'cancelled' || task?.status === 'stopped'
   const noticeUnknown = terminal && !NOTICE_STATUSES.has(notificationStatus)
-  const needsAttention = !statusKnown
-    || task.status === 'failed'
-    || task.status === 'delivery-unknown'
+  const needsAttention = !acknowledged && (!statusKnown
+    || failure
     || ATTENTION_NOTICE_STATUSES.has(notificationStatus)
-    || noticeUnknown
+    || noticeUnknown)
   const isHistory = !needsAttention && (
-    task.status === 'completed' ? settings.moveCompletedToHistory !== false
-      : task.status === 'cancelled' ? settings.moveCancelledToHistory !== false
-        : false
+    acknowledged ? true
+      : task.status === 'completed' ? settings.moveCompletedToHistory !== false
+        : ['cancelled', 'stopped'].includes(task.status) ? settings.moveCancelledToHistory !== false
+          : false
   )
   return { isHistory, needsAttention }
 }

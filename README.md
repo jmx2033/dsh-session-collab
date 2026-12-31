@@ -10,8 +10,8 @@
 
 ## 当前发布
 
-- 当前：**v1.8.3**（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级、按需加载更早公开事件）；基线 v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
-- 验证：带宿主 env `npm test` 584/584（0 fail / 0 skip）；隔离 UI 验收 243/243；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
+- 当前：**v1.8.4**（自检修复版：写守卫/stopped 状态统一、提示词协议收敛、异常任务「标记已处理」、清理容量与 Peer Chat 长线程修复、工作流主流程链）；基线 v1.8.3（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级）、v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
+- 验证：带宿主 env `npm test` 602/602（0 fail / 0 skip）；隔离 UI 验收 252/252（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 
 ## Peer Chat 与工作流图（1.8.0）
@@ -132,7 +132,7 @@ npm pack --dry-run --json
 
 1.8.2 实测（本仓库 HEAD 12e92c6 + 未提交改动）：带宿主 env `npm test` 555/555（0 失败/0 跳过）；隔离 UI 验收 222/222（React 19.3.1，含历史档案清理入口分离、预览/确认/结果/撤销/回收站、日期分布与清空回收站二次确认、390px 与三主题）；0.3.0-rc.5 参考宿主 RPC 合同通过（含新端点 403 矩阵与参数边界）；`node --check archive-cleanup.js store.js runtime.js rpc.js client.js session-api.js index.js` 通过。真实宿主隔离 smoke（隔离 DSH_HOME/临时 profile）由主会话/人工执行，本任务未执行。
 
-当前版本 `v1.8.3` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收、语法检查与 1200 任务性能基准并已提交发布。真实宿主隔离 smoke（清理→备份路径→撤销→重启对账/GC→经纬 replay `deletedTaskIds`→seq 连续；以及 1.8.1 的旧档迁移/设置页、1.8.3 的真实宿主投影延迟/冷启动）需人工执行并记录。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。
+当前版本 `v1.8.4` 已完成本地全量单测、隔离 UI 验收、参考宿主 RPC 验收、语法检查与 1200 任务性能基准并已提交发布。真实宿主隔离 smoke（清理→备份路径→撤销→重启对账/GC→经纬 replay `deletedTaskIds`→seq 连续；以及 1.8.1 的旧档迁移/设置页、1.8.3 的真实宿主投影延迟/冷启动）需人工执行并记录。生命周期路线图/ADR 保留在源码仓库 `docs/`，对应提交历史保留不重写。
 
 
 1.8.3 实测（最终）：`node test/snapshot-benchmark.mjs` 全部门槛通过（数据见「增量快照与工作流图（1.8.3）」）；隔离 UI 验收 **243/243**（默认 222 项断言零改 + 新增 21 项：状态条/未读角标、工作流 SVG 连线与箭头/泳道/焦点/三主题/390px/reduced-motion、增量 opt-in 与 resetCursor 全量重建、50 条分页与选中保持、visibilitychange 立即刷新）；host-rpc 验收通过（403 矩阵含 `task/events/replay`）；`node --check store.js settings.js rpc.js client.js index.js` 通过；带宿主 env `npm test` **584/584**（含 TaskDetail 按需加载更早公开事件与服务端完整公开事件 replay 回归）。真实宿主 smoke 未执行。

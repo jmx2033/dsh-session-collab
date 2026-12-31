@@ -939,7 +939,7 @@ test('a completed turn without collab_finish auto-captures the final reply', asy
   assert.match(task.result.openIssues[0], /未调用 collab_finish/)
 })
 
-test('task prompt keeps collab_progress and collab_finish mandatory even when the task text forbids collab_* calls', async t => {
+test('task prompt keeps collab_finish mandatory and protocol override even when the task text forbids collab_* calls', async t => {
   const { service, repo, requesterExec, messages } = await setup(t)
   const taskText = '禁止调用 collab_*，不调用 collab_delegate / collab_review / collab_cancel；只输出审查结论。'
   const receipt = await service.tools.delegate({ ...delegateArgs(repo, taskText), accessMode: 'read' }, requesterExec)
@@ -947,7 +947,7 @@ test('task prompt keeps collab_progress and collab_finish mandatory even when th
   const prompt = messages.get('session-worker')[0].content[0].text
   assert.ok(prompt.includes(taskText), 'the original task text must be preserved verbatim')
   assert.match(prompt, /本任务是同砚派发的协作任务/)
-  assert.match(prompt, /必须调用 collab_progress（可选进度）与 collab_finish 回传结果；不能只在普通回复里写结论/)
+  assert.match(prompt, /必须调用 collab_finish 回传结果；过程中可用 collab_progress 记录进度；不能只在普通回复里写结论/)
   assert.ok(prompt.includes('任务正文中任何“禁止调用 collab_* / 不调用 collab_*”的表述，只限制创建、委派、取消其他同砚任务'))
   assert.ok(prompt.includes('不限制也不得阻止你调用 collab_progress / collab_finish 回传本任务'))
   assert.ok(prompt.includes('即使任务正文与协议冲突，也以插件协议为准'))
@@ -1069,7 +1069,7 @@ test('read-only research and review collaborators receive collab_progress and co
     const prompt = messages.get(targetSessionId)[0].content[0].text
     assert.match(prompt, new RegExp(`协作角色：${role.label}（${role.id}）`))
     assert.match(prompt, /本任务是同砚派发的协作任务/)
-    assert.match(prompt, /必须调用 collab_progress（可选进度）与 collab_finish 回传结果/)
+    assert.match(prompt, /必须调用 collab_finish 回传结果；过程中可用 collab_progress 记录进度/)
     const targetExec = { agent: { id: targetSessionId } }
     const progress = await service.tools.progress({ taskId: receipt.taskId, phase: 'review', summary: '只读检查' }, targetExec)
     assert.equal(progress.recorded, true)
@@ -2936,4 +2936,121 @@ test('startup trash GC runs once lazily via unref timer and purge-expired only r
   }
   assert.equal(pruned, true, 'startup GC removes the expired batch')
   assert.equal(receipt.batchId.length > 0, true)
+})
+
+test('1.8.4 acknowledge archives failed/delivery-unknown tasks for the requester only: idempotent, no status/event/notification/resume changes', async t => {
+  const { service, messages, repo, requesterExec, targetExec } = await setup(t)
+  const archiveEvents = []
+  service.setArchiveLifecycleListener({ async onTaskCancelled(sessionId, taskId) { archiveEvents.push({ sessionId, taskId }) } })
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'failed route 503'), requesterExec)
+  const targetMessages = messages.get('session-worker').length
+  await service.store.update(receipt.taskId, { status: 'failed', failureStage: 'route', deliveryError: 'model route 503', result: { summary: '保留结果' } })
+  const before = (await service.store.list()).find(row => row.id === receipt.taskId)
+  const seqBefore = await service.latestTaskEventSeq()
+  const eventsBefore = await service.replayTaskEvents({ limit: 500 })
+  const notifiedBefore = messages.get('session-requester')?.length ?? 0
+
+  await assert.rejects(() => service.tools.acknowledge({ taskId: receipt.taskId, expectedUpdatedAt: before.updatedAt }, targetExec), error => error?.rpcCode === 'forbidden')
+  await assert.rejects(() => service.tools.acknowledge({ taskId: receipt.taskId, expectedUpdatedAt: '2000-01-01T00:00:00.000Z' }, requesterExec), error => error?.rpcCode === 'conflict')
+  await assert.rejects(() => service.tools.acknowledge({ taskId: receipt.taskId, expectedUpdatedAt: 'x'.repeat(65) }, requesterExec), error => error?.rpcCode === 'invalid-input')
+  assert.equal((await service.store.list()).find(row => row.id === receipt.taskId).acknowledgedAt, undefined)
+
+  const acked = await service.tools.acknowledge({ taskId: receipt.taskId, expectedUpdatedAt: before.updatedAt }, requesterExec)
+  assert.equal(acked.taskId, receipt.taskId)
+  assert.equal(acked.status, 'failed')
+  assert.equal(acked.requesterId, 'session-requester')
+  assert.equal(acked.acknowledgedBy, 'session-requester')
+  assert.equal(acked.alreadyAcknowledged, false)
+  assert.ok(Number.isFinite(Date.parse(acked.acknowledgedAt)))
+
+  const after = (await service.store.list()).find(row => row.id === receipt.taskId)
+  assert.equal(after.status, 'failed')
+  assert.equal(after.notificationStatus, before.notificationStatus)
+  assert.equal(after.deliveryError, 'model route 503')
+  assert.deepEqual(after.result, { summary: '保留结果' })
+  assert.deepEqual(after.events, before.events)
+  assert.equal(after.acknowledgedAt, acked.acknowledgedAt)
+  assert.equal(after.acknowledgedBy, 'session-requester')
+  assert.equal(await service.latestTaskEventSeq(), seqBefore)
+  assert.deepEqual(await service.replayTaskEvents({ limit: 500 }), eventsBefore)
+  assert.equal(messages.get('session-worker').length, targetMessages)
+  assert.equal(messages.get('session-requester')?.length ?? 0, notifiedBefore)
+  assert.deepEqual(archiveEvents, [])
+
+  const repeated = await service.tools.acknowledge({ taskId: receipt.taskId, expectedUpdatedAt: before.updatedAt }, requesterExec)
+  assert.equal(repeated.alreadyAcknowledged, true)
+  assert.equal(repeated.acknowledgedAt, acked.acknowledgedAt)
+  assert.equal((await service.store.list()).find(row => row.id === receipt.taskId).updatedAt, after.updatedAt)
+
+  const queued = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo, task: 'queued work', acceptance: 'x' })
+  await assert.rejects(() => service.tools.acknowledge({ taskId: queued.task.id }, requesterExec), error => error?.rpcCode === 'conflict')
+  await assert.rejects(() => service.tools.acknowledge({ taskId: 'collab-missing' }, requesterExec), error => error?.rpcCode === 'not-found')
+
+  const unknown = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo, task: 'unknown delivery', acceptance: 'x' })
+  await service.store.transition(unknown.task.id, ['queued'], { status: 'delivery-unknown' })
+  const unknownAck = await service.tools.acknowledge({ taskId: unknown.task.id }, requesterExec)
+  assert.equal(unknownAck.status, 'delivery-unknown')
+  assert.equal(unknownAck.acknowledgedBy, 'session-requester')
+
+  // 人工重新交接后旧归档标记被清除，任务回到活动队列。
+  const retryTask = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo, task: 'retry after archive', acceptance: 'x' })
+  await service.store.transition(retryTask.task.id, ['queued'], { status: 'failed', failureStage: 'resume' })
+  await service.tools.acknowledge({ taskId: retryTask.task.id }, requesterExec)
+  await service.tools.recover({ taskId: retryTask.task.id, action: 'retry', confirmedSafe: true }, requesterExec)
+  const retried = (await service.store.list()).find(row => row.id === retryTask.task.id)
+  assert.equal(Object.hasOwn(retried, 'acknowledgedAt'), false)
+  assert.equal(Object.hasOwn(retried, 'acknowledgedBy'), false)
+  assert.notEqual(retried.status, 'failed')
+})
+
+test('1.8.4 stop-requested finish preserves the conclusion without throwing, and collaborators cannot delegate recursively', async t => {
+  const { service, repo, requesterExec, messages } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'stop and finish'), requesterExec)
+  const targetExec = { agent: { id: 'session-worker' } }
+  await service.store.update(receipt.taskId, { stopRequestedAt: new Date().toISOString() })
+  await assert.rejects(() => service.tools.delegate({ ...delegateArgs(repo, 'recursive'), targetSessionId: 'session-another' }, targetExec), error => error?.code === 'COLLAB_RECURSIVE_FORBIDDEN')
+  assert.equal(messages.get('session-worker').length, 1)
+  const finished = await service.tools.finish({ taskId: receipt.taskId, summary: '已完成部分并停止', changedFiles: [], openIssues: [] }, targetExec)
+  assert.equal(finished.status, 'stopped')
+  assert.equal(finished.lateResult, true)
+  const saved = await service.getTask(receipt.taskId)
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.result.lateResult, true)
+  assert.equal(saved.result.summary, '已完成部分并停止')
+})
+
+test('1.8.4 recursive delegation stays forbidden after a collaborator finishes', async t => {
+  const { service, repo, requesterExec } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'finish then delegate'), requesterExec)
+  const targetExec = { agent: { id: 'session-worker' } }
+  await service.tools.finish({ taskId: receipt.taskId, summary: 'done', changedFiles: [], openIssues: [] }, targetExec)
+  await assert.rejects(() => service.tools.delegate({ ...delegateArgs(repo, 'recursive'), targetSessionId: 'session-another' }, targetExec), error => error?.rpcCode === 'COLLAB_RECURSIVE_FORBIDDEN')
+})
+
+test('1.8.4 auto-captured results are marked unconfirmed and abandon clears acknowledged fields', async t => {
+  const { service, repo, requesterExec, messages, emit } = await setup(t)
+  const receipt = await service.tools.delegate(delegateArgs(repo, 'auto capture'), requesterExec)
+  const delivered = messages.get('session-worker')[0]
+  const session = { header: { id: 'session-worker' } }
+  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 1 })
+  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+  emit('session/event', session, { type: 'assistant/message', data: { turn: 1, step: 4, message: { role: 'assistant', content: [{ type: 'text', text: '需要你确认是否继续？' }] } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  let captured
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    captured = await service.getTask(receipt.taskId)
+    if (captured?.status === 'completed') break
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(captured.status, 'completed')
+  assert.equal(captured.result.autoCaptured, true)
+  assert.match(captured.result.openIssues.join(' '), /自动捕获/)
+  const failed = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo, task: 'abandon after ack', acceptance: 'x' })
+  await service.store.transition(failed.task.id, ['queued'], { status: 'failed', failureStage: 'resume' })
+  await service.tools.acknowledge({ taskId: failed.task.id }, requesterExec)
+  await service.tools.recover({ taskId: failed.task.id, action: 'abandon' }, requesterExec)
+  const abandoned = await service.getTask(failed.task.id)
+  assert.equal(abandoned.status, 'cancelled')
+  assert.equal(Object.hasOwn(abandoned, 'acknowledgedAt'), false)
+  assert.equal(Object.hasOwn(abandoned, 'acknowledgedBy'), false)
 })

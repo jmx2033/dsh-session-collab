@@ -353,6 +353,8 @@ const SNAPSHOT_TASK_TEXT_LIMITS = {
   recoveredAt: 64,
   stopRequestedAt: 64,
   stoppedAt: 64,
+  acknowledgedAt: 64,
+  acknowledgedBy: 256,
   notificationMessageId: 256,
   notificationTarget: 256,
   notificationConsumedAt: 64,
@@ -451,6 +453,8 @@ function projectResult(value, state) {
       return [check]
     })
   }
+  if (value.autoCaptured === true) result.autoCaptured = true
+  if (value.lateResult === true) result.lateResult = true
   return result
 }
 
@@ -506,9 +510,7 @@ function projectTask(task, state, settings = {}) {
     if (Number.isSafeInteger(task.deliveryError.turn)) failure.turn = task.deliveryError.turn
     if (Object.keys(failure).length) projected.deliveryError = failure
   }
-  const classification = task.status === 'stopped'
-    ? { isHistory: settings.moveCancelledToHistory !== false, needsAttention: false }
-    : classifyTask(task, settings)
+  const classification = classifyTask(task, settings)
   projected.relationshipKey = key
   projected.isPinned = Array.isArray(settings.pinnedCollaborations) && settings.pinnedCollaborations.includes(key)
   projected.isHistory = classification.isHistory
@@ -604,20 +606,14 @@ function snapshotStats(service, tasks, settings, generation, mutationRevision, n
     snapshotStatsCaches.set(service, cache)
   }
   if (cache.has(key)) return { ...cache.get(key) }
-  const stats = taskStats(tasks, settings)
-  const stoppedCount = tasks.filter(task => task.status === 'stopped').length
-  if (stoppedCount) {
-    stats.current = Math.max(0, stats.current - stoppedCount)
-    stats.history += stoppedCount
-    stats.needsAttention = Math.max(0, stats.needsAttention - stoppedCount)
-  }
   cache.clear()
+  const stats = taskStats(tasks, settings)
   cache.set(key, { ...stats })
   return stats
 }
 
 function snapshotActive(task, settings) {
-  if (task?.status === 'stopped') return false
+  if (classifyTask(task, settings).isHistory) return false
   if (SNAPSHOT_ACTIVE_STATUSES.has(task?.status)) return true
   return classifyTask(task, settings).needsAttention === true
 }
@@ -625,7 +621,7 @@ function snapshotActive(task, settings) {
 // 默认 area=all 保持原始 append 顺序；area=active 先放进行中/需关注任务再补最近 N 条，area=history 只放历史任务。
 function snapshotCandidates(tasks, settings, area) {
   if (area === 'history') {
-    return tasks.filter(task => task.status === 'stopped' ? settings.moveCancelledToHistory !== false : classifyTask(task, settings).isHistory)
+    return tasks.filter(task => classifyTask(task, settings).isHistory)
   }
   if (area !== 'active') return tasks
   const active = tasks.filter(task => snapshotActive(task, settings))
@@ -1181,15 +1177,21 @@ async function relationshipAction(service, reviews, payload, serializeWrite) {
 }
 
 async function taskAction(service, payload, signal) {
-  fields(payload, ['taskId', 'sourceSessionId', 'action', 'confirmedSafe'])
+  fields(payload, ['taskId', 'sourceSessionId', 'action', 'confirmedSafe', 'expectedUpdatedAt'])
   const taskId = text(payload.taskId, 'taskId', 256)
   const id = sessionId(payload.sourceSessionId)
-  const { action, confirmedSafe } = payload
-  check(['cancel', 'stop', 'retry', 'abandon'].includes(action), '不支持此任务操作。')
+  const { action, confirmedSafe, expectedUpdatedAt } = payload
+  check(['cancel', 'stop', 'retry', 'abandon', 'acknowledge'].includes(action), '不支持此任务操作。')
   const task = (await service.store.list()).find(row => row.id === taskId)
   check(task && task.requesterId === id, '仅任务发起会话可操作。', 'forbidden')
   const exec = { agent: { id }, signal }
   signal?.throwIfAborted()
+  if (action === 'acknowledge') {
+    check(expectedUpdatedAt === undefined || (typeof expectedUpdatedAt === 'string' && expectedUpdatedAt.length > 0 && expectedUpdatedAt.length <= 64), 'expectedUpdatedAt 格式不正确。')
+    check(['failed', 'delivery-unknown'].includes(task.status), '仅失败或交接待核实的任务可以标记已处理。', 'conflict')
+    check(typeof service.tools.acknowledge === 'function', '宿主未提供任务归档接口。', 'unsupported')
+    return service.tools.acknowledge({ taskId, ...(expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt }) }, exec)
+  }
   if (action === 'cancel') {
     check(task.status === 'queued', '仅排队任务可以取消。', 'conflict')
     return service.tools.cancel({ taskId }, exec)

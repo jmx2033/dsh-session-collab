@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.8.4] - 2026-12-31
+
+- **状态与写守卫收敛**：`write-safety.js` 与 `collaboration.js` 的 `TASK_STATUSES` 补 `stopped`，`classifyTask(stopped)` 归历史、不计异常，停止任务不再让目标会话被写守卫判 `unknown` 锁死；写守卫移除 `previouslyKnown && matching.length===0 → unknown`（任务清理后放行），保留 `knownTargets` 仅在成功读取时刷新，任务列表读取失败时对已知目标仍 fail-closed；`acknowledged` 的 `delivery-unknown` 不再占用 active 授权；`runtime.delegate` 与 `review.create/spawn` 入口拒绝协作者递归派发（`COLLAB_RECURSIVE_FORBIDDEN`）。
+- **提示词与结果协议**：`buildTaskPrompt` 只读任务分支不再出现“只修改完成任务所需的文件”；`collab_progress` 统一为“可选但建议”，`collab_finish` 必须；`stopRequestedAt` 时 `finish` 与自动捕获保留结论转 `stopped` 并标 `lateResult`，不再抛“cannot accept a result”；自动捕获结果标 `autoCaptured:true`，`rpc.projectResult` 公开 `autoCaptured/lateResult`；`recover('abandon')` 清 `acknowledgedAt/acknowledgedBy`。
+- **异常任务「标记已处理」（acknowledge）**：任务新增可选 `acknowledgedAt/acknowledgedBy`；`task/action` 新增 `action='acknowledge'`（requester-only、仅 `failed`/`delivery-unknown`、校验 `expectedUpdatedAt`、幂等、不改 `status/result/notificationStatus`、不追加事件、不推进 `eventSequence`）；`classifyTask/taskStats` 与客户端统计一致，已标记任务移出当前协作与异常统计、归入历史档案；Inspector 显示唯一「标记已处理」按钮；rpc/host-rpc 403/边界/幂等回归。
+- **清理容量与 Peer Chat**：`TRASH_MAX_BYTES` 32MiB→64MiB、`#writeTrash` 改紧凑 JSON，`TRASH_MAX_ITEMS_PER_BATCH=20000`；`PeerChatView.readFullThread` 分页读取至 `hasMore:false`，修复线程 >50 条只显示最早 50 条。
+- **工作流与 UI**：`WorkflowGraph` 顶部常驻主流程链（来源会话→当前委托→目标会话→回传状态），非任务阶段改非交互 `div` + `role="group"`；Inspector 紧凑版显示主流程链；TaskDetail 按需加载更早公开事件已闭合。
+- **清理保护 fail-closed**：`chat.js roleSessionIds` 与 `runtime.js archiveProtectionSnapshot` 在 `roleSessions.list` 缺失/非数组时拒绝（`CHAT_ROLE_STATE_UNAVAILABLE`/`conflict`）。
+- 验证（实测）：带宿主 env `npm test` **602/602**（0 fail / 0 skip）；隔离 UI 验收 **252/252**（React 19.3.1）；host-rpc 验收通过；`node test/snapshot-benchmark.mjs` 全部门槛 PASS（idle 10 RPC/5min、active P95 4.72ms/P99 20.67ms、CPU 降 99.1%、`TASK_EVENT_GAP=0`）。真实宿主 smoke 与经纬 seq/软删除契约对齐仍待后续。
+
 ## [1.8.3] - 2026-12-31
 
 - **持久游标（store.js）**：`tasks.json` 新增可选持久字段 `mutationRevision`、`snapshotGeneration`、`baseSeq` 与任务级 `lastMutationRevision`（`validateState` 只接受非负安全整数，缺失由 `init` 补默认值）。`#commit` 在 mutator 返回且 `changed!==false` 后、`#write` 之前递增 `mutationRevision`（写盘失败 `#state` 与修订号都不推进）；`create`/`applyChanges`/`init` 恢复写给被创建/修改/恢复的任务打同值 `lastMutationRevision`；`remove`、`cleanup-stale`、`archive-cleanup`、`archive-restore` 递增 `snapshotGeneration` 并把 `baseSeq` 推进到当时 `latestSeq`。普通提交只增 `mutationRevision`，不改 `baseSeq`。游标字段不进 `taskEvents`/`eventSequence`，不补写 `task.updated`；`taskEvents` 严格单调与 `replayTaskEvents` 对外形状零改。

@@ -4,7 +4,7 @@ import { realpathSync } from 'node:fs'
 import { normalizeAccessControl } from './collaboration.js'
 import { ACTIVE_TASK_STATES } from './store.js'
 
-const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'failed'])
+const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'stopped', 'failed'])
 const READ_TOOLS = new Set(['read', 'read_image'])
 const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
 const MUTATION_TOOLS = new Set(['write', 'edit'])
@@ -24,6 +24,7 @@ const REFERENCE_DENY_FILES = new Set([
 ])
 const REFERENCE_DENY_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx', '.ppk'])
 const ALL_AGENT_INSTALLATIONS = (globalThis[Symbol.for('dsh-session-collab.write-safety.installations')] ??= new WeakMap())
+const KNOWN_COLLAB_TARGETS = (globalThis[Symbol.for('dsh-session-collab.write-safety.known-targets')] ??= new Set())
 const DISPOSE_IDLE_TIMEOUT_MS = 30_000
 
 async function waitForIdle(agent, timeoutMs) {
@@ -141,11 +142,11 @@ function taskAccess(task) {
   })
 }
 
-function taskPolicy(tasks, agentId, previouslyKnown) {
+function taskPolicy(tasks, agentId) {
   if (!Array.isArray(tasks)) return { kind: 'unknown' }
   const matching = tasks.filter(task => task?.targetSessionId === agentId)
   if (matching.some(task => typeof task.status !== 'string' || !TASK_STATUSES.has(task.status))) return { kind: 'unknown' }
-  const active = matching.filter(task => ACTIVE_TASK_STATES.has(task.status))
+  const active = matching.filter(task => ACTIVE_TASK_STATES.has(task.status) && !(typeof task.acknowledgedAt === 'string' && task.acknowledgedAt))
   if (active.length > 1) return { kind: 'unknown' }
   if (active.length === 1) {
     const task = active[0]
@@ -155,7 +156,6 @@ function taskPolicy(tasks, agentId, previouslyKnown) {
       return { kind: 'unknown' }
     }
   }
-  if (previouslyKnown && matching.length === 0) return { kind: 'unknown' }
   return { kind: 'none' }
 }
 
@@ -306,8 +306,8 @@ function decideTool(exec, policy, actualPath) {
   return undefined
 }
 
-function latestPolicyFrom(tasks, agentId, knownTargets) {
-  return taskPolicy(tasks, agentId, knownTargets.has(agentId))
+function latestPolicyFrom(tasks, agentId) {
+  return taskPolicy(tasks, agentId)
 }
 
 function hostService(ctx, key) {
@@ -339,7 +339,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   // 否则插件 fiber 释放会先移除监听器，旧守卫对一切工具报 task state is unknown。
   // 注册表也以 root 为键：HMR 每次产生新的插件 ctx，只有 root 稳定可跨实例找到旧守卫。
 
-  const knownTargets = new Set()
+  const knownTargets = KNOWN_COLLAB_TARGETS
   const installations = new Map()
   const policiesByExecution = new WeakMap()
   const resolvedPathsByExecution = new WeakMap()
@@ -381,7 +381,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   async function freshPolicy(agentId) {
     try {
       const tasks = await readTasks()
-      return latestPolicyFrom(tasks, agentId, knownTargets)
+      return latestPolicyFrom(tasks, agentId)
     } catch {
       return knownTargets.has(agentId) ? { kind: 'unknown' } : { kind: 'none' }
     }

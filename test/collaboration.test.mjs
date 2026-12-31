@@ -34,6 +34,8 @@ test('only settled completed or cancelled tasks enter history; attention is sepa
     moveCompletedToHistory: false,
   }), { isHistory: false, needsAttention: false })
   assert.deepEqual(classifyTask(task('cancelled', 'cancelled')), { isHistory: true, needsAttention: false })
+  assert.deepEqual(classifyTask(task('stopped', 'stopped')), { isHistory: true, needsAttention: false })
+  assert.deepEqual(classifyTask(task('stopped', 'stopped'), { moveCancelledToHistory: false }), { isHistory: false, needsAttention: false })
   for (const status of ['failed', 'delivery-unknown', 'future-status']) {
     assert.deepEqual(classifyTask(task(status, status)), { isHistory: false, needsAttention: true })
   }

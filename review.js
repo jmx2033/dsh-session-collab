@@ -613,6 +613,13 @@ function requestRecord(state, requesterId, requestId) {
 export function createReviewService(ctx, config = {}, service, archiver) {
   const settingsConfig = { ...config, logger: config.logger || ctx.logger }
 
+  async function assertRequesterNotCollaborator(requesterId) {
+    const tasks = await service?.store?.list?.()
+    if (Array.isArray(tasks) && tasks.some(task => task.targetSessionId === requesterId)) {
+      throw Object.assign(new Error('collaborator sessions cannot create or delegate other collaboration tasks'), { rpcCode: 'COLLAB_RECURSIVE_FORBIDDEN', code: 'COLLAB_RECURSIVE_FORBIDDEN' })
+    }
+  }
+
   async function persistSessionRuntime(record, roleId) {
     if (isCompleteSessionRuntime(record.sessionRuntime)) return record.sessionRuntime
     const snapshot = sessionRuntimeSnapshot(roleId, await loadSettings(settingsConfig))
@@ -820,6 +827,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   async function create(args, exec) {
     const requesterId = inputText(exec?.agent?.id, 'exec.agent.id', 256)
+    await assertRequesterNotCollaborator(requesterId)
     const sourceSessionId = inputText(args?.sourceSessionId || requesterId, 'sourceSessionId', 256)
     if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
     const task = inputText(args?.task, 'task')
@@ -1010,6 +1018,7 @@ export function createReviewService(ctx, config = {}, service, archiver) {
 
   async function spawn(args, exec) {
     const requesterId = inputText(exec?.agent?.id, 'exec.agent.id', 256)
+    await assertRequesterNotCollaborator(requesterId)
     const sourceSessionId = inputText(args?.sourceSessionId || requesterId, 'sourceSessionId', 256)
     if (sourceSessionId !== requesterId) throw new TypeError('sourceSessionId must match the calling DSH session')
     const task = inputText(args?.task, 'task')

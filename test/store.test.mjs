@@ -397,7 +397,7 @@ test('archive cleanup removes tasks rows only, keeps taskEvents and seq continuo
   assert.equal(failedPlan.expectedCount, 0)
   await assert.rejects(() => store.cleanupArchiveTasks(failedPlan), /变化/)
   assert.equal((await store.list()).length, 1)
-  // 单批上限 1000：超限直接拒绝，不写备份/trash、不删任务。
+  // 单批上限 20000：超限直接拒绝，不写备份/trash、不删任务。
   const oversized = { ...failedPlan, expectedCount: TRASH_MAX_ITEMS_PER_BATCH + 1, candidates: Array.from({ length: TRASH_MAX_ITEMS_PER_BATCH + 1 }, (_, index) => ({ id: `collab-over-${index}`, expectedUpdatedAt: OLD, expectedStatus: 'completed', expectedNotificationStatus: 'consumed', expectedStopRequestedAt: null })) }
   await assert.rejects(() => store.cleanupArchiveTasks(oversized), /最多清理/)
   assert.equal((await store.list()).length, 1)
@@ -1085,4 +1085,144 @@ test('1.8.3 legacy state fills revision defaults in memory and validateState rej
   const badTask = { ...raw, tasks: [{ ...raw.tasks[0], lastMutationRevision: -1 }] }
   await writeFile(file, JSON.stringify(badTask), 'utf8')
   await assert.rejects(() => new TaskStore(file).init(), /last mutation revision is invalid/)
+})
+
+test('1.8.4 acknowledgeTask archives failed tasks as fields only: status/result/events/sequence untouched, idempotent and persisted', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const { task: created } = await store.create(task({ requestId: 'ack-a' }))
+  await store.transition(created.id, ['queued'], { status: 'failed', failureStage: 'route', deliveryError: 'model route 503' })
+  await store.update(created.id, { result: { summary: '保留的结果', changedFiles: ['a.js'] } })
+  const before = await store.snapshotRead()
+  const beforeTask = before.tasks.find(row => row.id === created.id)
+  const eventsBefore = await store.replayTaskEvents({ limit: 500 })
+  const persistedBefore = JSON.parse(await readFile(file, 'utf8'))
+
+  const first = await store.acknowledgeTask(created.id, { expectedUpdatedAt: beforeTask.updatedAt, acknowledgedBy: 'session-requester' })
+  assert.equal(first.changed, true)
+  assert.equal(first.already, false)
+  assert.equal(first.task.status, 'failed')
+  assert.equal(first.task.notificationStatus, 'none')
+  assert.deepEqual(first.task.result, { summary: '保留的结果', changedFiles: ['a.js'] })
+  assert.equal(first.task.acknowledgedBy, 'session-requester')
+  assert.ok(Number.isFinite(Date.parse(first.task.acknowledgedAt)))
+
+  const after = await store.snapshotRead()
+  const afterTask = after.tasks.find(row => row.id === created.id)
+  assert.equal(afterTask.status, 'failed')
+  assert.equal(afterTask.result.summary, '保留的结果')
+  assert.equal(afterTask.notificationStatus, 'none')
+  assert.deepEqual(afterTask.events, beforeTask.events)
+  assert.equal(after.mutationRevision, before.mutationRevision + 1)
+  assert.equal(after.snapshotGeneration, before.snapshotGeneration)
+  assert.equal(after.baseSeq, before.baseSeq)
+  assert.equal(after.latestSeq, before.latestSeq)
+  assert.deepEqual(await store.replayTaskEvents({ limit: 500 }), eventsBefore)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).eventSequence, persistedBefore.eventSequence)
+
+  // 幂等：重复调用（即使带旧 expectedUpdatedAt）不写盘、不改 updatedAt/acknowledgedAt。
+  const repeated = await store.acknowledgeTask(created.id, { expectedUpdatedAt: beforeTask.updatedAt, acknowledgedBy: 'session-requester' })
+  assert.equal(repeated.changed, true)
+  assert.equal(repeated.already, true)
+  assert.equal(repeated.task.acknowledgedAt, first.task.acknowledgedAt)
+  assert.equal(repeated.task.updatedAt, first.task.updatedAt)
+  const again = await store.snapshotRead()
+  assert.equal(again.mutationRevision, after.mutationRevision)
+  assert.equal(again.tasks.find(row => row.id === created.id).updatedAt, afterTask.updatedAt)
+
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  const saved = (await reopened.snapshotRead()).tasks.find(row => row.id === created.id)
+  assert.equal(saved.acknowledgedAt, first.task.acknowledgedAt)
+  assert.equal(saved.acknowledgedBy, 'session-requester')
+  assert.equal(saved.status, 'failed')
+})
+
+test('1.8.4 acknowledgeTask rejects non-failed states, stale expectedUpdatedAt and concurrent writers atomically', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const { task: queuedTask } = await store.create(task({ requestId: 'ack-b' }))
+  const queued = await store.acknowledgeTask(queuedTask.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(queued.changed, false)
+  assert.equal(queued.reason, 'conflict')
+  assert.equal(queued.task.acknowledgedAt, undefined)
+
+  const { task: failedTask } = await store.create(task({ requestId: 'ack-c' }))
+  await store.transition(failedTask.id, ['queued'], { status: 'failed' })
+  const current = (await store.snapshotRead()).tasks.find(row => row.id === failedTask.id)
+  await store.update(failedTask.id, { phase: 'changed-after-read' })
+  const stale = await store.acknowledgeTask(failedTask.id, { expectedUpdatedAt: current.updatedAt, acknowledgedBy: 'session-requester' })
+  assert.equal(stale.changed, false)
+  assert.equal(stale.reason, 'conflict')
+  assert.equal(stale.task.acknowledgedAt, undefined)
+
+  const fresh = (await store.snapshotRead()).tasks.find(row => row.id === failedTask.id)
+  const [a, b] = await Promise.all([
+    store.acknowledgeTask(failedTask.id, { expectedUpdatedAt: fresh.updatedAt, acknowledgedBy: 'session-requester' }),
+    store.acknowledgeTask(failedTask.id, { expectedUpdatedAt: fresh.updatedAt, acknowledgedBy: 'session-requester' }),
+  ])
+  assert.deepEqual([a.already, b.already].sort(), [false, true])
+  assert.equal(a.task.acknowledgedAt, b.task.acknowledgedAt)
+  const after = (await store.snapshotRead()).tasks.find(row => row.id === failedTask.id)
+  assert.equal(after.updatedAt, a.task.updatedAt)
+  assert.equal(after.status, 'failed')
+
+  const { task: unknownTask } = await store.create(task({ requestId: 'ack-d' }))
+  await store.transition(unknownTask.id, ['queued'], { status: 'delivery-unknown' })
+  const ackUnknown = await store.acknowledgeTask(unknownTask.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(ackUnknown.changed, true)
+  assert.equal(ackUnknown.task.status, 'delivery-unknown')
+
+  const { task: completedTask } = await store.create(task({ requestId: 'ack-e' }))
+  await store.transition(completedTask.id, ['queued'], { status: 'completed' })
+  const completed = await store.acknowledgeTask(completedTask.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(completed.changed, false)
+  assert.equal(completed.reason, 'conflict')
+  const missing = await store.acknowledgeTask('collab-missing', { acknowledgedBy: 'session-requester' })
+  assert.equal(missing.changed, false)
+  assert.equal(missing.reason, 'not-found')
+  await assert.rejects(() => store.acknowledgeTask(failedTask.id, { acknowledgedBy: '' }), /acknowledgedBy/)
+
+  // retry 路径用 undefined 清除归档标记：字段从持久对象里消失，可以再次被归档。
+  const { task: retryTask } = await store.create(task({ requestId: 'ack-f' }))
+  await store.transition(retryTask.id, ['queued'], { status: 'failed' })
+  const archived = await store.acknowledgeTask(retryTask.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(archived.changed, true)
+  const retried = await store.transition(retryTask.id, ['failed'], { status: 'queued', acknowledgedAt: undefined, acknowledgedBy: undefined })
+  assert.equal(retried.changed, true)
+  assert.equal(Object.hasOwn(retried.task, 'acknowledgedAt'), false)
+  assert.equal(Object.hasOwn(retried.task, 'acknowledgedBy'), false)
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')).tasks.find(row => row.id === retryTask.id), 'acknowledgedAt'), false)
+})
+
+test('1.8.4 validateState accepts paired acknowledgement fields and rejects malformed ones', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const { task: created } = await store.create(task({ requestId: 'ack-v' }))
+  await store.transition(created.id, ['queued'], { status: 'failed' })
+  const ack = await store.acknowledgeTask(created.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(ack.changed, true)
+  const raw = JSON.parse(await readFile(file, 'utf8'))
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  assert.equal((await reopened.snapshotRead()).tasks[0].acknowledgedBy, 'session-requester')
+  assert.equal((await reopened.snapshotRead()).tasks[0].acknowledgedAt, ack.task.acknowledgedAt)
+
+  const baseTask = raw.tasks[0]
+  const variants = [
+    { ...baseTask, acknowledgedBy: undefined },
+    { ...baseTask, acknowledgedAt: undefined },
+    { ...baseTask, acknowledgedAt: 'not-a-date' },
+    { ...baseTask, acknowledgedAt: '' },
+    { ...baseTask, acknowledgedAt: 123 },
+    { ...baseTask, acknowledgedBy: '' },
+    { ...baseTask, acknowledgedBy: 'x'.repeat(257) },
+  ]
+  for (const variant of variants) {
+    await writeFile(file, JSON.stringify({ ...raw, tasks: [variant] }), 'utf8')
+    await assert.rejects(() => new TaskStore(file).init(), /acknowledgement/)
+  }
 })

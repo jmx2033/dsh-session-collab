@@ -3,8 +3,8 @@
 import { relationshipKey } from './collaboration.js'
 
 export const TRASH_FORMAT_VERSION = 1
-export const TRASH_MAX_BYTES = 32 * 1024 * 1024
-export const TRASH_MAX_ITEMS_PER_BATCH = 1000
+export const TRASH_MAX_BYTES = 64 * 1024 * 1024
+export const TRASH_MAX_ITEMS_PER_BATCH = 20000
 export const TRASH_RETENTION_DAYS = 7
 export const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
 

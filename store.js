@@ -77,6 +77,16 @@ function validateState(value) {
     if (task.lastMutationRevision !== undefined && (!Number.isSafeInteger(task.lastMutationRevision) || task.lastMutationRevision < 0)) {
       throw new TypeError(`session-collab task ${task.id} last mutation revision is invalid`)
     }
+    // 1.8.4 标记已处理：可选成对字段；存在时必须是合法时间与非空发起会话 ID。
+    const hasAcknowledgedAt = task.acknowledgedAt !== undefined
+    const hasAcknowledgedBy = task.acknowledgedBy !== undefined
+    if (hasAcknowledgedAt !== hasAcknowledgedBy) {
+      throw new TypeError(`session-collab task ${task.id} acknowledgement is incomplete`)
+    }
+    if (hasAcknowledgedAt && (typeof task.acknowledgedAt !== 'string' || !task.acknowledgedAt || task.acknowledgedAt.length > 64 || !Number.isFinite(Date.parse(task.acknowledgedAt))
+      || typeof task.acknowledgedBy !== 'string' || !task.acknowledgedBy || task.acknowledgedBy.length > 256)) {
+      throw new TypeError(`session-collab task ${task.id} acknowledgement is invalid`)
+    }
     ids.add(task.id)
   }
   // 1.8.3 增量快照游标：可选持久字段，缺失时由 init 补默认值，不写入 taskEvents/eventSequence。
@@ -211,6 +221,8 @@ function applyChanges(task, changes, state) {
   const previousStopRequestedAt = task.stopRequestedAt
   const previousEventIds = new Set((task.events || []).map(event => event?.id).filter(Boolean))
   Object.assign(task, changes, { updatedAt: typeof changes?.updatedAt === 'string' ? changes.updatedAt : new Date().toISOString() })
+  // undefined 表示清除可选字段（例如重试时清掉归档标记），不把 undefined 写进持久对象。
+  for (const key of Object.keys(changes)) if (changes[key] === undefined) delete task[key]
   // 任务级定位依据：与本次 #commit 写盘前推进的 mutationRevision 同值（state 此刻仍是旧值）。
   task.lastMutationRevision = (state.mutationRevision || 0) + 1
   const labels = { queued: '重新排队', dispatching: '正在交接', dispatched: '任务已投递', 'delivery-unknown': '交接待核实', failed: '未能唤醒', completed: '结果回传', cancelled: '任务已取消', stopped: '任务已停止' }
@@ -312,7 +324,7 @@ export class TaskStore {
 
   async #writeTrash(trash) {
     validateTrash(trash)
-    const text = `${JSON.stringify(trash, null, 2)}\n`
+    const text = `${JSON.stringify(trash)}\n`
     if (Buffer.byteLength(text, 'utf8') > TRASH_MAX_BYTES) {
       throw new RangeError(`session-collab trash exceeds ${TRASH_MAX_BYTES} bytes`)
     }
@@ -891,6 +903,30 @@ export class TaskStore {
       if (!changes) return { changed: false, value: { changed: false, task } }
       applyChanges(task, changes, state)
       return { value: { changed: true, task } }
+    })
+  }
+
+  // 1.8.4 标记已处理：单次 #exclusive 内原子检查状态与 expectedUpdatedAt，只写 acknowledged 字段；
+  // 不改 status/result/notificationStatus、不追加事件、不推进 eventSequence；已标记时幂等返回且不写盘。
+  async acknowledgeTask(id, options = {}) {
+    const acknowledgedBy = options?.acknowledgedBy
+    const expectedUpdatedAt = options?.expectedUpdatedAt
+    if (typeof acknowledgedBy !== 'string' || !acknowledgedBy) throw new TypeError('acknowledgedBy must be non-empty text')
+    if (expectedUpdatedAt !== undefined && (typeof expectedUpdatedAt !== 'string' || !expectedUpdatedAt)) {
+      throw new TypeError('expectedUpdatedAt must be non-empty text')
+    }
+    return this.#commit((state) => {
+      const task = state.tasks.find((row) => row.id === id)
+      if (!task) return { changed: false, value: { changed: false, reason: 'not-found', task: undefined } }
+      if (!['failed', 'delivery-unknown'].includes(task.status)) {
+        return { changed: false, value: { changed: false, reason: 'conflict', task } }
+      }
+      if (task.acknowledgedAt) return { changed: false, value: { changed: true, already: true, task } }
+      if (expectedUpdatedAt !== undefined && task.updatedAt !== expectedUpdatedAt) {
+        return { changed: false, value: { changed: false, reason: 'conflict', task } }
+      }
+      applyChanges(task, { acknowledgedAt: new Date().toISOString(), acknowledgedBy }, state)
+      return { value: { changed: true, already: false, task } }
     })
   }
 }
