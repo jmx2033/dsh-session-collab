@@ -295,7 +295,8 @@ function eventLogPrefix(text) {
     const line = text.slice(offset, end).replace(/\r$/, '')
     let parsed
     try { parsed = JSON.parse(line) } catch { break }
-    if (!isValidEventShape(parsed) || parsed.seq !== events.length + 1) break
+    // 历史上事件日志被裁剪过，seq 可以跳号；只要求严格递增。
+    if (!isValidEventShape(parsed) || parsed.seq <= (events.length ? events.at(-1).seq : 0)) break
     events.push(parsed)
     offset = newline < 0 ? text.length : newline + 1
   }
@@ -445,7 +446,8 @@ export class TaskStore {
       if (embedded) {
         let previous = 0
         for (const event of loaded.taskEvents) {
-          if (!isValidEventShape(event) || event.seq !== previous + 1) throw new Error('session-collab task event log is corrupt')
+          // 旧内嵌日志允许历史裁剪造成的 seq 跳号（validateState 只要求严格递增）；只拒结构损坏/重复/乱序。
+          if (!isValidEventShape(event) || event.seq <= previous) throw new Error('session-collab task event log is corrupt')
           previous = event.seq
         }
         events = clone(loaded.taskEvents)
@@ -464,12 +466,13 @@ export class TaskStore {
           exists = false
         }
         const prefix = eventLogPrefix(text)
-        if (eventSequence > 0 && (!exists || prefix.events.length < eventSequence)) {
-          throw new Error('session-collab task event log is missing committed events')
-        }
         if (eventSequence > 0) {
-          events = prefix.events.slice(0, eventSequence)
-          eventsNeedRewrite = prefix.events.length > eventSequence || prefix.remainder.length > 0
+          events = prefix.events.filter(event => event.seq <= eventSequence)
+          // 已提交前缀必须以 seq === eventSequence 的那条事件收尾（中间允许历史裁剪造成的跳号）。
+          if (!exists || events.length === 0 || events.at(-1).seq !== eventSequence) {
+            throw new Error('session-collab task event log is missing committed events')
+          }
+          eventsNeedRewrite = events.length < prefix.events.length || prefix.remainder.length > 0
         } else {
           events = []
           eventsNeedRewrite = exists && text.length > 0

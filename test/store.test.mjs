@@ -1683,3 +1683,47 @@ test('1.12.0 init writes nothing when legacy embedded taskEvents migration fails
   await again.init()
   assert.deepEqual(await readEventLog(again), migrated)
 })
+
+test('1.12.1 embedded event log with historical seq gaps migrates, and gapped event files load', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const a = (await store.create(task({ requestId: 'gap-a' }))).task
+  await store.update(a.id, { status: 'completed', notificationStatus: 'consumed' })
+  const events = await readEventLog(store)
+  assert.deepEqual(events.map(event => event.seq), Array.from({ length: events.length }, (_, index) => index + 1))
+  assert.ok(events.length >= 3)
+  // 模拟历史裁剪：中间少一条，末尾 seq 仍等于 eventSequence。
+  const gapped = events.filter((event, index) => index !== 1)
+  const legacy = JSON.parse(await readFile(file, 'utf8'))
+  legacy.taskEvents = gapped
+  legacy.eventSequence = events.at(-1).seq
+  await writeFile(file, JSON.stringify(legacy), 'utf8')
+  await rm(store.eventsFilePath)
+  const migrated = new TaskStore(file)
+  const state = await migrated.init()
+  assert.equal(state.eventSequence, events.at(-1).seq)
+  assert.deepEqual((await readEventLog(migrated)).map(event => event.seq), gapped.map(event => event.seq))
+  assert.deepEqual((await migrated.replayTaskEvents({ limit: 500 })).events.map(event => event.seq), gapped.map(event => event.seq))
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'taskEvents'), false)
+  // 重开走事件文件解析：跳号仍被接受（严格递增即可）。
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  assert.deepEqual((await readEventLog(reopened)).map(event => event.seq), gapped.map(event => event.seq))
+  // 新提交从 eventSequence+1 起连续追加。
+  const base = events.at(-1).seq
+  await reopened.create(task({ requestId: 'gap-b' }))
+  const all = await readEventLog(reopened)
+  assert.deepEqual(all.map(event => event.seq), [...gapped.map(event => event.seq), base + 1, base + 2])
+  assert.equal((await reopened.replayTaskEvents({ after: base })).events.length, 2)
+
+  // 事件文件缺最后一条已提交事件（seq < eventSequence）→ fail-closed。
+  const text = await readFile(reopened.eventsFilePath, 'utf8')
+  const lines = text.trim().split('\n')
+  await writeFile(reopened.eventsFilePath, lines.slice(0, -1).join('\n') + '\n', 'utf8')
+  const truncated = new TaskStore(file)
+  await assert.rejects(() => truncated.init(), /missing committed events/)
+  await assert.rejects(() => truncated.list(), /not initialized/)
+  await writeFile(reopened.eventsFilePath, text, 'utf8')
+})

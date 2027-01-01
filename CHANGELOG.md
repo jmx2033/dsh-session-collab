@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.12.1] - 2026-12-31
+
+- **修复 v1.12.0 事件日志迁移对历史跳号的误拒**：真实旧档 `tasks.json` 内嵌 `taskEvents` 历史上被裁剪过，seq 存在跳号（实测 14271 条事件、251 处跳号，末尾 seq === eventSequence === 14804）。v1.12.0 的迁移校验要求内嵌日志逐条 `seq === previous + 1`，导致 `TaskStore.init()` 抛 `session-collab task event log is corrupt`、`collab_status` 等全部同砚工具不可用（未写任何文件）。修复：内嵌日志与 `task-events.jsonl` 解析都只要求 seq **严格递增**（允许历史跳号）；已提交事件 = 前缀中 `seq <= eventSequence` 的部分且必须以 `seq === eventSequence` 收尾（`eventSequence > 0` 时），缺失末尾/重复/乱序/损坏仍 fail-closed；新追加事件始终从 `eventSequence+1` 连续递增。新增回归：带跳号内嵌日志迁移、带跳号事件文件重开、新提交续号、缺末尾事件 fail-closed。
+- 验证（实测）：带宿主 env `npm test` **640/640**（0 fail / 0 skip）；用真实 `~/.dsh/session-collab` 的 tasks.json/trash.json 临时副本验证 init 成功（64 live + 1068 trash 迁移墓碑 = 1132 行，14271 条事件、eventSequence 14804）、重开与 replay 正常、新提交从 14805 起连续；迁移前已备份真实 `tasks.json`/`trash.json`（`.bak-v1.12.1-pre-migration-*`）。
+
 ## [1.12.0] - 2026-12-31
 
 - **事件日志独立 append-only 文件（架构收敛第 4 期）**：新增 `task-events.jsonl`（与 tasks.json 同目录，`TaskStore` 选项 `eventsFile` 可覆盖）；每行 `{seq,taskId,type,at,data}`，seq 从 1 严格连续。tasks.json 不再持久化 `taskEvents` 数组（`#write` 剥离），只保留 `eventSequence` 作为提交点；内存 `#state.taskEvents` 保持完整，`appendTaskEvent` 与 mutator/reader 不改。`replayTaskEvents`/`snapshotRead`/`latestTaskEvent` 读取语义、字段、seq、`deletedTaskIds`、游标零改；sessionApi 仍 v2（经纬零改）。
