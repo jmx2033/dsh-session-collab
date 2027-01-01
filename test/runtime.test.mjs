@@ -2454,7 +2454,7 @@ test('B1 chat-only claimed turn never auto-completes or closes a dispatched task
   assert.equal(task.status, 'dispatched', 'chat-only turn must not auto-capture or mark delivery unknown')
 })
 
-test('1.13.0 explicit progress and finish succeed after a model switch creates a chat-only turn', async t => {
+test('1.12.2 explicit progress and finish succeed after a model switch creates a chat-only turn', async t => {
   const { service, repo, requesterExec, emit, messages } = await setup(t)
   const receipt = await service.tools.delegate(delegateArgs(repo, 'task owns another turn'), requesterExec)
   assert.ok(messages.get('session-worker')[0])
@@ -2579,7 +2579,7 @@ test('B1 unturned user/message never fabricates or overrides the claimed turn ow
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
 
-  // 显式 finish 由 assigned target 执行仍成功；acknowledged delivery-unknown 的显式 finish 按既约被拒。
+  // 显式 finish 由 assigned target 执行仍成功；已 completed 的任务再 finish 被拒。
   const finished = await service.tools.finish({ taskId: receipt.taskId, summary: 'claimed turn 3 finished' }, { agent: { id: 'session-worker' } })
   assert.equal(finished.status, 'completed')
   await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'already completed' }, { agent: { id: 'session-worker' } }))
