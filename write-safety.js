@@ -119,17 +119,6 @@ export function normalizeWriteAccess({ repoPath, accessMode, writeScopes } = {})
   return access
 }
 
-function reviewTask(task) {
-  if (task.origin === 'spawn') return false
-  if (task.taskKind === 'review') return true
-  if (task.taskKind !== undefined) return false
-  const review = task.review
-  return Boolean(review && !review.existingSession
-    && typeof review.preset === 'string' && review.preset.trim()
-    && review.provider && review.model
-    && ['max', 'xhigh', 'high', 'medium', 'low', 'off'].includes(review.reasoningEffort))
-}
-
 function grantAccess(grant) {
   return normalizeWriteAccess({ repoPath: grant.repoPath, accessMode: grant.accessMode, writeScopes: grant.writeScopes })
 }
