@@ -328,7 +328,7 @@ async function seedTerminal(store, overrides = {}, patch = {}) {
   return (await store.list()).find(row => row.id === created.id)
 }
 
-test('archive cleanup removes tasks rows only, keeps taskEvents and seq continuous', async t => {
+test('1.11.0 archive cleanup soft-deletes task rows, keeps taskEvents and seq continuous', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const store = new TaskStore(file)
@@ -353,7 +353,15 @@ test('archive cleanup removes tasks rows only, keeps taskEvents and seq continuo
   assert.deepEqual([...receipt.removedTaskIds].sort(), ['collab-clean-a', 'collab-clean-b', 'collab-clean-d'])
 
   const afterState = JSON.parse(await readFile(file, 'utf8'))
-  assert.deepEqual(afterState.tasks.map(row => row.id), [c.id])
+  assert.equal(afterState.tasks.length, 4)
+  const tomb = id => afterState.tasks.find(row => row.id === id)
+  for (const id of ['collab-clean-a', 'collab-clean-b', 'collab-clean-d']) {
+    assert.equal(tomb(id).deletedBy, 'archive-cleanup')
+    assert.equal(tomb(id).deletedBatchId, receipt.batchId)
+    assert.equal(tomb(id).deletedAt, new Date(NOW).toISOString())
+  }
+  assert.equal(tomb(c.id).deletedAt, undefined)
+  assert.deepEqual((await store.list()).map(row => row.id), [c.id])
   assert.deepEqual(afterState.taskEvents, beforeState.taskEvents)
   assert.equal(afterState.eventSequence, beforeState.eventSequence)
   assert.equal(afterState.sequence, beforeState.sequence)
@@ -384,13 +392,22 @@ test('archive cleanup removes tasks rows only, keeps taskEvents and seq continuo
   }
   for (const token of ['SECRET-RESULT', 'SECRET-FILE', 'SECRET-CMD', 'SECRET-OUTPUT', 'SECRET-EVENT', 'Make a change']) assert.equal(backup.includes(token), false, token)
 
-  const trash = validateTrash(JSON.parse(await readFile(store.trashFilePath, 'utf8')))
-  assert.equal(trash.batches.length, 1)
-  assert.deepEqual([...trash.batches[0].taskIds].sort(), ['collab-clean-a', 'collab-clean-b', 'collab-clean-d'])
-  const restored = trash.batches[0].items.find(item => item.taskId === 'collab-clean-a').snapshot
-  assert.deepEqual(restored, a)
-  assert.equal(restored.requestFingerprint, a.requestFingerprint)
-  assert.equal(restored.result.summary, 'SECRET-RESULT')
+  const trashView = await store.listTrash(NOW)
+  assert.equal(trashView.version, 1)
+  assert.equal(trashView.batches.length, 1)
+  assert.equal(trashView.batches[0].batchId, receipt.batchId)
+  assert.equal(trashView.batches[0].deletedAt, new Date(NOW).toISOString())
+  assert.equal(trashView.batches[0].retainedUntil, receipt.retainedUntil)
+  assert.equal(trashView.batches[0].scope, null)
+  assert.equal(trashView.batches[0].backupPath, '')
+  assert.equal(trashView.total, 3)
+  assert.equal(trashView.expiredCount, 0)
+  const item = trashView.batches[0].items.find(entry => entry.taskId === 'collab-clean-a')
+  assert.equal(item.status, a.status)
+  assert.equal(item.requesterId, a.requesterId)
+  assert.equal(item.deletedAt, undefined)
+  assert.equal(item.batchId, undefined)
+  assert.equal(await readFile(store.trashFilePath, 'utf8').then(() => false, error => error.code), 'ENOENT')
 
   // 状态范围只删 selected；older-than 以服务端时钟为准。
   const { plan: failedPlan } = planArchiveCleanup(await store.list(), { scope: { kind: 'statuses', statuses: ['failed'] }, now: NOW })
@@ -404,7 +421,7 @@ test('archive cleanup removes tasks rows only, keeps taskEvents and seq continuo
   assert.equal((await readdir(store.backupsDir)).length, 1)
 })
 
-test('archive cleanup aborts on backup, trash or tasks write failure without deleting', async t => {
+test('1.11.0 archive cleanup aborts on backup or tasks write failure without deleting', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const blockedBackups = path.join(dir, 'blocked-backups')
@@ -419,19 +436,7 @@ test('archive cleanup aborts on backup, trash or tasks write failure without del
   assert.equal((await readFile(store1.trashFilePath, 'utf8').catch(error => error.code)) === 'ENOENT', true)
   assert.equal((await store1.replayTaskEvents({})).deletedTaskIds, undefined)
 
-  // trash 写盘失败：tasks 未改、备份被撤回。
-  const store2 = new TaskStore(file)
-  await store2.init()
-  const before2 = await store2.list()
-  const { plan: plan2 } = planArchiveCleanup(before2, { scope: { kind: 'all' }, now: NOW })
-  await rm(store2.trashFilePath, { force: true })
-  await mkdir(store2.trashFilePath)
-  await assert.rejects(() => store2.cleanupArchiveTasks(plan2))
-  assert.deepEqual(await store2.list(), before2)
-  assert.equal((await readdir(store2.backupsDir)).length, 0)
-  await rm(store2.trashFilePath, { recursive: true, force: true })
-
-  // tasks 写盘失败：trash 回滚到调用前，备份撤回，任务未删。
+  // tasks 写盘失败：备份撤回，任务未删（仍 live，无墓碑）。
   const store3 = new TaskStore(file)
   await store3.init()
   const before3 = await store3.list()
@@ -440,13 +445,11 @@ test('archive cleanup aborts on backup, trash or tasks write failure without del
   await mkdir(file)
   await assert.rejects(() => store3.cleanupArchiveTasks(plan3))
   assert.deepEqual(await store3.list(), before3)
-  const trashAfter = JSON.parse(await readFile(store3.trashFilePath, 'utf8'))
-  assert.deepEqual(trashAfter, emptyTrash())
   assert.equal((await readdir(store3.backupsDir)).length, 0)
   await rm(file, { recursive: true, force: true })
 })
 
-test('startup reconciliation drops fake tombstones, keeps real ones and fails closed on invalid trash', async t => {
+test('1.11.0 legacy trash.json migrates into soft-deleted rows, skips fake tombstones and fails closed on invalid trash', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const store = new TaskStore(file)
@@ -455,40 +458,75 @@ test('startup reconciliation drops fake tombstones, keeps real ones and fails cl
   await seedTerminal(store, { id: 'collab-recon-b', requestId: 'recon-b' })
   const beforeState = JSON.parse(await readFile(file, 'utf8'))
   const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
-  await store.cleanupArchiveTasks(plan)
-  // 模拟崩溃：trash.json 已写（两条 tombstone），tasks.json 仍是删除前的内容（两条都还在）。
+  const receipt = await store.cleanupArchiveTasks(plan)
+  const deletedState = JSON.parse(await readFile(file, 'utf8'))
+  const legacyBatch = (ids) => ({
+    batchId: 'cleanup-legacy-1',
+    taskIds: ids,
+    deletedAt: new Date(NOW).toISOString(),
+    retainedUntil: new Date(NOW + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    scope: { kind: 'all' },
+    backupPath: 'legacy-backup.ndjson',
+    items: ids.map(id => {
+      const snapshot = JSON.parse(JSON.stringify(beforeState.tasks.find(row => row.id === id)))
+      return { taskId: id, expectedUpdatedAt: snapshot.updatedAt, expectedStatus: snapshot.status, expectedNotificationStatus: snapshot.notificationStatus, expectedStopRequestedAt: snapshot.stopRequestedAt ?? null, snapshot }
+    }),
+  })
+
+  // 假 tombstone：trash 里有、tasks 里两条都还 live → 全部跳过，trash 清空，tasks 不变。
   await writeFile(file, JSON.stringify(beforeState), 'utf8')
+  await writeFile(store.trashFilePath, JSON.stringify({ version: 1, batches: [legacyBatch(['collab-recon-a', 'collab-recon-b'])] }), 'utf8')
   const reopened = new TaskStore(file)
   const state = await reopened.init()
   assert.deepEqual(state.tasks.map(row => row.id).sort(), ['collab-recon-a', 'collab-recon-b'])
-  const trash = JSON.parse(await readFile(reopened.trashFilePath, 'utf8'))
-  assert.equal(trash.batches.length, 0)
+  assert.ok(state.tasks.every(row => row.deletedAt === undefined))
+  assert.equal(JSON.parse(await readFile(reopened.trashFilePath, 'utf8')).batches.length, 0)
   assert.equal(state.eventSequence, beforeState.eventSequence)
   assert.deepEqual(state.taskEvents, beforeState.taskEvents)
 
-  // 真实删除的 tombstone 保留，假 tombstone 单独移除。
-  const store2 = new TaskStore(file)
-  await store2.init()
-  const { plan: plan2 } = planArchiveCleanup(await store2.list(), { scope: { kind: 'all' }, now: NOW })
-  await store2.cleanupArchiveTasks(plan2)
-  const deletedState = JSON.parse(await readFile(file, 'utf8'))
-  const partial = JSON.parse(JSON.stringify(deletedState))
-  partial.tasks.push(beforeState.tasks.find(row => row.id === 'collab-recon-a'))
+  // 真 tombstone：a 在旧模型里已物理删除（tasks 无 a），trash 有 a 的快照 → 迁移为墓碑行。
+  const partial = { ...beforeState, tasks: beforeState.tasks.filter(row => row.id !== 'collab-recon-a') }
   await writeFile(file, JSON.stringify(partial), 'utf8')
-  const reopened2 = new TaskStore(file)
-  const state2 = await reopened2.init()
-  assert.deepEqual(state2.tasks.map(row => row.id), ['collab-recon-a'])
-  const trash2 = JSON.parse(await readFile(reopened2.trashFilePath, 'utf8'))
-  assert.deepEqual(trash2.batches.flatMap(batch => batch.taskIds), ['collab-recon-b'])
+  await writeFile(reopened.trashFilePath, JSON.stringify({ version: 1, batches: [legacyBatch(['collab-recon-a'])] }), 'utf8')
+  const migrated = new TaskStore(file)
+  const state2 = await migrated.init()
+  assert.deepEqual((await migrated.list()).map(row => row.id), ['collab-recon-b'])
+  const tombstone = state2.tasks.find(row => row.id === 'collab-recon-a')
+  assert.equal(tombstone.deletedBy, 'archive-cleanup')
+  assert.equal(tombstone.deletedBatchId, 'cleanup-legacy-1')
+  assert.equal(tombstone.deletedAt, legacyBatch(['collab-recon-a']).deletedAt)
+  assert.equal(tombstone.status, 'completed')
+  assert.equal(JSON.parse(await readFile(migrated.trashFilePath, 'utf8')).batches.length, 0)
+  const view = await migrated.listTrash(NOW)
+  assert.equal(view.total, 1)
+  assert.equal(view.batches[0].batchId, 'cleanup-legacy-1')
+  assert.deepEqual(view.batches[0].items.map(item => item.taskId), ['collab-recon-a'])
   assert.deepEqual(state2.taskEvents, beforeState.taskEvents)
   assert.equal(state2.eventSequence, beforeState.eventSequence)
+  // 幂等：再次 init 无动作。
+  const again = new TaskStore(file)
+  const state3 = await again.init()
+  assert.deepEqual(state3.tasks, state2.tasks)
 
   // 非法 trash 格式 fail closed：init 抛错，不设 loaded，不继续清理/恢复。
-  await writeFile(reopened2.trashFilePath, JSON.stringify({ version: 2, batches: [] }), 'utf8')
+  await writeFile(migrated.trashFilePath, JSON.stringify({ version: 2, batches: [] }), 'utf8')
   const broken = new TaskStore(file)
   await assert.rejects(() => broken.init(), /trash/)
   await assert.rejects(() => broken.list(), /not initialized/)
   await assert.rejects(() => broken.listTrash(), /not initialized/)
+
+  // 迁移冲突（sequence 重复）fail closed：tasks.json 与 trash.json 字节不变。
+  const conflictTasks = JSON.parse(JSON.stringify(partial))
+  conflictTasks.tasks.find(row => row.id === 'collab-recon-b').sequence = beforeState.tasks.find(row => row.id === 'collab-recon-a').sequence
+  await writeFile(file, JSON.stringify(conflictTasks), 'utf8')
+  const conflictTrash = JSON.stringify({ version: 1, batches: [legacyBatch(['collab-recon-a'])] })
+  await writeFile(migrated.trashFilePath, conflictTrash, 'utf8')
+  const conflictStore = new TaskStore(file)
+  await assert.rejects(() => conflictStore.init(), /sequence conflicts/)
+  assert.equal(await readFile(file, 'utf8'), JSON.stringify(conflictTasks))
+  assert.equal(await readFile(migrated.trashFilePath, 'utf8'), conflictTrash)
+  void receipt
+  void deletedState
 })
 
 test('restore puts the full snapshot back, is idempotent and rejects conflicts without consuming seq', async t => {
@@ -524,7 +562,7 @@ test('restore puts the full snapshot back, is idempotent and rejects conflicts w
   assert.deepEqual((await store.replayTaskEvents({ limit: 500 })).events, before.events)
   const afterRestoreReplay = await store.replayTaskEvents({ limit: 500 })
   assert.equal(afterRestoreReplay.deletedTaskIds, undefined)
-  assert.equal((JSON.parse(await readFile(store.trashFilePath, 'utf8'))).batches.length, 0)
+  assert.equal(await readFile(store.trashFilePath, 'utf8').then(() => false, error => error.code), 'ENOENT')
 
   // 幂等：重复恢复 skipped，不再改盘。
   const repeatBatch = await store.restoreArchiveTasks({ batchId: receipt.batchId })
@@ -533,12 +571,12 @@ test('restore puts the full snapshot back, is idempotent and rejects conflicts w
   assert.equal(repeatBatch.skipped[0].reason, 'not-found')
   const repeatTask = await store.restoreArchiveTasks({ taskId: 'collab-restore-a' })
   assert.equal(repeatTask.restored, 0)
-  assert.equal(repeatTask.skipped[0].reason, 'not-found')
+  assert.equal(repeatTask.skipped[0].reason, 'already-restored')
   assert.equal((await store.list()).length, 2)
   assert.equal(JSON.parse(await readFile(file, 'utf8')).sequence, stateAfterRestore.sequence)
 })
 
-test('restore conflicts keep tombstones and do not consume seq; other items continue', async t => {
+test('1.11.0 restore conflicts keep tombstones and do not consume seq; other items continue', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const store = new TaskStore(file)
@@ -548,19 +586,20 @@ test('restore conflicts keep tombstones and do not consume seq; other items cont
   const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
   const receipt = await store.cleanupArchiveTasks(plan)
   const seqAfterCleanup = JSON.parse(await readFile(file, 'utf8')).sequence
-  // id 冲突：同 id 已有不同内容的任务。
-  await store.create(task({ id: 'collab-conflict-a', requestId: 'other-a', task: 'different payload' }))
+  // requestId 冲突：软删除后同 requesterId+requestId 重建了新任务，旧墓碑恢复必须被拒。
+  const replacement = (await store.create(task({ requestId: 'conflict-a', task: 'rebuilt after soft delete' }))).task
   const result1 = await store.restoreArchiveTasks({ batchId: receipt.batchId })
   assert.equal(result1.restored, 1)
   assert.deepEqual(result1.restoredTaskIds, ['collab-conflict-b'])
-  assert.deepEqual(result1.conflicts, [{ taskId: 'collab-conflict-a', reason: 'id-conflict' }])
-  const trash1 = JSON.parse(await readFile(store.trashFilePath, 'utf8'))
-  assert.deepEqual(trash1.batches.flatMap(batch => batch.taskIds), ['collab-conflict-a'])
+  assert.deepEqual(result1.conflicts, [{ taskId: 'collab-conflict-a', reason: 'request-conflict' }])
+  const stateAfter = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(stateAfter.tasks.filter(row => row.deletedAt !== undefined).map(row => row.id), ['collab-conflict-a'])
+  assert.deepEqual((await store.list()).map(row => row.id).sort(), ['collab-conflict-b', replacement.id].sort())
   assert.equal(JSON.parse(await readFile(file, 'utf8')).sequence, seqAfterCleanup + 1)
   const seqBeforeFailedRestore = JSON.parse(await readFile(file, 'utf8')).sequence
   const again = await store.restoreArchiveTasks({ taskId: 'collab-conflict-a' })
   assert.equal(again.restored, 0)
-  assert.deepEqual(again.conflicts, [{ taskId: 'collab-conflict-a', reason: 'id-conflict' }])
+  assert.deepEqual(again.conflicts, [{ taskId: 'collab-conflict-a', reason: 'request-conflict' }])
   assert.equal(JSON.parse(await readFile(file, 'utf8')).sequence, seqBeforeFailedRestore)
 
   // sequence 冲突：现存任务占用了快照的 sequence。
@@ -576,38 +615,16 @@ test('restore conflicts keep tombstones and do not consume seq; other items cont
   const seqResult = await store2.restoreArchiveTasks({ batchId: receipt2.batchId })
   assert.equal(seqResult.restored, 0)
   assert.deepEqual(seqResult.conflicts, [{ taskId: 'collab-seq-a', reason: 'sequence-conflict' }])
-  assert.deepEqual(JSON.parse(await readFile(store2.trashFilePath, 'utf8')).batches.flatMap(batch => batch.taskIds), ['collab-seq-a'])
   assert.equal((await store2.list()).length, 1)
+  const state2 = JSON.parse(await readFile(file2, 'utf8'))
+  assert.deepEqual(state2.tasks.filter(row => row.deletedAt !== undefined).map(row => row.id), ['collab-seq-a'])
 
-  // fingerprint 被篡改：拒绝并保留 tombstone。
-  const trashPath = store2.trashFilePath
-  const tampered = JSON.parse(await readFile(trashPath, 'utf8'))
-  tampered.batches[0].items[0].snapshot.requestFingerprint = 'tampered-fingerprint'
-  await writeFile(trashPath, JSON.stringify(tampered), 'utf8')
-  const store3 = new TaskStore(file2)
-  await store3.init()
-  const fpResult = await store3.restoreArchiveTasks({ taskId: 'collab-seq-a' })
-  assert.deepEqual(fpResult.conflicts, [{ taskId: 'collab-seq-a', reason: 'fingerprint-mismatch' }])
-  assert.equal((await store3.list()).length, 1)
-
-  // requesterId + requestId 冲突：同名请求已被别的任务占用。
-  const dir4 = await withTemp(t)
-  const file4 = path.join(dir4, 'tasks.json')
-  const store4 = new TaskStore(file4)
-  await store4.init()
-  await seedTerminal(store4, { id: 'collab-req-a', requestId: 'shared-request' })
-  const { plan: plan4 } = planArchiveCleanup(await store4.list(), { scope: { kind: 'all' }, now: NOW })
-  const receipt4 = await store4.cleanupArchiveTasks(plan4)
-  await store4.create(task({ requestId: 'shared-request', task: 'new payload with same requestId' }))
-  const seqBefore4 = JSON.parse(await readFile(file4, 'utf8')).sequence
-  const reqResult = await store4.restoreArchiveTasks({ batchId: receipt4.batchId })
-  assert.equal(reqResult.restored, 0)
-  assert.deepEqual(reqResult.conflicts, [{ taskId: 'collab-req-a', reason: 'request-conflict' }])
-  assert.equal(JSON.parse(await readFile(file4, 'utf8')).sequence, seqBefore4)
-  assert.deepEqual(JSON.parse(await readFile(store4.trashFilePath, 'utf8')).batches.flatMap(batch => batch.taskIds), ['collab-req-a'])
+  // 墓碑 id 不可复用：create 同 id 被拒（不写盘）。
+  await assert.rejects(() => store2.create(task({ id: 'collab-seq-a', requestId: 'reuse-id' })), /already exists/)
+  assert.equal((await store2.list()).length, 1)
 })
 
-test('trash GC: purge-expired needs exact count, startup expire removes only expired batches, cleanup prunes lazily', async t => {
+test('1.11.0 trash GC: purge-expired needs exact count, expireTrash removes only expired tombstones and bumps generation', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const store = new TaskStore(file)
@@ -625,14 +642,21 @@ test('trash GC: purge-expired needs exact count, startup expire removes only exp
   await assert.rejects(() => store.purgeExpiredTrash({ confirm: true, expectedCount: 0, now: later }), /不一致/)
   await assert.rejects(() => store.purgeExpiredTrash({ confirm: false, expectedCount: 1, now: later }), /confirm/)
   assert.equal((await store.listTrash(later)).total, 1)
+  const beforePurge = await store.snapshotRead()
   const purged = await store.purgeExpiredTrash({ confirm: true, expectedCount: 1, now: later })
   assert.equal(purged.purged, 1)
   assert.deepEqual(purged.purgedTaskIds, ['collab-gc-a'])
   assert.equal(purged.retained, 0)
-  assert.deepEqual(JSON.parse(await readFile(store.trashFilePath, 'utf8')), emptyTrash())
+  assert.equal((await store.listTrash(later)).total, 0)
+  const afterPurge = await store.snapshotRead()
+  assert.equal(afterPurge.snapshotGeneration, beforePurge.snapshotGeneration + 1)
+  assert.equal(afterPurge.mutationRevision, beforePurge.mutationRevision + 1)
+  assert.equal(afterPurge.latestSeq, beforePurge.latestSeq)
+  assert.deepEqual(afterPurge.tasks, beforePurge.tasks)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).tasks.length, 0)
   assert.equal(receipt.batchId.startsWith('cleanup-'), true)
 
-  // 启动后惰性 GC：只清过期批次。
+  // 启动后惰性 GC：只清过期墓碑。
   const store2 = new TaskStore(file)
   await store2.init()
   await seedTerminal(store2, { id: 'collab-gc-b', requestId: 'gc-b' })
@@ -641,21 +665,15 @@ test('trash GC: purge-expired needs exact count, startup expire removes only exp
   const expired = await store2.expireTrash(later)
   assert.equal(expired.purged, 1)
   assert.equal((await store2.listTrash(later)).total, 0)
-  const noop = await store2.expireTrash(later)
-  assert.equal(noop.purged, 0)
-
-  // cleanup 时惰性清理过期批次：旧批次过期后新批次写入前被剪掉。
+  assert.equal((await store2.expireTrash(later)).purged, 0)
+  // 未过期墓碑：expireTrash 不删除。
   const store3 = new TaskStore(file)
   await store3.init()
   await seedTerminal(store3, { id: 'collab-gc-c', requestId: 'gc-c' })
   const { plan: plan3 } = planArchiveCleanup(await store3.list(), { scope: { kind: 'all' }, now: NOW })
   await store3.cleanupArchiveTasks(plan3)
-  await seedTerminal(store3, { id: 'collab-gc-d', requestId: 'gc-d' })
-  const { plan: plan4 } = planArchiveCleanup(await store3.list(), { scope: { kind: 'all' }, now: later })
-  await store3.cleanupArchiveTasks(plan4)
-  const trash3 = JSON.parse(await readFile(store3.trashFilePath, 'utf8'))
-  assert.equal(trash3.batches.length, 1)
-  assert.deepEqual(trash3.batches[0].taskIds, ['collab-gc-d'])
+  assert.equal((await store3.expireTrash(NOW + 1000)).purged, 0)
+  assert.equal((await store3.listTrash(NOW + 1000)).total, 1)
 })
 
 test('remove keeps the append-only taskEvents log and does not touch eventSequence', async t => {
@@ -792,7 +810,7 @@ test('cleanup-stale whitelist and atomic recheck: missing notification, unresolv
   assert.equal((await store.list()).some(row => row.id === 'collab-stale-drift'), false)
 })
 
-test('restore fails closed on missing/out-of-range sequence and missing fingerprint; validateTrash rejects corrupt sequence', async t => {
+test('1.11.0 restore fails closed on out-of-range sequence; validateTrash rejects corrupt legacy sequence', async t => {
   const dir = await withTemp(t)
   const file = path.join(dir, 'tasks.json')
   const store = new TaskStore(file)
@@ -801,51 +819,35 @@ test('restore fails closed on missing/out-of-range sequence and missing fingerpr
   const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
   const receipt = await store.cleanupArchiveTasks(plan)
   assert.equal(receipt.removed, 1)
-  const trashPath = store.trashFilePath
-  const original = JSON.parse(await readFile(trashPath, 'utf8'))
   const stateBefore = JSON.parse(await readFile(file, 'utf8'))
 
-  // sequence 超过 state.sequence：恢复拒绝并保留 tombstone，下一次 create 不复用快照 sequence。
-  const over = JSON.parse(JSON.stringify(original))
-  over.batches[0].items[0].snapshot.sequence = stateBefore.sequence + 5
-  await writeFile(trashPath, JSON.stringify(over), 'utf8')
+  // 把墓碑 sequence 改成超过 state.sequence：init 加载通过（validateState 不查 sequence），restore 必须拒绝。
+  const over = JSON.parse(JSON.stringify(stateBefore))
+  const tomb = over.tasks.find(row => row.id === 'collab-tamper-a')
+  tomb.sequence = over.sequence + 5
+  await writeFile(file, JSON.stringify(over), 'utf8')
   const store2 = new TaskStore(file)
   await store2.init()
   const outOfRange = await store2.restoreArchiveTasks({ taskId: 'collab-tamper-a' })
   assert.equal(outOfRange.restored, 0)
   assert.deepEqual(outOfRange.conflicts, [{ taskId: 'collab-tamper-a', reason: 'sequence-out-of-range' }])
   assert.equal((await store2.list()).length, 0)
-  assert.deepEqual(JSON.parse(await readFile(trashPath, 'utf8')).batches.flatMap(batch => batch.taskIds), ['collab-tamper-a'])
   const created = (await store2.create(task({ requestId: 'after-tamper' }))).task
   assert.equal(created.sequence, stateBefore.sequence + 1)
 
-  // 缺 sequence：validateTrash 在 init 阶段 fail closed。
-  const missingSeq = JSON.parse(JSON.stringify(original))
-  delete missingSeq.batches[0].items[0].snapshot.sequence
-  await writeFile(trashPath, JSON.stringify(missingSeq), 'utf8')
-  const brokenSeq = new TaskStore(file)
-  await assert.rejects(() => brokenSeq.init(), /trash is invalid/)
-  await assert.rejects(() => brokenSeq.restoreArchiveTasks({ taskId: 'collab-tamper-a' }), /not initialized/)
-
-  // sequence 为 0 / 负数 / 非整数 / 字符串：validateTrash 拒绝。
-  for (const bad of [0, -2, 1.5, '1']) {
-    const corrupt = JSON.parse(JSON.stringify(original))
-    corrupt.batches[0].items[0].snapshot.sequence = bad
-    await writeFile(trashPath, JSON.stringify(corrupt), 'utf8')
-    await assert.rejects(() => new TaskStore(file).init(), /trash is invalid/, String(bad))
+  // 旧 trash.json 里 sequence 缺失/非法：validateTrash 在 init 阶段 fail closed。
+  const legacy = { version: 1, batches: [{ batchId: 'legacy-1', taskIds: ['collab-legacy-x'], deletedAt: new Date(NOW).toISOString(), retainedUntil: new Date(NOW + 1000).toISOString(), items: [{ taskId: 'collab-legacy-x', expectedUpdatedAt: OLD, expectedStatus: 'completed', expectedNotificationStatus: 'consumed', expectedStopRequestedAt: null, snapshot: { id: 'collab-legacy-x', status: 'completed', sequence: 1, requesterId: 'r', targetSessionId: 't', repoPath: 'D:\\repo', task: 'x' } }] }] }
+  const dir2 = await withTemp(t)
+  const file2 = path.join(dir2, 'tasks.json')
+  const trash2 = path.join(dir2, 'trash.json')
+  await writeFile(file2, JSON.stringify({ version: 1, tasks: [], sequence: 0 }), 'utf8')
+  for (const bad of [0, -2, 1.5, '1', undefined]) {
+    const corrupt = JSON.parse(JSON.stringify(legacy))
+    if (bad === undefined) delete corrupt.batches[0].items[0].snapshot.sequence
+    else corrupt.batches[0].items[0].snapshot.sequence = bad
+    await writeFile(trash2, JSON.stringify(corrupt), 'utf8')
+    await assert.rejects(() => new TaskStore(file2).init(), /trash is invalid/, String(bad))
   }
-
-  // 缺 requestFingerprint：validateTrash 放行，但恢复必须 fail closed 保留 tombstone。
-  const noFp = JSON.parse(JSON.stringify(original))
-  delete noFp.batches[0].items[0].snapshot.requestFingerprint
-  await writeFile(trashPath, JSON.stringify(noFp), 'utf8')
-  const store3 = new TaskStore(file)
-  await store3.init()
-  const noFpResult = await store3.restoreArchiveTasks({ taskId: 'collab-tamper-a' })
-  assert.equal(noFpResult.restored, 0)
-  assert.deepEqual(noFpResult.conflicts, [{ taskId: 'collab-tamper-a', reason: 'fingerprint-missing' }])
-  assert.deepEqual((await store3.list()).map(row => row.id), [created.id])
-  assert.deepEqual(JSON.parse(await readFile(trashPath, 'utf8')).batches.flatMap(batch => batch.taskIds), ['collab-tamper-a'])
 })
 
 // 1.8.3 增量快照游标：mutationRevision / snapshotGeneration / baseSeq / lastMutationRevision。
@@ -1304,11 +1306,9 @@ test('1.10.0 restoring an active task publishes its grant again', async t => {
   const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
   const receipt = await store.cleanupArchiveTasks(plan)
   assert.equal(receipt.removed, 1)
-  const trash = JSON.parse(await readFile(store.trashFilePath, 'utf8'))
-  const item = trash.batches.flatMap(batch => batch.items).find(entry => entry.taskId === row.id)
-  item.snapshot.status = 'dispatched'
-  item.expectedStatus = 'dispatched'
-  await writeFile(store.trashFilePath, JSON.stringify(trash), 'utf8')
+  const state = JSON.parse(await readFile(file, 'utf8'))
+  state.tasks.find(entry => entry.id === row.id).status = 'dispatched'
+  await writeFile(file, JSON.stringify(state), 'utf8')
   const reopened = new TaskStore(file)
   await reopened.init()
   assert.equal(reopened.getActiveGrant('session-restore-target'), null)
@@ -1317,4 +1317,195 @@ test('1.10.0 restoring an active task publishes its grant again', async t => {
   const grant = reopened.getActiveGrant('session-restore-target')
   assert.equal(grant.kind, 'active')
   assert.equal(grant.taskId, row.id)
+})
+
+test('1.11.0 soft delete hides tombstones from reads and writes while keeping seq and live revisions', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const a = (await store.create(task({ requestId: 'sd-a', accessMode: 'write', writeScopes: ['src'] }))).task
+  await store.update(a.id, { status: 'completed', notificationStatus: 'consumed' })
+  const b = (await store.create(task({ requestId: 'sd-b' }))).task
+  const before = await store.snapshotRead()
+  const eventsBefore = await store.replayTaskEvents({ limit: 500 })
+  const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
+  const receipt = await store.cleanupArchiveTasks(plan)
+  assert.deepEqual(receipt.removedTaskIds, [a.id])
+  assert.deepEqual((await store.list()).map(row => row.id), [b.id])
+  const snapshot = await store.snapshotRead()
+  assert.deepEqual(snapshot.tasks.map(row => row.id), [b.id])
+  assert.equal(snapshot.tasks.find(row => row.id === b.id).lastMutationRevision, before.tasks.find(row => row.id === b.id).lastMutationRevision)
+  assert.equal(snapshot.mutationRevision, before.mutationRevision + 1)
+  assert.equal(snapshot.snapshotGeneration, before.snapshotGeneration + 1)
+  assert.equal(snapshot.baseSeq, snapshot.latestSeq)
+  assert.equal(snapshot.latestSeq, before.latestSeq)
+  assert.equal(await store.getTaskRecord(a.id), undefined)
+  const tomb = await store.getTaskRecord(a.id, { includeDeleted: true })
+  assert.equal(tomb.id, a.id)
+  assert.equal(tomb.deletedBy, 'archive-cleanup')
+  assert.equal(tomb.deletedBatchId, receipt.batchId)
+  const after = await store.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(after.events, eventsBefore.events)
+  assert.equal(after.latestSeq, eventsBefore.latestSeq)
+  assert.deepEqual(after.deletedTaskIds, [a.id])
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).taskEvents, eventsBefore.events)
+
+  // 墓碑对普通写 API 不可见：no-op，不改状态、不追加事件、不推进 eventSequence。
+  const seqBefore = await store.latestTaskEventSeq()
+  assert.equal(await store.update(a.id, { phase: 'tampered' }), undefined)
+  const transitioned = await store.transition(a.id, ['completed'], { status: 'cancelled' })
+  assert.equal(transitioned.changed, false)
+  assert.equal(transitioned.task, undefined)
+  const acked = await store.acknowledgeTask(a.id, { acknowledgedBy: 'session-requester' })
+  assert.equal(acked.changed, false)
+  assert.equal(acked.reason, 'not-found')
+  const removed = await store.remove(a.id)
+  assert.equal(removed.changed, false)
+  assert.equal(await store.latestTaskEventSeq(), seqBefore)
+  assert.deepEqual(await store.snapshotRead(), snapshot)
+
+  // 软删除后同 requestId 可以重新建任务（不被墓碑当 duplicate）。
+  const rebuilt = await store.create(task({ requestId: 'sd-a', task: 'rebuilt after soft delete' }))
+  assert.equal(rebuilt.duplicate, false)
+  assert.notEqual(rebuilt.task.id, a.id)
+  assert.deepEqual((await store.list()).map(row => row.id), [b.id, rebuilt.task.id])
+  // 墓碑 id 不可复用。
+  await assert.rejects(() => store.create(task({ id: a.id, requestId: 'sd-reuse-id' })), /already exists/)
+})
+
+test('1.11.0 remove is a manual soft delete visible in trash and restorable', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const created = (await store.create(task({ requestId: 'remove-manual' }))).task
+  await store.update(created.id, { status: 'failed', notificationStatus: 'none' })
+  const before = await store.replayTaskEvents({ limit: 500 })
+  const removed = await store.remove(created.id, ['failed'], (await store.list())[0].updatedAt)
+  assert.equal(removed.changed, true)
+  assert.equal((await store.list()).length, 0)
+  const after = await store.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(after.events, before.events)
+  assert.equal(after.latestSeq, before.latestSeq)
+  assert.deepEqual(after.deletedTaskIds, [created.id])
+  const trash = await store.listTrash()
+  assert.equal(trash.total, 1)
+  assert.match(trash.batches[0].batchId, /^manual-/)
+  assert.equal(trash.batches[0].items[0].status, 'failed')
+  const restored = await store.restoreArchiveTasks({ taskId: created.id })
+  assert.equal(restored.restored, 1)
+  assert.equal((await store.list()).length, 1)
+  assert.equal((await store.list())[0].id, created.id)
+})
+
+test('1.11.0 startup recovery skips tombstones and validateState rejects malformed deletion markers', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  await seedTerminal(store, { id: 'collab-tomb-recover', requestId: 'tomb-recover' })
+  const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
+  await store.cleanupArchiveTasks(plan)
+  const raw = JSON.parse(await readFile(file, 'utf8'))
+  const tomb = raw.tasks.find(row => row.id === 'collab-tomb-recover')
+  tomb.status = 'dispatched'
+  tomb.notificationStatus = 'sending'
+  const eventsBefore = JSON.stringify(raw.taskEvents)
+  const seqBefore = raw.eventSequence
+  await writeFile(file, JSON.stringify(raw), 'utf8')
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  const state = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(state.tasks.find(row => row.id === 'collab-tomb-recover').status, 'dispatched')
+  assert.equal(state.tasks.find(row => row.id === 'collab-tomb-recover').notificationStatus, 'sending')
+  assert.equal(JSON.stringify(state.taskEvents), eventsBefore)
+  assert.equal(state.eventSequence, seqBefore)
+  assert.equal((await reopened.list()).length, 0)
+  assert.equal((await reopened.listTrash(NOW)).total, 1)
+
+  // 三字段同进同退 / 合法时间 / 同批 deletedAt 相同。
+  for (const mutate of [
+    row => { delete row.deletedBy },
+    row => { row.deletedAt = 'not-a-date' },
+    row => { row.deletedBy = '' },
+    row => { row.deletedBatchId = 'x'.repeat(129) },
+  ]) {
+    const bad = JSON.parse(JSON.stringify(raw))
+    mutate(bad.tasks.find(row => row.id === 'collab-tomb-recover'))
+    await writeFile(file, JSON.stringify(bad), 'utf8')
+    await assert.rejects(() => new TaskStore(file).init(), /deletion marker/)
+  }
+  const mixed = JSON.parse(JSON.stringify(raw))
+  const other = mixed.tasks.find(row => row.id === 'collab-tomb-recover')
+  other.deletedBatchId = 'other-batch'
+  mixed.tasks.push({ ...other, id: 'collab-tomb-other', deletedBatchId: 'other-batch', deletedAt: '2026-01-01T00:00:00.000Z' })
+  await writeFile(file, JSON.stringify(mixed), 'utf8')
+  await assert.rejects(() => new TaskStore(file).init(), /deletion batch timestamp mismatch/)
+})
+
+test('1.11.0 a second archive cleanup with existing tombstones does not conflict', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  await seedTerminal(store, { id: 'collab-twice-a', requestId: 'twice-a' })
+  await seedTerminal(store, { id: 'collab-twice-b', requestId: 'twice-b', status: 'failed' })
+  const first = planArchiveCleanup(await store.list(), { scope: { kind: 'statuses', statuses: ['completed'] }, now: NOW }).plan
+  const firstReceipt = await store.cleanupArchiveTasks({ ...first, candidates: first.candidates.filter(row => row.id === 'collab-twice-a'), expectedCount: 1 })
+  assert.equal(firstReceipt.removed, 1)
+  const second = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW }).plan
+  assert.deepEqual(second.candidates.map(row => row.id), ['collab-twice-b'])
+  const secondReceipt = await store.cleanupArchiveTasks(second)
+  assert.equal(secondReceipt.removed, 1)
+  assert.equal((await store.list()).length, 0)
+  assert.equal((await store.listTrash(NOW)).total, 2)
+})
+
+test('1.11.0 init does not persist startup recovery when legacy trash migration validation fails', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const live = (await store.create(task({ requestId: 'live-disp', id: 'collab-live-dispatched' }))).task
+  await store.update(live.id, { status: 'dispatched' })
+  const rawTasks = await readFile(file, 'utf8')
+  const parsed = JSON.parse(rawTasks)
+  const snapshot = JSON.parse(JSON.stringify(parsed.tasks[0]))
+  snapshot.id = 'collab-legacy-clash'
+  snapshot.requestId = 'legacy-clash'
+  delete snapshot.requestFingerprint
+  snapshot.sequence = parsed.tasks[0].sequence
+  const trashText = JSON.stringify({
+    version: 1,
+    batches: [{
+      batchId: 'legacy-clash-batch', taskIds: ['collab-legacy-clash'],
+      deletedAt: new Date(NOW).toISOString(), retainedUntil: new Date(NOW + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      items: [{ taskId: 'collab-legacy-clash', expectedUpdatedAt: snapshot.updatedAt, expectedStatus: snapshot.status, expectedNotificationStatus: snapshot.notificationStatus, expectedStopRequestedAt: null, snapshot }],
+    }],
+  })
+  await writeFile(file, rawTasks, 'utf8')
+  await writeFile(store.trashFilePath, trashText, 'utf8')
+
+  const conflict = new TaskStore(file)
+  await assert.rejects(() => conflict.init(), /legacy trash migration failed: task .* sequence conflicts/)
+  assert.equal(await readFile(file, 'utf8'), rawTasks, 'tasks.json bytes unchanged after failed migration (no recovery write)')
+  assert.equal(await readFile(store.trashFilePath, 'utf8'), trashText, 'trash.json bytes unchanged after failed migration')
+  await assert.rejects(() => conflict.list(), /not initialized/)
+  await assert.rejects(() => conflict.listTrash(), /not initialized/)
+  assert.equal(conflict.getActiveGrant('session-worker'), undefined)
+
+  // 非法 trash 同样不得先落盘 recovery。
+  const invalidTrash = JSON.stringify({ version: 2, batches: [] })
+  await writeFile(store.trashFilePath, invalidTrash, 'utf8')
+  const broken = new TaskStore(file)
+  await assert.rejects(() => broken.init(), /trash/)
+  assert.equal(await readFile(file, 'utf8'), rawTasks)
+  assert.equal(await readFile(store.trashFilePath, 'utf8'), invalidTrash)
+  await assert.rejects(() => broken.list(), /not initialized/)
+
+  // 清理非法 trash 后 init 成功：recovery 生效并发布投影（任务变 delivery-unknown → 仍是 active grant）。
+  await rm(store.trashFilePath)
+  const ok = new TaskStore(file)
+  const state = await ok.init()
+  assert.equal(state.tasks.find(row => row.id === live.id).status, 'delivery-unknown')
+  assert.equal(ok.getActiveGrant('session-worker').kind, 'active')
 })

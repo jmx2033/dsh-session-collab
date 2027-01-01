@@ -48,7 +48,7 @@ test('lifecycle events cover created, queued, dispatched, progress, completed an
   assert.equal(first.events[0].taskId, created.id)
   assert.equal(first.events[1].taskId, created.id)
   assert.equal(first.events[0].data.targetSessionId, 'session-worker')
-  assert.equal(first.version, 1)
+  assert.equal(first.version, 2)
   assert.equal(first.latestSeq, 2)
 
   await store.transition(created.id, ['queued'], { status: 'dispatching' })
@@ -269,14 +269,14 @@ test('startup recovery appends exactly one task.delivery-unknown event per inter
 
 test('public adapter contract is versioned and lists lifecycle event types', () => {
   const described = describeSessionApi()
-  assert.equal(described.version, 1)
+  assert.equal(described.version, 2)
   assert.equal(described.name, 'session-collab-adapter')
   for (const type of [
     'task.created', 'task.queued', 'task.dispatched', 'task.progress', 'task.completed',
     'task.failed', 'task.cancelled', 'task.recovered', 'task.delivery-unknown', 'task.stop-requested', 'task.stopped', 'task.notification-consumed',
   ]) assert.ok(TASK_EVENT_TYPES.includes(type), `missing ${type}`)
   assert.ok(described.taskEvents.eventTypes.includes('task.created'))
-  assert.equal(described.taskEvents.version, 1)
+  assert.equal(described.taskEvents.version, 2)
   assert.ok(described.roleSessions.snapshotFields.includes('systemPrompt'))
   assert.equal(described.roleSessions.configPolicy.id, 'versioned-reuse-structural-rollover')
   assert.deepEqual(described.finish.checks.statuses, ['passed', 'failed', 'skipped', 'unknown'])
@@ -399,7 +399,7 @@ test('1.8.3 task event log stays strictly monotonic and replay keeps its public 
   const replay = await store.replayTaskEvents({ after: 0, limit: 500 })
   assert.deepEqual(Object.keys(replay).sort(), ['after', 'deletedTaskIds', 'events', 'hasMore', 'latestSeq', 'nextCursor', 'version'].sort())
   assert.deepEqual(replay.deletedTaskIds, [second.id])
-  assert.equal(replay.version, 1)
+  assert.equal(replay.version, 2)
   assert.deepEqual(replay.events.map(event => event.seq), Array.from({ length: replay.events.length }, (_, index) => index + 1))
   assert.equal(replay.latestSeq, replay.events.at(-1).seq)
   assert.equal(replay.events.some(event => event.type.includes('revision') || event.type.includes('generation')), false)

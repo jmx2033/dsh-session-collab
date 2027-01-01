@@ -70,7 +70,7 @@ async function setup(t) {
 
 test('finish without artifacts/checks preserves the legacy result shape while exposing the adapter contract', async (t) => {
   const f = await setup(t)
-  assert.equal(f.service.sessionApi.version, 1)
+  assert.equal(f.service.sessionApi.version, 2)
   assert.equal(typeof f.service.sessionApi.describe, 'function')
   assert.equal(typeof f.service.roleSessions.ensure, 'function')
   assert.equal(typeof f.service.roleSessions.create, 'function')

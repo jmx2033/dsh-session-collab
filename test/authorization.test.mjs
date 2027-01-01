@@ -48,3 +48,13 @@ test('authorizationRevision ignores non-authorization changes and follows access
   const acknowledged = buildActiveIndex([{ ...base, status: 'delivery-unknown', acknowledgedAt: '2026-12-01T00:00:00.000Z' }]).get('session-worker')
   assert.equal(acknowledged, null)
 })
+
+test('1.11.0 buildActiveIndex ignores soft-deleted tombstones entirely', () => {
+  const tomb = { ...base, status: 'delivery-unknown', deletedAt: '2026-12-30T00:00:00.000Z', deletedBy: 'stale-cleanup', deletedBatchId: 'stale-1' }
+  assert.equal(buildActiveIndex([tomb]).get('session-worker'), undefined)
+  const bad = { ...base, status: 'weird', deletedAt: '2026-12-30T00:00:00.000Z', deletedBy: 'manual', deletedBatchId: 'manual-1' }
+  assert.equal(buildActiveIndex([bad]).get('session-worker'), undefined)
+  const live = buildActiveIndex([base, { ...base, id: 'collab-b', status: 'completed', deletedAt: '2026-12-30T00:00:00.000Z', deletedBy: 'archive-cleanup', deletedBatchId: 'cleanup-1' }]).get('session-worker')
+  assert.equal(live.kind, 'active')
+  assert.equal(live.taskId, 'collab-a')
+})

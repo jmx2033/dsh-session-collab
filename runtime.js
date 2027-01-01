@@ -2423,8 +2423,9 @@ export function createCollaborationService(ctx, config = {}) {
 
   ctx.effect?.(() => dispose)
 
-  async function getTask(taskId) {
-    return (await listTasks()).find((task) => task.id === taskId)
+  async function getTask(taskId, options = {}) {
+    await initialize()
+    return store.getTaskRecord(taskId, options)
   }
 
   async function listTasks() {

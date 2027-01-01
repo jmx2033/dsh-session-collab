@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { apply, inject } from '../index.js'
 import { describeSessionApi } from '../session-api.js'
+import { planArchiveCleanup } from '../archive-cleanup.js'
 import { createCollaborationService } from '../runtime.js'
 
 async function setup(t, maxConcurrent = 2, options = {}) {
@@ -2921,20 +2922,20 @@ test('startup trash GC runs once lazily via unref timer and purge-expired only r
   const zero = await service.purgeExpiredTrash({ confirm: true, expectedCount: 0 })
   assert.equal(zero.purged, 0)
   assert.equal((await service.listTrash()).total, 1)
-  // 把批次改成已过期，模拟重启后的启动惰性 GC。
-  const trashFile = service.store.trashFilePath
-  const trash = JSON.parse(await readFile(trashFile, 'utf8'))
-  trash.batches[0].retainedUntil = '2026-01-01T00:00:00.000Z'
-  await writeFile(trashFile, JSON.stringify(trash), 'utf8')
+  // 把墓碑 deletedAt 改成已过期，模拟重启后的启动惰性 GC。
+  const state = JSON.parse(await readFile(stateFile, 'utf8'))
+  const tombstone = state.tasks.find(row => row.deletedAt !== undefined)
+  tombstone.deletedAt = '2026-01-01T00:00:00.000Z'
+  await writeFile(stateFile, JSON.stringify(state), 'utf8')
   const restarted = createCollaborationService({ get() { return undefined }, logger: { warn() {} } }, { stateFile })
   t.after(() => restarted.dispose())
   await restarted.initialize()
   let pruned = false
   for (let attempt = 0; attempt < 50 && !pruned; attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 10))
-    pruned = JSON.parse(await readFile(trashFile, 'utf8')).batches.length === 0
+    pruned = JSON.parse(await readFile(stateFile, 'utf8')).tasks.every(row => row.deletedAt === undefined)
   }
-  assert.equal(pruned, true, 'startup GC removes the expired batch')
+  assert.equal(pruned, true, 'startup GC removes the expired tombstone')
   assert.equal(receipt.batchId.length > 0, true)
 })
 
@@ -3053,4 +3054,26 @@ test('1.8.4 auto-captured results are marked unconfirmed and abandon clears ackn
   assert.equal(abandoned.status, 'cancelled')
   assert.equal(Object.hasOwn(abandoned, 'acknowledgedAt'), false)
   assert.equal(Object.hasOwn(abandoned, 'acknowledgedBy'), false)
+})
+
+test('1.11.0 sessionApi tasks.get hides soft-deleted tasks unless includeDeleted is true', async t => {
+  const { service, repo } = await setup(t)
+  const created = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: repo, task: 'soft delete me', acceptance: 'ok', requestId: 'api-sd-1' })
+  const id = created.task.id
+  await service.store.update(id, { status: 'completed', notificationStatus: 'consumed', updatedAt: '2026-10-01T00:00:00.000Z', createdAt: '2026-10-01T00:00:00.000Z' })
+  const live = await service.sessionApi.tasks.get({ taskId: id })
+  assert.equal(live.id, id)
+  assert.equal(Object.hasOwn(live, 'deletedAt'), false)
+  const { plan } = planArchiveCleanup(await service.store.list(), { scope: { kind: 'all' }, now: Date.now() })
+  const receipt = await service.store.cleanupArchiveTasks(plan)
+  assert.equal(receipt.removed, 1)
+  assert.equal(await service.sessionApi.tasks.get({ taskId: id }), null)
+  const tomb = await service.sessionApi.tasks.get({ taskId: id, includeDeleted: true })
+  assert.equal(tomb.id, id)
+  assert.equal(tomb.deletedBy, 'archive-cleanup')
+  assert.equal(tomb.deletedBatchId, receipt.batchId)
+  assert.ok(tomb.deletedAt)
+  assert.equal(service.sessionApi.tasks.version, 2)
+  assert.equal(service.sessionApi.taskEvents.version, 2)
+  assert.equal(describeSessionApi().roleSessions.version, 1)
 })

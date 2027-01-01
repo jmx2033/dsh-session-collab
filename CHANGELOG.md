@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.11.0] - 2026-12-31
+
+- **软删除替代 trash 快照（架构收敛第 3 期）**：任务行新增可选三字段同进同退 `deletedAt`（ISO）/ `deletedBy`（`archive-cleanup`/`stale-cleanup`/`manual`）/ `deletedBatchId`（同批 deletedAt 必须相同）；不新增 status（`TASK_STATES`/`isActiveGrantTask` 不变）；`validateState` 校验三字段。`buildActiveIndex` 跳过墓碑（不授予授权、不使 target invalid）。
+- **live-only 边界**：`list()`/`listReadOnly()`/`snapshotRead()`/`replayTaskEvents liveIds` 排除墓碑；`create` 幂等查重忽略墓碑（软删除后同 requestId 可重建）、显式/自动 id 不得与任何已有行（live 或墓碑）重复（命中抛错不写盘）；`update/transition/acknowledgeTask/remove` 对墓碑 no-op；`cleanupArchiveTasks` 候选重算与 `cleanupStaleTasks` 按 id 重检跳过墓碑；`init` 恢复循环跳过墓碑。`snapshotRead` 之外的统计/快照/回收站同形状。
+- **Store 语义**：`cleanupArchiveTasks`/`cleanupStaleTasks` 改为给候选行打墓碑标记并一次原子写 tasks.json（备份 ndjson 保留，不再写 trash.json）；`remove()` 改为软删除（`deletedBy='manual'`，单行一批，`structural:true`）；`restoreArchiveTasks` 就地清三字段（`skipped: already-restored/not-found`，`conflicts` 保留 `request-conflict`（对 live 行）/ `sequence-conflict`（对其他全部行）/ `sequence-out-of-range` / `invalid-snapshot` / `fingerprint-*`）；`listTrash` 从墓碑按 `deletedBatchId` 分组同形状输出（`scope:null`、`backupPath:''` 合成；items 由 `sanitizeBackupRow` 重算）；`purgeExpiredTrash`/`expireTrash` 是唯一物理删行路径，只删已过保留期墓碑。上述写盘（含 purge/expire）成功均推进 `mutationRevision + snapshotGeneration + baseSeq` 并发布投影，不动 `taskEvents/eventSequence`、不改 live 行 `lastMutationRevision/lastEventSeq`。
+- **旧 trash.json 迁移**：`skipTrashInit=true`（`archiveCleanup=false`）时跳过迁移、不读不校验、trash 原样保留（保持 v1.9.0 保证）；模块开启时 `init` 用 `validateTrash` 校验并合并快照为墓碑（taskId 已在 tasks 的跳过），合并后重跑 `validateState` 并显式校验 sequence（正安全整数、≤ state.sequence、全部行唯一）与 requestId（不得与 live 行冲突），任何不合格 fail-closed 不写盘不清 trash；先原子写 tasks.json 成功，再把 trash.json 写空；失败不置 loaded，下次幂等重试。
+- **sessionApi v2**：`SESSION_API_VERSION`/`TASK_EVENT_API_VERSION`/`TASK_READ_API_VERSION` 1→2；新增 `ROLE_SESSIONS_API_VERSION=1`（`roleSessions.version` 保持 1；`displayMetadata`/`ROLE_CONFIG_POLICY`/`delegateRoleTag` 版本仍 1）。`task/public-events`（旧别名）响应 `version` 随 `TASK_EVENT_API_VERSION` 变 2，数组下标游标语义不变。`taskEvents.replay`：`liveIds` 排除墓碑 → `deletedTaskIds` 规则不变（软删除/已 purge 都算非 live），返回字段与全局 seq 语义不变；`tasks.get` 默认只返回 live（墓碑 null），新增 `includeDeleted:true` 经 store `getTaskRecord` → runtime `getTask` → sessionApi 返回带 `deletedAt/deletedBy/deletedBatchId` 的快照（publicTaskSnapshot 白名单扩展）；describe 写明参数并新增 `taskDeletion` 说明。
+- **回归**：新增 authorization 墓碑忽略；store 软删除隐藏/写 API no-op/同 requestId 重建/墓碑 id 不可复用/remove 软删除/init 恢复跳过墓碑/validateState 墓碑字段/二次清理不冲突/trash GC 与 purge-expire 推进 generation/旧 trash 迁移幂等与 fail-closed/restore 冲突；rpc 增量 cursor 在软删除/恢复/purge 后 `resetCursor:true` 全量回退；runtime `tasks.get includeDeleted`；版本断言更新到 2。
+- 边界：Peer Chat、`settings.modules`、写守卫策略（仅投影跳过墓碑）、`task/public-events` 数组下标游标均未改；第 4 期事件日志独立未做。
+- 验证（实测）：带宿主 env `npm test` **635/635**（0 fail / 0 skip）；隔离 UI 验收 **254/254**（React 19.3.1）；host-rpc 验收通过。真实宿主 smoke 仍待人工执行。
+
 ## [1.10.0] - 2026-12-31
 
 - **单一授权投影（架构收敛第 2 期）**：新增 `authorization.js`（`buildActiveIndex`/`taskGrantAccess`/`authorizationRevision`）；`TaskStore` 维护同步只读投影 `activeIndex` 与 `projectionReady`，在 init 成功、`#commit` 写盘成功及 `cleanupStaleTasks`/`cleanupArchiveTasks`/`restoreArchiveTasks` 成功写盘后统一 `#publishProjection`；写盘失败/回滚不推进投影且已就绪 store 保留上一版投影（`projectionReady` 仅对从未成功 init 的 store 为 false）。

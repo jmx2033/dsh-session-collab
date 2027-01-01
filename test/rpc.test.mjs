@@ -1330,7 +1330,7 @@ test('task/archive-cleanup and task/archive-restore: field whitelist, protection
   const restoredAgain = await call('task/archive-restore', { taskId: 'collab-rpc-ok-a' })
   assert.equal(restoredAgain.ok, true)
   assert.equal(restoredAgain.value.restored, 0)
-  assert.equal(restoredAgain.value.skipped[0].reason, 'not-found')
+  assert.equal(restoredAgain.value.skipped[0].reason, 'already-restored')
   const replayAfterRestore = await service.replayTaskEvents({ limit: 500 })
   assert.equal(replayAfterRestore.deletedTaskIds, undefined)
   assert.equal(replayAfterRestore.latestSeq, before.latestSeq)
@@ -1609,7 +1609,7 @@ test('1.8.3 task/events/replay is read-only, whitelisted, paginated and strips p
   assert.equal(first.ok, true)
   const page = first.value
   assert.deepEqual(Object.keys(page).sort(), ['after', 'events', 'generation', 'hasMore', 'latestSeq', 'nextCursor', 'taskId', 'version'].sort())
-  assert.equal(page.version, 1)
+  assert.equal(page.version, 2)
   assert.equal(page.taskId, created.id)
   assert.equal(page.after, 0)
   assert.equal(page.latestSeq, 3, 'latestSeq is the latest public-event cursor for the task')
@@ -1976,4 +1976,38 @@ test('1.9.0 peer chat RPC works across cwd and wakes offline target', async t =>
   assert.equal(read.value.messages.length, 1)
   const deleted = await call('peer_chat_thread_delete', { sessionId: peer, threadId: sent.value.thread.id, confirm: true })
   assert.equal(deleted.ok, true)
+})
+
+test('1.11.0 incremental snapshot falls back to full after soft delete, restore and purge', async t => {
+  const { call, service } = await setup(t)
+  service.roleSessions = { list: async () => [] }
+  const old = '2026-10-01T00:00:00.000Z'
+  const created = (await service.store.create({ requesterId: source, targetSessionId: target, repoPath: process.cwd(), task: 'incremental soft delete', acceptance: 'ok', requestId: 'inc-sd-1' })).task
+  await service.store.update(created.id, { status: 'completed', notificationStatus: 'consumed', updatedAt: old, createdAt: old })
+  const full = (await call('snapshot', { sessionId: source })).value
+  assert.deepEqual(full.tasks.map(row => row.id), [created.id])
+  const baseline = baselineOf(full)
+  const previewResp = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } })
+  assert.equal(previewResp.ok, true, JSON.stringify(previewResp.error))
+  const preview = previewResp.value
+  const receipt = await call('task/archive-cleanup', { confirm: true, expectedCount: preview.expectedCount, scope: { kind: 'all' }, previewToken: preview.previewToken })
+  assert.equal(receipt.ok, true, JSON.stringify(receipt.error))
+  const afterDelete = (await incrementalCall(call, baseline, { sessionId: source })).value
+  assert.equal(afterDelete.resetCursor, true)
+  assert.deepEqual(afterDelete.tasks, [])
+  const baseline2 = baselineOf(afterDelete)
+  const restored = await call('task/archive-restore', { batchId: receipt.value.batchId })
+  assert.equal(restored.ok, true, JSON.stringify(restored.error))
+  const afterRestore = (await incrementalCall(call, baseline2, { sessionId: source })).value
+  assert.equal(afterRestore.resetCursor, true)
+  assert.deepEqual(afterRestore.tasks.map(row => row.id), [created.id])
+  const baseline3 = baselineOf(afterRestore)
+  const preview2 = (await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } })).value
+  const receipt2 = await call('task/archive-cleanup', { confirm: true, expectedCount: preview2.expectedCount, scope: { kind: 'all' }, previewToken: preview2.previewToken })
+  assert.equal(receipt2.ok, true)
+  const purged = await service.store.expireTrash(Date.now() + 8 * 24 * 60 * 60 * 1000)
+  assert.equal(purged.purged, 1)
+  const afterPurge = (await incrementalCall(call, baseline3, { sessionId: source })).value
+  assert.equal(afterPurge.resetCursor, true)
+  assert.deepEqual(afterPurge.tasks, [])
 })

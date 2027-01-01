@@ -162,7 +162,7 @@ export function apply(ctx, config = {}) {
     get: async options => {
       const taskId = typeof options?.taskId === 'string' ? options.taskId.trim() : ''
       if (!taskId) throw new TypeError('taskId must be non-empty text')
-      const task = await service.getTask(taskId)
+      const task = await service.getTask(taskId, { includeDeleted: options?.includeDeleted === true })
       return task ? publicTaskSnapshot(task) : null
     },
     describe: () => describeSessionApi().tasks,

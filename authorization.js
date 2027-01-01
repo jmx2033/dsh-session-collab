@@ -35,6 +35,8 @@ export function buildActiveIndex(tasks) {
   if (!Array.isArray(tasks)) return index
   const byTarget = new Map()
   for (const task of tasks) {
+    // 1.11.0 软删除墓碑视为不存在：既不授予授权，也不参与未知状态校验。
+    if (typeof task?.deletedAt === 'string' && task.deletedAt) continue
     const id = task?.targetSessionId
     if (typeof id !== 'string' || !id) continue
     if (!byTarget.has(id)) byTarget.set(id, [])

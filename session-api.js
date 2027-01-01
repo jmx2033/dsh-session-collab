@@ -12,7 +12,9 @@
 import { createHash } from 'node:crypto'
 import { normalizeAccessControl } from './collaboration.js'
 
-export const SESSION_API_VERSION = 1
+export const SESSION_API_VERSION = 2
+// roleSessions 契约本身未变（v2 只改任务可见性/软删除语义），单独版本化避免被 sessionApi 升版连带。
+export const ROLE_SESSIONS_API_VERSION = 1
 export const SESSION_API_NAME = 'session-collab-adapter'
 
 export const ROLE_DEFAULT_PRESET = 'standard'
@@ -34,8 +36,8 @@ export const ROLE_CONFIG_POLICY = Object.freeze({
   description: '快照指纹不变时幂等复用；非结构性配置变化仅递增 configVersion 并复用 sessionId；preset 或 repoPath 变化换发新 sessionId，旧会话保留在 retiredSessions。',
 })
 
-export const TASK_READ_API_VERSION = 1
-export const TASK_EVENT_API_VERSION = 1
+export const TASK_READ_API_VERSION = 2
+export const TASK_EVENT_API_VERSION = 2
 export const TASK_EVENT_TYPES = Object.freeze([
   'task.created',
   'task.queued',
@@ -261,6 +263,9 @@ export function publicTaskSnapshot(task) {
     ...(typeof task.roleTag === 'string' && task.roleTag ? { roleTag: task.roleTag.slice(0, 128) } : {}),
     ...(route && route.provider && route.model ? { modelRoute: route } : {}),
     ...(typeof task.phase === 'string' && task.phase ? { phase: task.phase.slice(0, 64) } : {}),
+    ...(typeof task.deletedAt === 'string' && task.deletedAt ? { deletedAt: task.deletedAt.slice(0, 64) } : {}),
+    ...(typeof task.deletedBy === 'string' && task.deletedBy ? { deletedBy: task.deletedBy.slice(0, 64) } : {}),
+    ...(typeof task.deletedBatchId === 'string' && task.deletedBatchId ? { deletedBatchId: task.deletedBatchId.slice(0, 128) } : {}),
     ...(['createdAt', 'updatedAt', 'dispatchedAt', 'completedAt', 'cancelledAt'].reduce((acc, key) => {
       if (typeof task[key] === 'string' && task[key]) acc[key] = task[key].slice(0, 64)
       return acc
@@ -276,8 +281,9 @@ export function describeSessionApi() {
     service: 'sessionCollab.sessionApi',
     stability: 'public-adapter-contract',
     modulesIndependence: 'This sessionApi is not gated by settings.modules (peerChat/archiveCleanup/roleManager). roleManager=false only hides the same app UI, disables app-owned custom.* spawn and collab/roles/* RPCs; built-in roleSessions.ensure/restore, tools.delegate/recover, taskEvents.replay and tasks.get remain available to external orchestrators.',
+    taskDeletion: 'v2 soft delete: archive-cleanup/stale-cleanup/manual remove stamp task rows with deletedAt/deletedBy/deletedBatchId instead of moving them to trash.json. Tombstones are not live: list/snapshot/stats and replay liveIds exclude them, deletedTaskIds keeps its meaning (touched but not live), tasks.get returns null unless includeDeleted:true. Purge/expire are the only physical row removals. Global event seq is append-only and never rewound.',
     roleSessions: {
-      version: SESSION_API_VERSION,
+      version: ROLE_SESSIONS_API_VERSION,
       access: 'sessionCollab.sessionApi.roleSessions (also sessionCollab.roleSessions)',
       methods: {
         ensure: { args: ['roleId', 'config (role snapshot)', 'sessionId (optional)'], returns: 'role session receipt; idempotent for unchanged snapshot' },
@@ -304,12 +310,13 @@ export function describeSessionApi() {
     },
     tasks: {
       version: TASK_READ_API_VERSION,
-      access: 'sessionCollab.sessionApi.tasks.get({ taskId })',
-      args: ['taskId'],
-      returns: 'safe public task projection including status, access/role metadata and final result summary/changedFiles/openIssues/artifacts/checks; null when absent',
+      access: 'sessionCollab.sessionApi.tasks.get({ taskId, includeDeleted? })',
+      args: ['taskId', 'includeDeleted? (boolean, default false)'],
+      returns: 'safe public task projection including status, access/role metadata and final result summary/changedFiles/openIssues/artifacts/checks; null when absent or soft-deleted; includeDeleted:true returns the tombstone projection with deletedAt/deletedBy/deletedBatchId (audit only)',
       notes: [
         'Versioned public read for orchestrators; does not expose internal review fields, role prompts, raw events or system messages.',
         'Unlike taskEvents.replay, this returns final structured artifacts/checks details needed by external gates.',
+        'Soft-deleted tasks (deletedAt present) are not live: default tasks.get returns null; includeDeleted:true is the only tombstone read channel (single task, no tombstone listing).',
       ],
     },
     delegateRoleTag: {
@@ -325,7 +332,7 @@ export function describeSessionApi() {
       replayOptions: { after: 'cursor seq (default 0, returns events with seq > after)', limit: `1..${TASK_EVENT_REPLAY_MAX_LIMIT} (default ${TASK_EVENT_REPLAY_DEFAULT_LIMIT})`, taskId: 'optional task filter' },
       replayReturns: ['version', 'events', 'after', 'nextCursor', 'latestSeq', 'hasMore', 'deletedTaskIds?'],
       cursorSemantics: 'Pass nextCursor as the next after value. When hasMore is false, nextCursor equals latestSeq (including events skipped by a taskId filter).',
-      deletedTaskIdsSemantics: 'Optional top-level array on replay: taskIds touched by the events in THIS returned window whose task row is currently absent from tasks (e.g. removed by archive cleanup). Omitted when empty. Events keep their original data/seq; no generation/epoch is introduced. Orchestrators must absorb deletedTaskIds before consuming the page: every event of those taskIds (including linked task.completed) is recorded as task.event.skipped without reading results or advancing node state, only the cursor advances. After archive-restore returns restoredTaskIds, ignore that taskId\'s old events through the orchestrator\'s recovery generation; the store never replays old events or rewinds the global seq.',
+      deletedTaskIdsSemantics: 'Optional top-level array on replay: taskIds touched by the events in THIS returned window whose task is not live (soft-deleted with deletedAt/deletedBy/deletedBatchId, or physically purged after retention). Omitted when empty. Events keep their original data/seq; no generation/epoch is introduced. Orchestrators must absorb deletedTaskIds before consuming the page: every event of those taskIds (including linked task.completed) is recorded as task.event.skipped without reading results or advancing node state, only the cursor advances. After archive-restore returns restoredTaskIds, ignore that taskId\'s old events through the orchestrator\'s recovery generation; the store never replays old events or rewinds the global seq.',
       distinctFromPublicEventsRpc: 'This sessionApi replay uses the global monotonic seq cursor. The separate HTTP RPC task/public-events (legacy alias task/events/replay) pages one task\'s public event array with array-index cursors and returns generation; its latestSeq/nextCursor are NOT global seq values and must not be mixed with this cursor.',
     },
     finish: {
