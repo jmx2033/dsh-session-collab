@@ -2,7 +2,6 @@ import path from 'node:path'
 import os from 'node:os'
 import { realpathSync } from 'node:fs'
 import { normalizeAccessControl } from './collaboration.js'
-import { isActiveGrantTask, TASK_STATES } from './task-states.js'
 
 const READ_TOOLS = new Set(['read', 'read_image'])
 const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
@@ -23,7 +22,6 @@ const REFERENCE_DENY_FILES = new Set([
 ])
 const REFERENCE_DENY_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx', '.ppk'])
 const ALL_AGENT_INSTALLATIONS = (globalThis[Symbol.for('dsh-session-collab.write-safety.installations')] ??= new WeakMap())
-const KNOWN_COLLAB_TARGETS = (globalThis[Symbol.for('dsh-session-collab.write-safety.known-targets')] ??= new Set())
 const DISPOSE_IDLE_TIMEOUT_MS = 30_000
 
 async function waitForIdle(agent, timeoutMs) {
@@ -132,30 +130,21 @@ function reviewTask(task) {
     && ['max', 'xhigh', 'high', 'medium', 'low', 'off'].includes(review.reasoningEffort))
 }
 
-function taskAccess(task) {
-  if (reviewTask(task)) return normalizeWriteAccess({ repoPath: task.repoPath, accessMode: 'read', writeScopes: [] })
-  return normalizeWriteAccess({
-    repoPath: task.repoPath,
-    accessMode: task.accessMode,
-    writeScopes: task.writeScopes ?? [],
-  })
+function grantAccess(grant) {
+  return normalizeWriteAccess({ repoPath: grant.repoPath, accessMode: grant.accessMode, writeScopes: grant.writeScopes })
 }
 
-function taskPolicy(tasks, agentId) {
-  if (!Array.isArray(tasks)) return { kind: 'unknown' }
-  const matching = tasks.filter(task => task?.targetSessionId === agentId)
-  if (matching.some(task => typeof task.status !== 'string' || !TASK_STATES.has(task.status))) return { kind: 'unknown' }
-  const active = matching.filter(task => isActiveGrantTask(task))
-  if (active.length > 1) return { kind: 'unknown' }
-  if (active.length === 1) {
-    const task = active[0]
+function grantPolicyFromResult(grant, agentId) {
+  if (grant === undefined || grant === null) return { kind: 'none' }
+  if (grant.kind === 'active') {
     try {
-      return { kind: 'active', task, ...taskAccess(task) }
+      const access = grantAccess(grant)
+      return { kind: 'active', task: { id: grant.taskId, ...grant, ...access }, ...access, authorizationRevision: grant.authorizationRevision }
     } catch {
       return { kind: 'unknown' }
     }
   }
-  return { kind: 'none' }
+  return { kind: 'unknown' }
 }
 
 function policyIsRelevant(policy) {
@@ -270,7 +259,7 @@ function actualPathAllowed(task, actualPath) {
 
 function writePathAllowed(task, actualPath) {
   if (!actualPathAllowed(task, actualPath)) return false
-  const scopes = resolveScopes(task, taskAccess(task).writeScopes)
+  const scopes = resolveScopes(task, task.writeScopes || [])
   return scopes.some(scope => containsPath(scope.absolute, actualPath))
 }
 
@@ -305,10 +294,6 @@ function decideTool(exec, policy, actualPath) {
   return undefined
 }
 
-function latestPolicyFrom(tasks, agentId) {
-  return taskPolicy(tasks, agentId)
-}
-
 function hostService(ctx, key) {
   try {
     return typeof ctx?.get === 'function' ? ctx.get(key) : ctx?.[key]
@@ -327,8 +312,8 @@ function hostRootContext(ctx) {
   return ctx
 }
 
-export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
-  if (typeof listTasks !== 'function') throw new TypeError('listTasks must be a function')
+export async function installWriteSafetyGuard(ctx, { getActiveGrant } = {}) {
+  if (typeof getActiveGrant !== 'function') throw new TypeError('getActiveGrant must be a function')
   if (typeof ctx?.on !== 'function' || !ctx.tools) throw new TypeError('Host context must provide event and tools services')
 
   const eventCtx = hostRootContext(ctx)
@@ -338,21 +323,14 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   // 否则插件 fiber 释放会先移除监听器，旧守卫对一切工具报 task state is unknown。
   // 注册表也以 root 为键：HMR 每次产生新的插件 ctx，只有 root 稳定可跨实例找到旧守卫。
 
-  const knownTargets = KNOWN_COLLAB_TARGETS
   const installations = new Map()
   const policiesByExecution = new WeakMap()
   const resolvedPathsByExecution = new WeakMap()
   const boundTasks = new WeakMap()
+  const boundRevision = new WeakMap()
   const pathLeases = new Map()
   let disposed = false
   let draining = false
-
-  async function readTasks() {
-    const tasks = await listTasks()
-    if (!Array.isArray(tasks)) throw new TypeError('TaskStore listTasks did not return an array')
-    for (const task of tasks) if (typeof task?.targetSessionId === 'string') knownTargets.add(task.targetSessionId)
-    return tasks
-  }
 
   function installAgent(agent) {
     if (disposed) throw new Error('session-collab write safety is disposed')
@@ -367,23 +345,31 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (!agent.ctx?.tools || typeof agent.ctx.tools.guard !== 'function') {
       throw new Error(`Agent ${agentId} has no scoped tools.guard context`)
     }
-    const installation = { agent, disposeGuard: undefined, lastPolicy: undefined }
+    const installation = { agent, disposeGuard: undefined }
     installation.disposeGuard = agent.ctx.tools.guard(exec => {
       if (exec.agent?.id !== agentId) return undefined
-      const policy = policiesByExecution.get(exec) ?? installation.lastPolicy
+      const policy = policiesByExecution.get(exec) ?? freshPolicy(agentId)
       if (!policy) return denial('task state is unknown; execution is denied')
       return decideTool(exec, policy, resolvedPathsByExecution.get(exec))
     })
     installations.set(agentId, installation)
   }
 
-  async function freshPolicy(agentId) {
+  function freshPolicy(agentId) {
+    let grant
     try {
-      const tasks = await readTasks()
-      return latestPolicyFrom(tasks, agentId)
+      grant = getActiveGrant(agentId)
     } catch {
-      return knownTargets.has(agentId) ? { kind: 'unknown' } : { kind: 'none' }
+      return { kind: 'unknown' }
     }
+    if (grant === undefined) return { kind: 'unknown' }
+    return grantPolicyFromResult(grant, agentId)
+  }
+
+  function strictPolicy(agentId) {
+    const grant = getActiveGrant(agentId)
+    if (grant === undefined) throw new Error('session-collab write safety: authorization projection is unavailable')
+    return grantPolicyFromResult(grant, agentId)
   }
 
   async function ensureAgent(agent) {
@@ -439,12 +425,17 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (policyIsRelevant(policy)) installAgent(agent)
     if (installations.has(agent.id)) {
       policiesByExecution.set(exec, policy)
-      installations.get(agent.id).lastPolicy = policy
-      if (policy.kind === 'active') boundTasks.set(exec, policy.task.id)
-      else boundTasks.delete(exec)
+      if (policy.kind === 'active') {
+        boundTasks.set(exec, policy.task.id)
+        boundRevision.set(exec, policy.authorizationRevision)
+      } else {
+        boundTasks.delete(exec)
+        boundRevision.delete(exec)
+      }
     } else {
       policiesByExecution.delete(exec)
       boundTasks.delete(exec)
+      boundRevision.delete(exec)
     }
 
     const needsTaskPath = READ_TOOLS.has(exec.name) || MUTATION_TOOLS.has(exec.name) || SEARCH_TOOLS.has(exec.name)
@@ -471,12 +462,10 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     const agentId = exec?.agent?.id
     if (typeof agentId !== 'string') throw new Error('session-collab write safety: execution has no target agent')
     const policy = await freshPolicy(agentId)
-    if (policy.kind !== 'active' || policy.task.id !== boundTaskId) {
+    if (policy.kind !== 'active' || policy.task.id !== boundTaskId || policy.authorizationRevision !== boundRevision.get(exec)) {
       throw new Error('session-collab write safety: task authorization ended before execution')
     }
     policiesByExecution.set(exec, policy)
-    const executing = installations.get(agentId)
-    if (executing) executing.lastPolicy = policy
     if (READ_TOOLS.has(exec.name) || MUTATION_TOOLS.has(exec.name) || SEARCH_TOOLS.has(exec.name)) {
       resolvedPathsByExecution.set(exec, await resolveTaskPath(
         ctx,
@@ -491,7 +480,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (MUTATION_TOOLS.has(exec.name) && actualPath) {
       return withPathLease(actualPath, async () => {
         const latest = await freshPolicy(agentId)
-        if (latest.kind !== 'active' || latest.task.id !== boundTaskId) {
+        if (latest.kind !== 'active' || latest.task.id !== boundTaskId || latest.authorizationRevision !== boundRevision.get(exec)) {
           throw new Error('session-collab write safety: task authorization ended while waiting for the path lease')
         }
         policiesByExecution.set(exec, latest)
@@ -517,7 +506,7 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
     if (policy.kind !== 'active') {
       throw new Error('session-collab write safety: task state is unknown; filesystem mutation is denied')
     }
-    if (boundTaskId !== undefined && policy.task.id !== boundTaskId) {
+    if (boundTaskId !== undefined && (policy.task.id !== boundTaskId || policy.authorizationRevision !== boundRevision.get(exec))) {
       throw new Error('session-collab write safety: task authorization changed before filesystem mutation')
     }
     if (policy.accessMode !== 'write') {
@@ -541,14 +530,11 @@ export async function installWriteSafetyGuard(ctx, { listTasks } = {}) {
   ]
 
   try {
-    await readTasks()
     const agents = typeof hostService(ctx, 'agents')?.list === 'function' ? hostService(ctx, 'agents').list() : []
     if (Array.isArray(agents)) {
       for (const agent of agents) {
-        const policy = await freshPolicy(agent?.id)
+        const policy = strictPolicy(agent?.id)
         if (policyIsRelevant(policy)) installAgent(agent)
-        const installation = installations.get(agent?.id)
-        if (installation) installation.lastPolicy = policy
       }
     }
   } catch (error) {

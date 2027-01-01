@@ -197,7 +197,7 @@ export function apply(ctx, config = {}) {
     await service.initialize()
     if (chatServiceAvailable && effectiveModules.peerChat) await service.chatStore.init().catch(error => ctx.logger?.warn?.('session-collab chat store init failed: ' + (error?.message || error)))
     if (disposed) return undefined
-    const disposeWriteSafety = await installWriteSafetyGuard(ctx, { listTasks: () => service.listTasks() })
+    const disposeWriteSafety = await installWriteSafetyGuard(ctx, { getActiveGrant: id => service.store.getActiveGrant(id) })
     if (disposed) {
       await disposeWriteSafety()
       return undefined

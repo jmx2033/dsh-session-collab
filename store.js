@@ -4,6 +4,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fingerprintTaskPayload, normalizeAccessControl } from './collaboration.js'
 import { ACTIVE_TASK_STATES, TASK_STATES } from './task-states.js'
+import { buildActiveIndex } from './authorization.js'
 import { TASK_EVENT_API_VERSION } from './session-api.js'
 import {
   TRASH_FORMAT_VERSION, TRASH_MAX_BYTES, TRASH_MAX_ITEMS_PER_BATCH, TRASH_RETENTION_MS,
@@ -262,6 +263,8 @@ export class TaskStore {
   #loaded = false
   #tail = Promise.resolve()
   #skipTrashInit = false
+  #activeIndex = new Map()
+  #projectionReady = false
 
   constructor(filePath = defaultStateFile(), options = {}) {
     this.#filePath = path.resolve(filePath)
@@ -277,6 +280,16 @@ export class TaskStore {
 
   get trashFilePath() {
     return this.#trashFile
+  }
+
+  #publishProjection(state) {
+    this.#activeIndex = buildActiveIndex(state?.tasks)
+    this.#projectionReady = true
+  }
+
+  getActiveGrant(sessionId) {
+    if (!this.#projectionReady) return undefined
+    return this.#activeIndex.get(sessionId) ?? null
   }
 
   get backupsDir() {
@@ -429,6 +442,7 @@ export class TaskStore {
       if (reconciled) await this.#writeTrash(nextTrash)
       this.#trash = nextTrash
       this.#state = recovered
+      this.#publishProjection(this.#state)
       this.#loaded = true
       return clone(this.#state)
     })
@@ -449,6 +463,7 @@ export class TaskStore {
       }
       await this.#write(next)
       this.#state = next
+      this.#publishProjection(this.#state)
       return clone(result?.value)
     })
   }
@@ -672,6 +687,7 @@ export class TaskStore {
       nextState.baseSeq = nextState.eventSequence || 0
       await this.#write(nextState)
       this.#state = nextState
+      this.#publishProjection(this.#state)
       return { removed: removed.length, ids: removed, retained: candidates.length - removed.length }
     })
   }
@@ -769,6 +785,7 @@ export class TaskStore {
         }
         this.#trash = nextTrash
         this.#state = nextState
+        this.#publishProjection(this.#state)
         return {
           batchId,
           removed: actual.length,
@@ -844,6 +861,7 @@ export class TaskStore {
         throw error
       }
       this.#state = nextState
+      this.#publishProjection(this.#state)
       this.#trash = nextTrash
       return { restored: restoredTaskIds.length, restoredTaskIds, skipped, conflicts }
     })

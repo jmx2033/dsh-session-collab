@@ -10,8 +10,8 @@
 
 ## 当前发布
 
-- 当前：**v1.9.0**（架构收敛第 1 期：状态单一事实源 `task-states.js`、设置分层校验与 `modules` 开关、`effectiveModules` 重载装配、`task/public-events` 别名）；基线 v1.8.4（自检修复版）、v1.8.3（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级）、v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
-- 验证：带宿主 env `npm test` 617/617（0 fail / 0 skip）；隔离 UI 验收 254/254（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
+- 当前：**v1.10.0**（架构收敛第 2 期：`authorization.js` 单一授权投影、`TaskStore.getActiveGrant` 同步 O(1) 查询、写守卫删除 `knownTargets/lastPolicy` 全量扫描改查投影与 `authorizationRevision`）；基线 v1.9.0（状态单一事实源 `task-states.js`、设置分层校验与 `modules` 开关、`effectiveModules` 重载装配、`task/public-events` 别名）、v1.8.4（自检修复版）、v1.8.3（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级）、v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
+- 验证：带宿主 env `npm test` 627/627（0 fail / 0 skip）；隔离 UI 验收 254/254（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
 - **两套 replay 游标**：HTTP RPC `task/public-events`（旧别名 `task/events/replay`）按单个任务的公开事件数组下标分页，`latestSeq`/`nextCursor` 是数组下标，不是全局 seq；经纬等外部编排仍使用 `sessionCollab.sessionApi.taskEvents.replay` 的全局连续 seq，两者不可混用。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 

@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.10.0] - 2026-12-31
+
+- **单一授权投影（架构收敛第 2 期）**：新增 `authorization.js`（`buildActiveIndex`/`taskGrantAccess`/`authorizationRevision`）；`TaskStore` 维护同步只读投影 `activeIndex` 与 `projectionReady`，在 init 成功、`#commit` 写盘成功及 `cleanupStaleTasks`/`cleanupArchiveTasks`/`restoreArchiveTasks` 成功写盘后统一 `#publishProjection`；写盘失败/回滚不推进投影且已就绪 store 保留上一版投影（`projectionReady` 仅对从未成功 init 的 store 为 false）。
+- **`getActiveGrant(sessionId)` 同步 O(1)**：返回 `undefined`（投影不可用，写守卫 fail-closed）、`null`（无 active 授权）、`{kind:'active', taskId, accessMode, writeScopes, repoPath, readOnlyReferenceRoots, authorizationRevision}`、`{kind:'conflict', taskIds}`、`{kind:'invalid', reason}`；授权字段复用 `normalizeAccessControl` 归一化（legacy review 只读、spawn 不降级），索引直接存派生 grant，不按 taskId 线性回查。
+- **写守卫迁移**：`installWriteSafetyGuard` 接口由 `{listTasks}` 改为 `{getActiveGrant}`，删除 `KNOWN_COLLAB_TARGETS/knownTargets/lastPolicy` 与全量 `taskPolicy` 扫描；`ensureAgent`、`agent/created`、初始 agents 枚举、`dispose`、`tools/pre-execute`/`execute`、`fs/write|edit|delete-intent` 的 `checkFilesystemIntent` 全部改查投影；`authorizationRevision` 仅随授权字段变化，`dispatching→dispatched`、progress、通知字段变化不打断在途写，授权变更/终态/删除/acknowledge/清理后旧 in-flight 被拒；安装时投影不可用显式失败并保留 previous 注册。
+- **回归**：新增 `test/authorization.test.mjs`（投影派生/归一化/invalid/conflict/revision 稳定性）与 store 投影发布点测试（init/commit、写盘失败保留旧投影、stale cleanup 删除未 ack delivery-unknown 后授权立即清除、restore active 后授权重新可见）；write-safety 测试适配 `getActiveGrant` 并新增投影 fail-closed、HMR 无历史记忆、在途 revision 与收窄 writeScopes 拒绝回归。
+- 边界：sessionApi v1、`taskEvents`/`eventSequence` 全局 seq、`settings.modules`、Peer Chat 均未改动。
+- 验证（实测）：带宿主 env `npm test` **627/627**（0 fail / 0 skip）；隔离 UI 验收 **254/254**（React 19.3.1）；host-rpc 验收通过。真实宿主 smoke 仍待人工执行。
+
 ## [1.9.0] - 2026-12-31
 
 - **状态单一事实源（task-states.js）**：新增唯一状态集合 `TASK_STATES`（8 个持久状态）、`ACTIVE_TASK_STATES`（保留 delivery-unknown）、`NOTICE_TERMINAL_STATES`、`CLEANUP_TERMINAL_STATUSES`、`SNAPSHOT_ACTIVE_STATUSES`（7 成员展示判据）与 `isActiveGrantTask` 谓词；`store.js` 保留 re-export 兼容；`collaboration.js`、`write-safety.js`、`rpc.js`、`archive-cleanup.js` 统一引用，删除重复集合与 stopped 特判；未知状态仍 fail-closed。

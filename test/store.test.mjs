@@ -1242,3 +1242,79 @@ test('1.9.0 skipTrashInit still recovers dispatching tasks and ignores corrupt t
   assert.equal(recovered.status, 'delivery-unknown')
   assert.equal(await readFile(trashFile, 'utf8'), '{not json')
 })
+
+test('1.10.0 authorization projection publishes on init and commit and clears on terminal transition', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  assert.equal(store.getActiveGrant('session-worker'), undefined)
+  await store.init()
+  assert.equal(store.getActiveGrant('session-worker'), null)
+  const created = (await store.create(task({ accessMode: 'write', writeScopes: ['src'] }))).task
+  assert.equal(store.getActiveGrant('session-worker'), null, 'queued is not an active grant')
+  await store.update(created.id, { status: 'dispatched' })
+  const grant = store.getActiveGrant('session-worker')
+  assert.equal(grant.kind, 'active')
+  assert.equal(grant.taskId, created.id)
+  assert.equal(grant.accessMode, 'write')
+  assert.deepEqual(grant.writeScopes, ['src'])
+  await store.update(created.id, { status: 'dispatching', lastMutationRevision: 5 })
+  assert.equal(store.getActiveGrant('session-worker').authorizationRevision, grant.authorizationRevision)
+  await store.transition(created.id, ['dispatching'], { status: 'completed' })
+  assert.equal(store.getActiveGrant('session-worker'), null)
+})
+
+test('1.10.0 a failed commit keeps the previous projection ready', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const created = (await store.create(task({ accessMode: 'write', writeScopes: ['src'] }))).task
+  await store.update(created.id, { status: 'dispatched' })
+  const before = store.getActiveGrant('session-worker')
+  await rm(file)
+  await mkdir(file)
+  await assert.rejects(() => store.transition(created.id, ['dispatched'], { status: 'completed' }))
+  assert.deepEqual(store.getActiveGrant('session-worker'), before)
+  await rm(file, { recursive: true, force: true })
+})
+
+test('1.10.0 stale cleanup of an unacknowledged delivery-unknown clears its grant', async t => {
+  const file = path.join(await withTemp(t), 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const old = '2026-12-01T00:00:00.000Z'
+  const created = (await store.create(task({ accessMode: 'write', writeScopes: ['src'] }))).task
+  await store.update(created.id, { status: 'delivery-unknown', notificationStatus: 'none', updatedAt: old, createdAt: old })
+  assert.equal(store.getActiveGrant('session-worker').kind, 'active')
+  const row = (await store.list()).find(entry => entry.id === created.id)
+  const result = await store.cleanupStaleTasks([{
+    id: row.id, expectedUpdatedAt: row.updatedAt, expectedStatus: row.status,
+    expectedNotificationStatus: row.notificationStatus, expectedStopRequestedAt: row.stopRequestedAt ?? null,
+  }], { now: NOW, pins: [], roleSessionIds: [] })
+  assert.deepEqual(result.ids, [created.id])
+  assert.equal(store.getActiveGrant('session-worker'), null)
+})
+
+test('1.10.0 restoring an active task publishes its grant again', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const row = await seedTerminal(store, { id: 'collab-restore-active', targetSessionId: 'session-restore-target' }, { completedAt: OLD })
+  const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
+  const receipt = await store.cleanupArchiveTasks(plan)
+  assert.equal(receipt.removed, 1)
+  const trash = JSON.parse(await readFile(store.trashFilePath, 'utf8'))
+  const item = trash.batches.flatMap(batch => batch.items).find(entry => entry.taskId === row.id)
+  item.snapshot.status = 'dispatched'
+  item.expectedStatus = 'dispatched'
+  await writeFile(store.trashFilePath, JSON.stringify(trash), 'utf8')
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  assert.equal(reopened.getActiveGrant('session-restore-target'), null)
+  const restored = await reopened.restoreArchiveTasks({ taskId: row.id })
+  assert.equal(restored.restored, 1)
+  const grant = reopened.getActiveGrant('session-restore-target')
+  assert.equal(grant.kind, 'active')
+  assert.equal(grant.taskId, row.id)
+})

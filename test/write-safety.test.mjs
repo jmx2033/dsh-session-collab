@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import test from 'node:test'
 import path from 'node:path'
+import { buildActiveIndex } from '../authorization.js'
 import { pathToFileURL } from 'node:url'
 
 const hostRoot = process.env.DSH_RUNTIME_ROOT || String.raw`D:\DeepSeek Harness\resources\app\dsh`
@@ -74,6 +75,7 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
   const root = new Context()
   const agent = { id: 'session-worker', session: { header: { cwd: repoPath } } }
   let tasks = initialTasks
+  let listFailure = false
   const calls = []
   root.provide('systemPrompt', { tools() {} })
   root.provide('agents', { list: () => [agent] })
@@ -101,10 +103,7 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
     root.tools.register(tool)
   }
   const dispose = typeof writeSafety?.installWriteSafetyGuard === 'function'
-    ? await writeSafety.installWriteSafetyGuard(root, { listTasks: async () => {
-      if (onListTasks) await onListTasks()
-      return tasks
-    } })
+    ? await writeSafety.installWriteSafetyGuard(root, { getActiveGrant: id => { if (listFailure) throw new Error("EIO"); return buildActiveIndex(tasks).get(id) ?? null } })
     : undefined
   const pipeline = new ToolExecutionPipeline(root, {
     get: name => registeredTools.get(name),
@@ -124,6 +123,7 @@ async function setup(t, initialTasks, { onCall, onListTasks } = {}) {
     repoPath,
     dispose,
     setTasks(value) { tasks = value },
+    setListFailure(value) { listFailure = value },
     async prepare(name, args) {
       return pipeline.prepare({
         agent,
@@ -320,7 +320,7 @@ testHost('queued same-path write revalidates task authorization after the path l
 
 testHost('unknown task state fails closed instead of restoring unrestricted tools', async t => {
   const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))])
-  worker.setTasks(new Error('store unavailable'))
+  worker.setListFailure(true)
   const failedRead = await worker.prepare('read', { file_path: 'src/file.js' })
   assert.equal(failedRead.kind, 'post-result')
 })
@@ -342,33 +342,83 @@ testHost('stopped tasks do not lock the target session', async t => {
   assert.equal(read.kind, 'dispatch')
 })
 
-testHost('task-list failure after cleanup still fails closed for a known target', async t => {
-  let fail = false
-  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'))], {
-    onListTasks: async () => { if (fail) throw new Error('EIO') },
-  })
+testHost('1.10.0 failing authorization projection fails closed for an installed guard', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
   await worker.prepare('read', { file_path: 'src/file.js' })
-  worker.setTasks([])
-  const cleared = await worker.prepare('read', { file_path: 'src/file.js' })
-  assert.equal(cleared.kind, 'dispatch')
-  worker.setTasks([activeTask(path.resolve('.write-safety-fixture'), { accessMode: 'read', writeScopes: [] })])
-  fail = true
+  worker.setListFailure(true)
   const write = await worker.prepare('write', { file_path: 'src/file.js', content: 'x' })
   assert.equal(write.kind, 'post-result')
   assert.match(write.result.error.message, /task state is unknown/)
+  const read = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(read.kind, 'post-result')
 })
 
-testHost('known targets survive a fresh guard installation across HMR', async t => {
+testHost('1.10.0 a fresh guard uses its own projection and has no historical target memory', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const first = await setup(t, [activeTask(repoPath)])
-  await first.prepare('read', { file_path: 'src/file.js' })
+  const before = await first.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(before.kind, 'dispatch')
   await first.dispose()
-  let fail = false
-  const second = await setup(t, [], { onListTasks: async () => { if (fail) throw new Error('EIO') } })
-  fail = true
+  const second = await setup(t, [])
+  const after = await second.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(after.kind, 'dispatch')
   const write = await second.prepare('write', { file_path: 'src/file.js', content: 'x' })
-  assert.equal(write.kind, 'post-result')
-  assert.match(write.result.error.message, /task state is unknown/)
+  assert.equal(write.kind, 'dispatch')
+})
+
+testHost('1.10.0 authorizationRevision survives status and progress updates for in-flight writes', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const releases = []
+  const worker = await setup(t, [activeTask(repoPath, { status: 'dispatching' })], {
+    onCall: async () => {
+      const index = releases.length
+      let release
+      releases.push({ promise: new Promise(resolve => { release = resolve }), resolve: () => release() })
+      await releases[index].promise
+      return { ok: true }
+    },
+  })
+  const first = await worker.prepare('write', { file_path: 'src/shared.js', content: '1' })
+  const second = await worker.prepare('write', { file_path: 'src/shared.js', content: '2' })
+  assert.equal(first.kind, 'dispatch')
+  assert.equal(second.kind, 'dispatch')
+  const firstDispatch = worker.pipeline.dispatch(first.exec)
+  for (let i = 0; i < 20 && releases.length < 1; i += 1) await new Promise(setImmediate)
+  const secondDispatch = worker.pipeline.dispatch(second.exec)
+  for (let i = 0; i < 5; i += 1) await new Promise(setImmediate)
+  worker.setTasks([activeTask(repoPath, { status: 'dispatched', lastMutationRevision: 9 })])
+  releases[0].resolve()
+  await firstDispatch
+  for (let i = 0; i < 20 && releases.length < 2; i += 1) await new Promise(setImmediate)
+  assert.equal(releases.length, 2, 'second write proceeds after progress-only changes')
+  releases[1].resolve()
+  const secondOutcome = await secondDispatch
+  assert.equal(secondOutcome.result.isError, false)
+})
+
+testHost('1.10.0 narrowing writeScopes rejects an in-flight write', async t => {
+  const repoPath = path.resolve('.write-safety-fixture')
+  const releases = []
+  const worker = await setup(t, [activeTask(repoPath)], {
+    onCall: async () => {
+      const index = releases.length
+      let release
+      releases.push({ promise: new Promise(resolve => { release = resolve }), resolve: () => release() })
+      await releases[index].promise
+      return { ok: true }
+    },
+  })
+  const first = await worker.prepare('write', { file_path: 'src/shared.js', content: '1' })
+  const second = await worker.prepare('write', { file_path: 'src/shared.js', content: '2' })
+  const firstDispatch = worker.pipeline.dispatch(first.exec)
+  for (let i = 0; i < 20 && releases.length < 1; i += 1) await new Promise(setImmediate)
+  worker.setTasks([activeTask(repoPath, { writeScopes: ['docs'] })])
+  releases[0].resolve()
+  await firstDispatch
+  const secondOutcome = await worker.pipeline.dispatch(second.exec)
+  assert.equal(secondOutcome.result.isError, true)
+  assert.match(secondOutcome.result.error.message, /authorization ended|path lease|ended/)
+  assert.equal(releases.length, 1)
 })
 
 testHost('tools/execute serializes writes to the same resolved path and releases after completion', async t => {
@@ -487,8 +537,8 @@ testHost('dispose keeps the guard when the idle wait rejects', async t => {
 testHost('a failed successor install keeps the previous registration so a later retry can take over', async t => {
   const repoPath = path.resolve('.write-safety-fixture')
   const worker = await setup(t, [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])
-  await assert.rejects(() => writeSafety.installWriteSafetyGuard(worker.root, { listTasks: async () => { throw new Error('temporary list failure') } }), /temporary list failure/)
-  const successor = await writeSafety.installWriteSafetyGuard(worker.root, { listTasks: async () => [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })] })
+  await assert.rejects(() => writeSafety.installWriteSafetyGuard(worker.root, { getActiveGrant: () => { throw new Error('temporary list failure') } }), /temporary list failure/)
+  const successor = await writeSafety.installWriteSafetyGuard(worker.root, { getActiveGrant: buildActiveIndex([activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]).get.bind(buildActiveIndex([activeTask(repoPath, { accessMode: 'read', writeScopes: [] })])) })
   t.after(() => successor())
   await worker.dispose()
   const write = await worker.prepare('write', { file_path: 'src/after-takeover.js', content: 'x' })
@@ -550,7 +600,7 @@ testHost('a successor module instance force-cleans a stalled guard left by the p
     logger: { warn() {} },
   }
   const first = await import('../write-safety.js?stalled-loader=1')
-  const disposeFirst = await first.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  const disposeFirst = await first.installWriteSafetyGuard(ctx, { getActiveGrant: id => buildActiveIndex(tasks).get(id) ?? null })
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const disposing = disposeFirst()
   for (let i = 0; i < 10; i += 1) await new Promise(setImmediate)
@@ -559,7 +609,7 @@ testHost('a successor module instance force-cleans a stalled guard left by the p
   assert.equal(guardDisposed, false, 'stalled target keeps its guard while the turn is active')
 
   const second = await import('../write-safety.js?stalled-loader=2')
-  const disposeSecond = await second.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  const disposeSecond = await second.installWriteSafetyGuard(ctx, { getActiveGrant: id => buildActiveIndex(tasks).get(id) ?? null })
   assert.equal(guardDisposed, true, 'the successor must dispose the stale guard from the previous module instance')
   assert.equal(guardCount, 2)
   agent.status = 'idle'
@@ -584,8 +634,8 @@ testHost('successor with a new plugin context sharing the host root takes over t
     get(name) { return name === 'agents' ? { list: () => [agent] } : undefined },
   })
   const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
-  const disposeA = await writeSafety.installWriteSafetyGuard(makeCtx(), { listTasks: async () => tasks })
-  const disposeB = await writeSafety.installWriteSafetyGuard(makeCtx(), { listTasks: async () => tasks })
+  const disposeA = await writeSafety.installWriteSafetyGuard(makeCtx(), { getActiveGrant: id => buildActiveIndex(tasks).get(id) ?? null })
+  const disposeB = await writeSafety.installWriteSafetyGuard(makeCtx(), { getActiveGrant: id => buildActiveIndex(tasks).get(id) ?? null })
   assert.equal(guardDisposed, true)
   await disposeB()
   await disposeA()
@@ -615,7 +665,7 @@ testHost('write-safety listeners bind to the host root context so plugin unload 
     get(name) { return name === 'agents' ? { list: () => [agent] } : undefined },
   }
   const tasks = [activeTask(repoPath, { accessMode: 'read', writeScopes: [] })]
-  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { listTasks: async () => tasks })
+  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { getActiveGrant: id => buildActiveIndex(tasks).get(id) ?? null })
   t.after(() => dispose())
   assert.ok(rootEvents.has('tools/pre-execute'))
   assert.ok(rootEvents.has('tools/execute'))
@@ -659,7 +709,7 @@ testHost('write safety resolves the event root without touching ctx.root', async
       return Reflect.get(target, prop, receiver)
     },
   })
-  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { listTasks: async () => [] })
+  const dispose = await writeSafety.installWriteSafetyGuard(ctx, { getActiveGrant: () => null })
   assert.equal(listeners.has('tools/pre-execute'), true)
   await dispose()
   assert.equal(listeners.size, 0)

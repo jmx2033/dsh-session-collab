@@ -275,6 +275,7 @@ export function describeSessionApi() {
     version: SESSION_API_VERSION,
     service: 'sessionCollab.sessionApi',
     stability: 'public-adapter-contract',
+    modulesIndependence: 'This sessionApi is not gated by settings.modules (peerChat/archiveCleanup/roleManager). roleManager=false only hides the same app UI, disables app-owned custom.* spawn and collab/roles/* RPCs; built-in roleSessions.ensure/restore, tools.delegate/recover, taskEvents.replay and tasks.get remain available to external orchestrators.',
     roleSessions: {
       version: SESSION_API_VERSION,
       access: 'sessionCollab.sessionApi.roleSessions (also sessionCollab.roleSessions)',
