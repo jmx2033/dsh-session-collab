@@ -13,6 +13,7 @@ const SOURCE_KINDS = new Set([
 const HUMAN_SOURCE_KINDS = new Set(['user', 'user-approval', 'user-question-reply', 'retry'])
 const ARCHIVE_RETRY_REASONS = new Set([
   'target-not-idle', 'task-not-terminal', 'result-not-consumed', 'event-watermark-lag', 'archive-state-unknown',
+  'source-ledger-unavailable',
 ])
 const ARCHIVE_RETRY_BASE_MS = 5 * 60_000
 const ARCHIVE_RETRY_MAX_DELAY_MS = 60 * 60_000
@@ -204,6 +205,7 @@ export function createReviewArchiver({
   }
 
   const retryAttempts = new Map()
+  let lastConfirmedLedgerRecords = null
 
   function scheduleRetry(sessionId) {
     const previous = retryAttempts.get(sessionId) || 0
@@ -212,7 +214,14 @@ export function createReviewArchiver({
     const delay = Math.min(ARCHIVE_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 5), ARCHIVE_RETRY_MAX_DELAY_MS)
     scheduleTimer(timers, sessionId, delay, () => {
       timers.delete(sessionId)
-      if (started && !stopped) void reconcile(sessionId).catch(error => logError(sessionId, error))
+      if (!started || stopped) return
+      // ledger 重建前先清理旧 unknown 记录，避免 reseedLedgerFromHistory 因 ledger.has 为真直接跳过。
+      const record = ledger.get(sessionId)
+      if (record && (record.unknown || record.discarded || !record.confirmed)) {
+        record.abortController.abort()
+        ledger.delete(sessionId)
+      }
+      void reconcile(sessionId).catch(error => logError(sessionId, error))
     })
   }
 
@@ -226,12 +235,14 @@ export function createReviewArchiver({
   let loadPromise
 
   function snapshotLedger() {
-    const records = {}
+    // 一次性 observer 失败只影响本次运行时判定，不得抹掉此前已确认的持久化 provenance。
+    const records = { ...(lastConfirmedLedgerRecords || {}) }
     for (const [sessionId, record] of ledger) {
       if (!record || !record.ready || !record.confirmed || record.unknown
         || !Number.isSafeInteger(record.lastSeq) || record.lastSeq < -1) continue
       records[sessionId] = { lastSeq: record.lastSeq }
     }
+    if (Object.keys(records).length > 0) lastConfirmedLedgerRecords = { ...records }
     return { version: 1, records }
   }
 
@@ -287,11 +298,14 @@ export function createReviewArchiver({
       logError('ledger', new Error('persisted source ledger has an invalid format'))
       return
     }
+    const restoredRecords = {}
     for (const [sessionId, saved] of Object.entries(state.records)) {
       if (stopped || !started) return
       if (typeof sessionId !== 'string' || !sessionId || ledger.has(sessionId)) continue
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)
         || !Number.isSafeInteger(saved.lastSeq) || saved.lastSeq < -1) continue
+      // 先登记磁盘上已确认过的 provenance；本次恢复失败（投影/水印暂时不匹配）也不该把它从磁盘抹掉。
+      restoredRecords[sessionId] = { lastSeq: saved.lastSeq }
       const record = {
         ready: false, confirmed: true, streamOpen: false, unknown: false, user: false,
         lastSeq: saved.lastSeq, discarded: false, abortController: new AbortController(), pump: undefined,
@@ -331,6 +345,7 @@ export function createReviewArchiver({
         if (!stopped) logError(sessionId, error)
       }
     }
+    lastConfirmedLedgerRecords = restoredRecords
   }
 
   function wakeAfterEvent(sessionId, record) {
@@ -576,7 +591,16 @@ export function createReviewArchiver({
     let record = ledger.get(sessionId)
     if (!record && !postArchive) {
       const createdForReseed = await readCreatedIds()
-      if (createdForReseed.has(sessionId)) await reseedLedgerFromHistory(sessionId)
+      if (createdForReseed.has(sessionId)) {
+        await reseedLedgerFromHistory(sessionId)
+        record = ledger.get(sessionId)
+        if (record && record.unknown) {
+          record.abortController.abort()
+          record.discarded = true
+          ledger.delete(sessionId)
+          record = undefined
+        }
+      }
       record = ledger.get(sessionId)
     }
     if (!record || !record.ready || !record.confirmed || record.discarded) return { reason: 'source-ledger-unavailable', settings }

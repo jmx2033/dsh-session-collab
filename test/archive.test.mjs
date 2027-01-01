@@ -964,3 +964,40 @@ test('stop clears a pending deferred startup reconcile timer', async () => {
   await f.manager.stop()
   assert.equal(f.timers.length, 0, 'stop() must clear the deferred reconcile timer')
 })
+
+
+test('source-ledger-unavailable schedules a retry', async t => {
+  const ledgerFile = path.join(await mkdtemp(path.join(os.tmpdir(), 'dsh-archive-ledger-')), 'archive-ledger.json')
+  t.after(() => rm(path.dirname(ledgerFile), { recursive: true, force: true }))
+  const f = fixture({
+    ledgerFile,
+    tasks: [task({ targetSessionId: 'session-review', status: 'completed', notificationStatus: 'consumed', completedAt: new Date(baseTime - 1000).toISOString(), notificationConsumedAt: new Date(baseTime - 500).toISOString() })],
+  })
+  await f.manager.start({ deferReconcile: true, reconcileDelayMs: 10_000, workerLimit: 2 })
+  const first = await f.manager.reconcile('session-review')
+  assert.deepEqual(first.skipped.map(row => row.reason), ['source-ledger-unavailable'])
+  assert.ok(f.timerHistory.some(row => row.delay >= 5 * 60_000), 'source-ledger-unavailable schedules a retry')
+  await f.manager.stop()
+})
+
+test('a transient observer failure never wipes confirmed provenance from the ledger file', async t => {
+  const ledgerFile = path.join(await mkdtemp(path.join(os.tmpdir(), 'dsh-archive-ledger-')), 'archive-ledger.json')
+  t.after(() => rm(path.dirname(ledgerFile), { recursive: true, force: true }))
+  await writeFile(ledgerFile, JSON.stringify({ version: 1, records: { 'session-review': { lastSeq: 7 } } }))
+  const f = fixture({
+    ledgerFile,
+    tasks: [task({ targetSessionId: 'session-review', status: 'completed', notificationStatus: 'consumed', completedAt: new Date(baseTime - 1000).toISOString(), notificationConsumedAt: new Date(baseTime - 500).toISOString() })],
+    inspect: () => ({
+      archiveState: 'active', activity: 'idle', pinned: false, cursor: 7,
+      projections: { kind: 'sequenced', asOfSeq: 7, values: { sessionListMetadata: { lastPromptAt: baseTime - 2000 } } },
+    }),
+  })
+  await f.manager.start({ deferReconcile: true, reconcileDelayMs: 10_000, workerLimit: 2 })
+  assert.ok(f.streams.get('session-review'), 'persisted ledger record is restored and observed')
+  const stream = f.streams.get('session-review')
+  stream.push({ type: 'unexpected-frame' })
+  await new Promise(resolve => setImmediate(resolve))
+  const saved = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  assert.deepEqual(saved.records['session-review'], { lastSeq: 7 })
+  await f.manager.stop()
+})

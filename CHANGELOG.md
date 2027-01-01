@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.12.3] - 2026-12-31
+
+- **修复自动归档 ledger 被临时 observer 失败清空**：`archive.js` 的 `snapshotLedger()` 此前只写 `ready && confirmed && !unknown` 的记录，一次事件流断流/异常帧把记录标成 `unknown` 后，下一次持久化会把 `archive-ledger.json` 写成 `{}`，抹掉此前已确认的 provenance（实测旧临时快照曾有 6 条记录，而当前 ledger 为空；29 个候选会话因此全部卡 `source-ledger-unavailable`）。修复：持久化保留此前已确认的 `lastSeq`（当前有效记录覆盖同 session，临时 unknown/discarded 不再清空旧 provenance；启动恢复失败的磁盘记录也保留待下次重试）。
+- **`source-ledger-unavailable` 纳入有界重试**：加入 `ARCHIVE_RETRY_REASONS`（5 分钟起指数退避，上限 1 小时）；重试回调先清理 unknown/discarded/未确认的旧 ledger 记录，避免 `reseedLedgerFromHistory` 因 `ledger.has` 直接跳过；`assess` 在 reseed 后仍 unknown 时也清理记录以便下次重试。
+- **回归**：新增 `source-ledger-unavailable` 重试计时器断言、真实 ledger 文件恢复后 observer 异常帧不清空 provenance 的回归；`node --test test/archive.test.mjs` 41/41、带宿主 env `npm test` **642/642**（0 fail / 0 skip）。
+
 ## [1.12.2] - 2026-12-31
 
 - **显式回传不再被手动切模型/路由后的新 turn 锁死**：`runtime.js` 的 `progress`/`finish` 移除 `assertTaskTurn` 硬拒绝（`CHAT_TURN_NOT_TASK`/`TASK_TURN_MISMATCH`/`TASK_TURN_REQUIRED`），显式身份由 `actor === task.targetSessionId` + `store.transition(ACTIVE_TASK_STATES)` + 写守卫授权投影保证；删去仅供该守卫使用的 `latestTurnBySession` 与 `finish` 的 `allowLegacyUnobserved` 包装。自动捕获/B1 chat-only 轮不自动完成、cancelled/failed/stopped 的 late-result 附注分支等非显式路径不变。
