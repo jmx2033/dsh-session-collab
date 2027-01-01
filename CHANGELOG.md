@@ -4,7 +4,7 @@
 
 - **修复自动归档 ledger 被临时 observer 失败清空**：`archive.js` 的 `snapshotLedger()` 此前只写 `ready && confirmed && !unknown` 的记录，一次事件流断流/异常帧把记录标成 `unknown` 后，下一次持久化会把 `archive-ledger.json` 写成 `{}`，抹掉此前已确认的 provenance（实测旧临时快照曾有 6 条记录，而当前 ledger 为空；29 个候选会话因此全部卡 `source-ledger-unavailable`）。修复：持久化保留此前已确认的 `lastSeq`（当前有效记录覆盖同 session，临时 unknown/discarded 不再清空旧 provenance；启动恢复失败的磁盘记录也保留待下次重试）。
 - **`source-ledger-unavailable` 纳入有界重试**：加入 `ARCHIVE_RETRY_REASONS`（5 分钟起指数退避，上限 1 小时）；重试回调先清理 unknown/discarded/未确认的旧 ledger 记录，避免 `reseedLedgerFromHistory` 因 `ledger.has` 直接跳过；`assess` 在 reseed 后仍 unknown 时也清理记录以便下次重试。
-- **回归**：新增 `source-ledger-unavailable` 重试计时器断言、真实 ledger 文件恢复后 observer 异常帧不清空 provenance 的回归；`node --test test/archive.test.mjs` 41/41、带宿主 env `npm test` **642/642**（0 fail / 0 skip）。
+- **回归**：新增 `source-ledger-unavailable` 重试计时器断言、真实 ledger 文件恢复后 observer 异常帧不清空 provenance 的回归；`node --test test/archive.test.mjs` 43/43、带宿主 env `npm test` **644/644**（0 fail / 0 skip）；补充「恢复失败的记录下次 start 能重新确认并归档」「已归档会话带旧 lastSeq 不再重复归档」两条回归。
 
 ## [1.12.2] - 2026-12-31
 

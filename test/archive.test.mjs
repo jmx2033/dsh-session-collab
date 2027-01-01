@@ -1001,3 +1001,56 @@ test('a transient observer failure never wipes confirmed provenance from the led
   assert.deepEqual(saved.records['session-review'], { lastSeq: 7 })
   await f.manager.stop()
 })
+
+test('a persisted record that failed restore is kept and can be restored and archived on the next start', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-archive-ledger-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const ledgerFile = path.join(dir, 'archive-ledger.json')
+  await writeFile(ledgerFile, JSON.stringify({ version: 1, records: { 'session-review': { lastSeq: 7 } } }))
+  const first = fixture({
+    ledgerFile,
+    inspect: () => ({
+      archiveState: 'active', activity: 'idle', pinned: false, cursor: 8,
+      projections: { kind: 'sequenced', asOfSeq: 8, values: { sessionListMetadata: { lastPromptAt: baseTime - 2000 } } },
+    }),
+  })
+  await first.manager.start({ deferReconcile: true, reconcileDelayMs: 10_000, workerLimit: 2 })
+  assert.equal(first.archived.has('session-review'), false)
+  await first.manager.stop()
+  const saved = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  assert.deepEqual(saved.records['session-review'], { lastSeq: 7 }, 'a failed restore must not erase the saved lastSeq')
+
+  const second = fixture({
+    ledgerFile,
+    inspect: (sessionId, _count, { archived }) => ({
+      archiveState: archived.has(sessionId) ? 'archived' : 'active', activity: 'idle', pinned: false, cursor: 7,
+      projections: { kind: 'sequenced', asOfSeq: 7, values: { sessionListMetadata: { lastPromptAt: baseTime - 2000 } } },
+    }),
+  })
+  await second.manager.start()
+  assert.equal(second.archived.has('session-review'), true, 'the retained record restores and archives on the next start')
+  await second.manager.stop()
+})
+
+test('an already archived session with a retained ledger record is not archived again', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-archive-ledger-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const ledgerFile = path.join(dir, 'archive-ledger.json')
+  await writeFile(ledgerFile, JSON.stringify({ version: 1, records: { 'session-review': { lastSeq: 7 } } }))
+  let archiveCalls = 0
+  const f = fixture({
+    ledgerFile,
+    inspect: () => ({
+      archiveState: 'archived', activity: 'idle', pinned: false, cursor: 7,
+      projections: { kind: 'sequenced', asOfSeq: 7, values: { sessionListMetadata: { lastPromptAt: baseTime - 2000 } } },
+    }),
+    archive: async () => {
+      archiveCalls += 1
+      return { archivedSessionIds: ['session-review'] }
+    },
+  })
+  const result = await f.manager.start()
+  assert.equal(archiveCalls, 0)
+  assert.ok(result.skipped.some(row => row.sessionId === 'session-review' && row.reason === 'already-archived'))
+  await f.manager.stop()
+})
