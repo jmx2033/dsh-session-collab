@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { TaskStore, defaultStateFile, dshHome } from '../store.js'
@@ -10,6 +10,11 @@ import {
   classifyStaleFailure, normalizeCleanupScope, planArchiveCleanup, previewArchiveCleanup, pruneExpiredTrash, publicTrashView,
   validateTrash,
 } from '../archive-cleanup.js'
+
+async function readEventLog(store) {
+  const text = await readFile(store.eventsFilePath, 'utf8').catch(error => { if (error?.code === 'ENOENT') return ''; throw error })
+  return text.split('\n').filter(Boolean).map(line => JSON.parse(line))
+}
 
 async function withTemp(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-session-collab-'))
@@ -457,6 +462,7 @@ test('1.11.0 legacy trash.json migrates into soft-deleted rows, skips fake tombs
   await seedTerminal(store, { id: 'collab-recon-a', requestId: 'recon-a' })
   await seedTerminal(store, { id: 'collab-recon-b', requestId: 'recon-b' })
   const beforeState = JSON.parse(await readFile(file, 'utf8'))
+  const beforeEvents = await readEventLog(store)
   const { plan } = planArchiveCleanup(await store.list(), { scope: { kind: 'all' }, now: NOW })
   const receipt = await store.cleanupArchiveTasks(plan)
   const deletedState = JSON.parse(await readFile(file, 'utf8'))
@@ -482,7 +488,7 @@ test('1.11.0 legacy trash.json migrates into soft-deleted rows, skips fake tombs
   assert.ok(state.tasks.every(row => row.deletedAt === undefined))
   assert.equal(JSON.parse(await readFile(reopened.trashFilePath, 'utf8')).batches.length, 0)
   assert.equal(state.eventSequence, beforeState.eventSequence)
-  assert.deepEqual(state.taskEvents, beforeState.taskEvents)
+  assert.deepEqual(await readEventLog(reopened), beforeEvents)
 
   // 真 tombstone：a 在旧模型里已物理删除（tasks 无 a），trash 有 a 的快照 → 迁移为墓碑行。
   const partial = { ...beforeState, tasks: beforeState.tasks.filter(row => row.id !== 'collab-recon-a') }
@@ -501,7 +507,7 @@ test('1.11.0 legacy trash.json migrates into soft-deleted rows, skips fake tombs
   assert.equal(view.total, 1)
   assert.equal(view.batches[0].batchId, 'cleanup-legacy-1')
   assert.deepEqual(view.batches[0].items.map(item => item.taskId), ['collab-recon-a'])
-  assert.deepEqual(state2.taskEvents, beforeState.taskEvents)
+  assert.deepEqual(await readEventLog(migrated), beforeEvents)
   assert.equal(state2.eventSequence, beforeState.eventSequence)
   // 幂等：再次 init 无动作。
   const again = new TaskStore(file)
@@ -1349,7 +1355,7 @@ test('1.11.0 soft delete hides tombstones from reads and writes while keeping se
   assert.deepEqual(after.events, eventsBefore.events)
   assert.equal(after.latestSeq, eventsBefore.latestSeq)
   assert.deepEqual(after.deletedTaskIds, [a.id])
-  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).taskEvents, eventsBefore.events)
+  assert.deepEqual(await readEventLog(store), eventsBefore.events)
 
   // 墓碑对普通写 API 不可见：no-op，不改状态、不追加事件、不推进 eventSequence。
   const seqBefore = await store.latestTaskEventSeq()
@@ -1410,7 +1416,7 @@ test('1.11.0 startup recovery skips tombstones and validateState rejects malform
   const tomb = raw.tasks.find(row => row.id === 'collab-tomb-recover')
   tomb.status = 'dispatched'
   tomb.notificationStatus = 'sending'
-  const eventsBefore = JSON.stringify(raw.taskEvents)
+  const eventsBefore = JSON.stringify(await readEventLog(store))
   const seqBefore = raw.eventSequence
   await writeFile(file, JSON.stringify(raw), 'utf8')
   const reopened = new TaskStore(file)
@@ -1418,7 +1424,7 @@ test('1.11.0 startup recovery skips tombstones and validateState rejects malform
   const state = JSON.parse(await readFile(file, 'utf8'))
   assert.equal(state.tasks.find(row => row.id === 'collab-tomb-recover').status, 'dispatched')
   assert.equal(state.tasks.find(row => row.id === 'collab-tomb-recover').notificationStatus, 'sending')
-  assert.equal(JSON.stringify(state.taskEvents), eventsBefore)
+  assert.equal(JSON.stringify(await readEventLog(reopened)), eventsBefore)
   assert.equal(state.eventSequence, seqBefore)
   assert.equal((await reopened.list()).length, 0)
   assert.equal((await reopened.listTrash(NOW)).total, 1)
@@ -1508,4 +1514,172 @@ test('1.11.0 init does not persist startup recovery when legacy trash migration 
   const state = await ok.init()
   assert.equal(state.tasks.find(row => row.id === live.id).status, 'delivery-unknown')
   assert.equal(ok.getActiveGrant('session-worker').kind, 'active')
+})
+
+test('1.12.0 taskEvents live in task-events.jsonl, not tasks.json, and replay/snapshotRead survive reopen', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const created = (await store.create(task({ requestId: 'ev-a' }))).task
+  await store.update(created.id, { status: 'completed', notificationStatus: 'consumed' })
+  const persisted = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(Object.hasOwn(persisted, 'taskEvents'), false)
+  assert.ok(persisted.eventSequence > 0)
+  const events = await readEventLog(store)
+  assert.equal(events.length, persisted.eventSequence)
+  assert.deepEqual(events.map(event => event.seq), Array.from({ length: events.length }, (_, index) => index + 1))
+  assert.equal(store.eventsFilePath, path.join(dir, 'task-events.jsonl'))
+  const replay = await store.replayTaskEvents({ limit: 500 })
+  assert.deepEqual(replay.events, events)
+  const snap = await store.snapshotRead()
+  assert.equal(snap.tasks.find(row => row.id === created.id).lastEventSeq, events.at(-1).seq)
+  const reopened = new TaskStore(file)
+  await reopened.init()
+  assert.deepEqual((await reopened.replayTaskEvents({ limit: 500 })).events, events)
+  assert.deepEqual(await readEventLog(reopened), events)
+  assert.equal((await reopened.snapshotRead()).tasks.find(row => row.id === created.id).lastEventSeq, events.at(-1).seq)
+})
+
+test('1.12.0 event log tail (torn half line, extra line, skipped seq) is trimmed on init while committed corruption fails closed', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  await store.create(task({ requestId: 'tail-a' }))
+  const committed = await readEventLog(store)
+  const rawText = await readFile(store.eventsFilePath, 'utf8')
+  // 撕裂半行
+  await writeFile(store.eventsFilePath, rawText + '{"seq":', 'utf8')
+  const t1 = new TaskStore(file); await t1.init()
+  assert.deepEqual(await readEventLog(t1), committed)
+  assert.equal(await readFile(store.eventsFilePath, 'utf8'), rawText)
+  // 多余完整行（seq = n+1，已超出 eventSequence）
+  const extra = { seq: committed.length + 1, taskId: 'collab-ghost', type: 'task.progress', at: new Date().toISOString(), data: { summary: 'x' } }
+  await writeFile(store.eventsFilePath, rawText + JSON.stringify(extra) + '\n', 'utf8')
+  const t2 = new TaskStore(file); await t2.init()
+  assert.deepEqual(await readEventLog(t2), committed)
+  // 跳号行
+  const skipped = { ...extra, seq: committed.length + 5 }
+  await writeFile(store.eventsFilePath, rawText + JSON.stringify(skipped) + '\n', 'utf8')
+  const t3 = new TaskStore(file); await t3.init()
+  assert.deepEqual(await readEventLog(t3), committed)
+
+  // committed 范围内损坏 → fail-closed。
+  const lines = rawText.trim().split('\n')
+  const corrupted = JSON.stringify({ ...JSON.parse(lines[0]), seq: 99 })
+  await writeFile(store.eventsFilePath, [corrupted, ...lines.slice(1)].join('\n') + '\n', 'utf8')
+  const broken = new TaskStore(file)
+  await assert.rejects(() => broken.init(), /corrupt|missing committed/)
+  await assert.rejects(() => broken.list(), /not initialized/)
+
+  // eventSequence > 0 但事件文件缺失 → fail-closed。
+  await writeFile(store.eventsFilePath, rawText, 'utf8')
+  await rm(store.eventsFilePath)
+  await assert.rejects(() => new TaskStore(file).init(), /missing committed events/)
+
+  // tasks.json 不存在（E=0）而事件文件非空 → 全部视为未提交尾巴裁为空。
+  const dir2 = await withTemp(t)
+  const file2 = path.join(dir2, 'tasks.json')
+  const events2 = path.join(dir2, 'task-events.jsonl')
+  await writeFile(events2, rawText, 'utf8')
+  const orphan = new TaskStore(file2)
+  await orphan.init()
+  assert.deepEqual((await orphan.replayTaskEvents({ limit: 500 })).events, [])
+  assert.equal(await readFile(events2, 'utf8'), '')
+})
+
+test('1.12.0 tasks.json write failure rolls back the event file and keeps lastEventSeq unchanged; faulted log rejects writes until restart', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const a = (await store.create(task({ requestId: 'rb-a' }))).task
+  const tasksText = await readFile(file, 'utf8')
+  const eventsBefore = await readFile(store.eventsFilePath, 'utf8')
+  const snapBefore = await store.snapshotRead()
+  const replayBefore = await store.replayTaskEvents({ limit: 500 })
+  await rm(file); await mkdir(file)
+  await assert.rejects(() => store.create(task({ requestId: 'rb-b' })))
+  assert.equal(await readFile(store.eventsFilePath, 'utf8'), eventsBefore)
+  assert.deepEqual(await store.snapshotRead(), snapBefore)
+  assert.deepEqual((await store.replayTaskEvents({ limit: 500 })).events, replayBefore.events)
+  // 恢复 tasks.json 后可正常提交：lastEventSeq 才推进，事件 seq 连续。
+  await rm(file, { recursive: true, force: true })
+  await writeFile(file, tasksText, 'utf8')
+  const b = (await store.create(task({ requestId: 'rb-b' }))).task
+  const snapAfter = await store.snapshotRead()
+  assert.equal(snapAfter.tasks.find(row => row.id === a.id).lastEventSeq, snapBefore.tasks.find(row => row.id === a.id).lastEventSeq)
+  assert.ok(snapAfter.tasks.find(row => row.id === b.id).lastEventSeq > snapBefore.latestSeq)
+  const eventsAfter = await readEventLog(store)
+  assert.deepEqual(eventsAfter.map(event => event.seq), Array.from({ length: eventsAfter.length }, (_, index) => index + 1))
+  assert.deepEqual(eventsAfter.slice(0, replayBefore.events.length), replayBefore.events)
+
+  // faulted：事件文件残留尾巴且只读 → 追加前裁剪失败 → 标记 faulted；恢复写权限后仍拒绝，重启 init 修剪恢复。
+  const dir3 = await withTemp(t)
+  const file3 = path.join(dir3, 'tasks.json')
+  const store3 = new TaskStore(file3)
+  await store3.init()
+  const c = (await store3.create(task({ requestId: 'fault-a' }))).task
+  const raw3 = await readFile(store3.eventsFilePath, 'utf8')
+  await writeFile(store3.eventsFilePath, raw3 + '{"seq":', 'utf8')
+  await chmod(store3.eventsFilePath, 0o444)
+  await assert.rejects(() => store3.transition(c.id, ['queued'], { status: 'cancelled' }), /faulted; restart required/)
+  await chmod(store3.eventsFilePath, 0o666)
+  await assert.rejects(() => store3.transition(c.id, ['queued'], { status: 'cancelled' }), /faulted; restart required/)
+  assert.equal((await store3.list()).find(row => row.id === c.id).status, 'queued')
+  const recovered = new TaskStore(file3)
+  await recovered.init()
+  assert.equal((await recovered.list()).find(row => row.id === c.id).status, 'queued')
+  const committed = raw3.trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(await readEventLog(recovered), committed)
+  const next = await recovered.transition(c.id, ['queued'], { status: 'cancelled' })
+  assert.equal(next.changed, true)
+  const events = await readEventLog(recovered)
+  assert.deepEqual(events.map(event => event.seq), Array.from({ length: events.length }, (_, index) => index + 1))
+  assert.equal(events.length, committed.length + 1)
+})
+
+test('1.12.0 init writes nothing when legacy embedded taskEvents migration fails validation (B-1 preserved)', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const store = new TaskStore(file)
+  await store.init()
+  const live = (await store.create(task({ requestId: 'emb-a', id: 'collab-emb-a' }))).task
+  await store.update(live.id, { status: 'dispatched' })
+  const embeddedEvents = await readEventLog(store)
+  const legacy = JSON.parse(await readFile(file, 'utf8'))
+  legacy.taskEvents = embeddedEvents
+  legacy.eventSequence = embeddedEvents.length
+  const legacyText = JSON.stringify(legacy)
+  await writeFile(file, legacyText, 'utf8')
+  await rm(store.eventsFilePath)
+  const trashText = JSON.stringify({ version: 2, batches: [] })
+  await writeFile(store.trashFilePath, trashText, 'utf8')
+
+  const blocked = new TaskStore(file)
+  await assert.rejects(() => blocked.init(), /trash/)
+  assert.equal(await readFile(file, 'utf8'), legacyText)
+  assert.equal(await readFile(store.trashFilePath, 'utf8'), trashText)
+  assert.equal(await readFile(store.eventsFilePath, 'utf8').then(() => 'exists', error => error.code), 'ENOENT')
+  await assert.rejects(() => blocked.list(), /not initialized/)
+
+  // 清掉非法 trash：迁移成功（内嵌事件迁入文件、tasks.json 剥离数组、recovery 生效）；eventSequence > lastSeq 规范化为 lastSeq。
+  await rm(store.trashFilePath)
+  const normalized = JSON.parse(legacyText)
+  normalized.eventSequence = embeddedEvents.length + 7
+  await writeFile(file, JSON.stringify(normalized), 'utf8')
+  const ok = new TaskStore(file)
+  const state = await ok.init()
+  assert.equal(state.eventSequence, embeddedEvents.length + 1)
+  assert.equal(state.tasks.find(row => row.id === live.id).status, 'delivery-unknown')
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'taskEvents'), false)
+  const migrated = await readEventLog(ok)
+  assert.deepEqual(migrated.slice(0, embeddedEvents.length), embeddedEvents)
+  assert.equal(migrated.at(-1).type, 'task.delivery-unknown')
+  assert.equal(migrated.at(-1).seq, embeddedEvents.length + 1)
+  assert.equal(state.eventSequence, embeddedEvents.length + 1)
+  const again = new TaskStore(file)
+  await again.init()
+  assert.deepEqual(await readEventLog(again), migrated)
 })

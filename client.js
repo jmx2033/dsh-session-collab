@@ -796,8 +796,21 @@ window.__ModuleLoader__.load({
         }
         return value
       }
+      let snapshotLegacy = false
       return {
-        snapshot: (sessionId, offset, options) => request('snapshot', { ...(sessionId ? { sessionId } : {}), ...(offset ? { offset } : {}), ...(options || {}) }),
+        // 1.12.0：游标元数据 opt-in（cursor:true）。旧服务端 fields() 拒绝未知字段时自动回退旧形状并记住 legacy。
+        snapshot: async (sessionId, offset, options) => {
+          const payload = { ...(sessionId ? { sessionId } : {}), ...(offset ? { offset } : {}), ...(options || {}) }
+          if (snapshotLegacy) return request('snapshot', payload)
+          try {
+            return await request('snapshot', { ...payload, cursor: true })
+          } catch (error) {
+            if (error?.code !== 'invalid-input') throw error
+            const fallback = await request('snapshot', payload)
+            snapshotLegacy = true
+            return fallback
+          }
+        },
         getSessionCatalog: () => request('session/catalog', null),
         getSettings: () => request('settings/get', null),
         updateSettings: patch => request('settings/update', { patch }),

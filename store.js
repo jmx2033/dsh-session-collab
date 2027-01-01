@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, readFile, rename, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -276,6 +276,38 @@ function restoreTombstoneConflict(state, snapshot) {
   return null
 }
 
+function isValidEventShape(event) {
+  return Boolean(event) && typeof event === 'object' && !Array.isArray(event)
+    && Number.isSafeInteger(event.seq) && event.seq > 0
+    && typeof event.taskId === 'string' && event.taskId
+    && typeof event.type === 'string' && event.type
+    && typeof event.at === 'string' && event.at
+    && event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+}
+
+// 1.12.0 事件文件解析：从文件头逐行取最长合法连续前缀 seq=1..k；其后一切字节都是未提交尾巴。
+function eventLogPrefix(text) {
+  const events = []
+  let offset = 0
+  while (offset < text.length) {
+    const newline = text.indexOf('\n', offset)
+    const end = newline < 0 ? text.length : newline
+    const line = text.slice(offset, end).replace(/\r$/, '')
+    let parsed
+    try { parsed = JSON.parse(line) } catch { break }
+    if (!isValidEventShape(parsed) || parsed.seq !== events.length + 1) break
+    events.push(parsed)
+    offset = newline < 0 ? text.length : newline + 1
+  }
+  return { events, remainder: text.slice(offset) }
+}
+
+function eventLogBytes(events) {
+  let bytes = 0
+  for (const event of events) bytes += Buffer.byteLength(`${JSON.stringify(event)}\n`, 'utf8')
+  return bytes
+}
+
 function isTombstone(task) {
   return typeof task?.deletedAt === 'string' && task.deletedAt.length > 0
 }
@@ -290,12 +322,17 @@ export class TaskStore {
   #skipTrashInit = false
   #activeIndex = new Map()
   #projectionReady = false
+  #eventsFile
+  #lastEventSeqByTask = new Map()
+  #eventsFaulted = false
+  #eventsBytes = 0
 
   constructor(filePath = defaultStateFile(), options = {}) {
     this.#filePath = path.resolve(filePath)
     const dir = path.dirname(this.#filePath)
     this.#trashFile = path.resolve(typeof options.trashFile === 'string' && options.trashFile ? options.trashFile : path.join(dir, 'trash.json'))
     this.#backupsDir = path.resolve(typeof options.backupsDir === 'string' && options.backupsDir ? options.backupsDir : path.join(dir, 'backups'))
+    this.#eventsFile = path.resolve(typeof options.eventsFile === 'string' && options.eventsFile ? options.eventsFile : path.join(dir, 'task-events.jsonl'))
     this.#skipTrashInit = options.skipTrashInit === true
   }
 
@@ -305,6 +342,10 @@ export class TaskStore {
 
   get trashFilePath() {
     return this.#trashFile
+  }
+
+  get eventsFilePath() {
+    return this.#eventsFile
   }
 
   #publishProjection(state) {
@@ -327,11 +368,35 @@ export class TaskStore {
     return next
   }
 
+  #assertEventsWritable() {
+    if (this.#eventsFaulted) throw new Error('session-collab task event log is faulted; restart required')
+  }
+
+  async #appendEvents(events) {
+    await mkdir(path.dirname(this.#eventsFile), { recursive: true })
+    let previousSize = 0
+    try {
+      previousSize = (await stat(this.#eventsFile)).size
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    const text = events.map(event => `${JSON.stringify(event)}\n`).join('')
+    await appendFile(this.#eventsFile, text, 'utf8')
+    return previousSize
+  }
+
+  async #rewriteEvents(events) {
+    const text = events.map(event => `${JSON.stringify(event)}\n`).join('')
+    await this.#writeAtomic(this.#eventsFile, text)
+  }
+
   async #write(state) {
+    this.#assertEventsWritable()
     await mkdir(path.dirname(this.#filePath), { recursive: true })
     const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`
+    const { taskEvents, ...persisted } = state
     try {
-      await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+      await writeFile(temporary, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
       await rename(temporary, this.#filePath)
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => {})
@@ -372,22 +437,50 @@ export class TaskStore {
         if (error?.code !== 'ENOENT') throw error
         loaded = { version: FORMAT_VERSION, tasks: [] }
       }
+      // 1.12.0：事件日志独立文件。旧内嵌 taskEvents 只在内存迁移（先校验），全部校验通过后才落盘。
+      const embedded = Array.isArray(loaded.taskEvents)
+      let events
+      let eventSequence
+      let eventsNeedRewrite = false
+      if (embedded) {
+        let previous = 0
+        for (const event of loaded.taskEvents) {
+          if (!isValidEventShape(event) || event.seq !== previous + 1) throw new Error('session-collab task event log is corrupt')
+          previous = event.seq
+        }
+        events = clone(loaded.taskEvents)
+        eventSequence = previous
+        eventsNeedRewrite = true
+      } else {
+        const declared = loaded.eventSequence
+        if (declared !== undefined && (!Number.isSafeInteger(declared) || declared < 0)) throw new TypeError('session-collab state event sequence is invalid')
+        eventSequence = Number.isSafeInteger(declared) ? declared : 0
+        let text = ''
+        let exists = true
+        try {
+          text = await readFile(this.#eventsFile, 'utf8')
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          exists = false
+        }
+        const prefix = eventLogPrefix(text)
+        if (eventSequence > 0 && (!exists || prefix.events.length < eventSequence)) {
+          throw new Error('session-collab task event log is missing committed events')
+        }
+        if (eventSequence > 0) {
+          events = prefix.events.slice(0, eventSequence)
+          eventsNeedRewrite = prefix.events.length > eventSequence || prefix.remainder.length > 0
+        } else {
+          events = []
+          eventsNeedRewrite = exists && text.length > 0
+        }
+      }
       const recovered = clone(loaded)
+      delete recovered.taskEvents
+      recovered.taskEvents = clone(events)
+      recovered.eventSequence = eventSequence
       recovered.sequence = Number.isSafeInteger(recovered.sequence) ? recovered.sequence : 0
-      let changed = recovered.sequence !== loaded.sequence
-      if (!Array.isArray(recovered.taskEvents)) {
-        recovered.taskEvents = []
-        changed = true
-      }
-      const lastEventSeq = recovered.taskEvents.length ? recovered.taskEvents.at(-1).seq : 0
-      if (!Number.isSafeInteger(recovered.eventSequence)) {
-        recovered.eventSequence = lastEventSeq
-        changed = true
-      }
-      if (lastEventSeq > recovered.eventSequence) {
-        recovered.eventSequence = lastEventSeq
-        changed = true
-      }
+      let changed = recovered.sequence !== loaded.sequence || loaded.eventSequence !== recovered.eventSequence
       // 1.8.3 增量快照游标：缺失字段只在内存补默认值；有恢复写时再连同修订号一起落盘。
       if (!Number.isSafeInteger(recovered.mutationRevision)) recovered.mutationRevision = 0
       if (!Number.isSafeInteger(recovered.snapshotGeneration)) recovered.snapshotGeneration = 1
@@ -506,10 +599,17 @@ export class TaskStore {
         recovered.snapshotGeneration = (recovered.snapshotGeneration || 1) + 1
         recovered.baseSeq = recovered.eventSequence || 0
       }
-      // 单一原子写：recovery 与 migration 结果一起落盘；失败不置 loaded。
-      if (changed || pendingAdded.length) await this.#write(recovered)
+      // 全部校验通过后按序落盘：事件文件 → 剥离 taskEvents 的 tasks.json → 清 trash → 才置 state/loaded。
+      const eventsChanged = eventsNeedRewrite || recovered.taskEvents.length > events.length
+      const needTasksWrite = changed || pendingAdded.length > 0 || embedded
+      if (eventsChanged) await this.#rewriteEvents(recovered.taskEvents)
+      if (needTasksWrite) await this.#write(recovered)
       if (clearTrash) await this.#writeTrash(emptyTrash())
       this.#state = recovered
+      this.#lastEventSeqByTask = new Map()
+      for (const event of recovered.taskEvents) this.#lastEventSeqByTask.set(event.taskId, event.seq)
+      this.#eventsBytes = eventLogBytes(recovered.taskEvents)
+      this.#eventsFaulted = false
       this.#publishProjection(this.#state)
       this.#loaded = true
       return clone(this.#state)
@@ -519,6 +619,8 @@ export class TaskStore {
   async #commit(mutator) {
     return this.#exclusive(async () => {
       if (!this.#loaded) throw new Error('session-collab task store is not initialized')
+      this.#assertEventsWritable()
+      const previousEventCount = Array.isArray(this.#state.taskEvents) ? this.#state.taskEvents.length : 0
       const next = clone(this.#state)
       const result = mutator(next)
       if (result?.changed === false) return clone(result.value)
@@ -529,8 +631,45 @@ export class TaskStore {
         next.snapshotGeneration = (this.#state.snapshotGeneration || 1) + 1
         next.baseSeq = next.eventSequence || 0
       }
-      await this.#write(next)
+      const newEvents = Array.isArray(next.taskEvents) ? next.taskEvents.slice(previousEventCount) : []
+      let previousSize
+      if (newEvents.length) {
+        // 追加前核对事件文件与已提交长度：上次回滚残留的尾巴先安全裁剪；裁剪失败或文件变短 → faulted。
+        let actual = 0
+        try {
+          actual = (await stat(this.#eventsFile)).size
+        } catch (error) {
+          if (error?.code !== 'ENOENT') {
+            this.#eventsFaulted = true
+            throw new Error('session-collab task event log is faulted; restart required')
+          }
+        }
+        if (actual !== this.#eventsBytes) {
+          try {
+            if (actual < this.#eventsBytes) throw new Error('session-collab task event log is truncated')
+            await truncate(this.#eventsFile, this.#eventsBytes)
+          } catch {
+            this.#eventsFaulted = true
+            throw new Error('session-collab task event log is faulted; restart required')
+          }
+        }
+        previousSize = await this.#appendEvents(newEvents)
+      }
+      try {
+        await this.#write(next)
+      } catch (error) {
+        if (newEvents.length) {
+          try {
+            await truncate(this.#eventsFile, previousSize)
+          } catch {
+            this.#eventsFaulted = true
+          }
+        }
+        throw error
+      }
       this.#state = next
+      for (const event of newEvents) this.#lastEventSeqByTask.set(event.taskId, event.seq)
+      if (newEvents.length) this.#eventsBytes = eventLogBytes(next.taskEvents)
       this.#publishProjection(this.#state)
       return clone(result?.value)
     })
@@ -573,8 +712,8 @@ export class TaskStore {
       if (!this.#loaded) throw new Error('session-collab task store is not initialized')
       const state = this.#state
       const latestSeq = state.eventSequence || 0
-      const lastEventSeq = new Map()
-      for (const event of Array.isArray(state.taskEvents) ? state.taskEvents : []) lastEventSeq.set(event.taskId, event.seq)
+      // 1.12.0：lastEventSeqByTask 只在 init 装载/裁剪后与提交成功后更新，这里直接查表，不再扫描全部事件。
+      const lastEventSeq = this.#lastEventSeqByTask
       return {
         tasks: state.tasks.filter(task => !isTombstone(task)).map(task => ({ ...task, lastEventSeq: lastEventSeq.get(task.id) || 0 })),
         latestSeq,

@@ -4,6 +4,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { TaskStore } from '../store.js'
+
+async function readEventLog(store) {
+  const text = await readFile(store.eventsFilePath, 'utf8').catch(error => { if (error?.code === 'ENOENT') return ''; throw error })
+  return text.split('\n').filter(Boolean).map(line => JSON.parse(line))
+}
 import { TASK_EVENT_TYPES, describeSessionApi } from '../session-api.js'
 import { planArchiveCleanup } from '../archive-cleanup.js'
 
@@ -237,7 +242,7 @@ test('startup recovery appends exactly one task.delivery-unknown event per inter
   assert.equal(fromCursor.events[0].taskId, dispatched.id)
   const persisted = JSON.parse(await readFile(file, 'utf8'))
   assert.equal(persisted.eventSequence, latestBefore + 2)
-  assert.equal(persisted.taskEvents.filter(event => event.type === 'task.delivery-unknown' && event.data?.reason === 'startup-recovery').length, 2)
+  assert.equal((await readEventLog(reopened)).filter(event => event.type === 'task.delivery-unknown' && event.data?.reason === 'startup-recovery').length, 2)
   assert.equal(persisted.tasks.find(row => row.id === dispatched.id).status, 'delivery-unknown')
 
   const reopenedAgain = new TaskStore(file)
@@ -381,7 +386,7 @@ test('1.8.3 pure field updates advance mutationRevision without appending task e
 
   const persisted = JSON.parse(await readFile(file, 'utf8'))
   assert.equal(persisted.eventSequence, seqBefore)
-  assert.deepEqual(persisted.taskEvents, before.events)
+  assert.deepEqual(await readEventLog(store), before.events)
   assert.equal(persisted.mutationRevision, snapshotAfter.mutationRevision)
   assert.equal(persisted.tasks[0].lastMutationRevision, snapshotAfter.mutationRevision)
   assert.equal(Object.hasOwn(persisted.tasks[0], 'lastEventSeq'), false)

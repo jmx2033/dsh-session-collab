@@ -130,7 +130,7 @@ try {
     rpcCount += 1
     const response = await route.fetch(new Request('http://127.0.0.1/api/session-collab/snapshot', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'client-request', rpcId: `bench-${rpcCount}`, method: 'session-collab/snapshot', payload }),
+      body: JSON.stringify({ type: 'client-request', rpcId: `bench-${rpcCount}`, method: 'session-collab/snapshot', payload: { ...payload, cursor: true } }),
     }))
     const text = await response.text()
     const parsed = JSON.parse(text)

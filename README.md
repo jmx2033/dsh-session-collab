@@ -10,8 +10,8 @@
 
 ## 当前发布
 
-- 当前：**v1.11.0**（架构收敛第 3 期：软删除替代 trash 快照——任务行 `deletedAt/deletedBy/deletedBatchId` 墓碑、`listTrash`/`purgeExpiredTrash`/`expireTrash` 基于墓碑、旧 `trash.json` 一次性迁移；sessionApi v2：`SESSION_API_VERSION/TASK_EVENT_API_VERSION/TASK_READ_API_VERSION=2`，`roleSessions.version` 独立保持 1，`tasks.get` 新增 `includeDeleted`，`deletedTaskIds` 语义不变）；基线 v1.10.0（`authorization.js` 单一授权投影、`getActiveGrant`、写守卫改查投影）、v1.9.0（状态单一事实源 `task-states.js`、设置分层校验与 `modules` 开关、`effectiveModules` 重载装配、`task/public-events` 别名）、v1.8.4（自检修复版）。
-- 验证：带宿主 env `npm test` 635/635（0 fail / 0 skip）；隔离 UI 验收 254/254（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
+- 当前：**v1.12.0**（架构收敛第 4 期：`taskEvents` 独立 append-only 文件 `task-events.jsonl`——tasks.json 不再存事件数组只留 `eventSequence` 提交点、追加事件→原子写 tasks.json→成功才推进内存/lastEventSeq、写失败截断回滚、崩溃尾巴 init 修剪、faulted 拒绝写直到重启；`snapshotRead` 用 `lastEventSeqByTask` 索引不再扫描全量事件；`snapshot` 新增 opt-in `cursor:true` 才返回六游标字段，`stats` 保持默认，旧客户端带增量字段但不带 cursor 软降级为普通全量页，新客户端遇旧严格服务端回退旧形状并记 legacy）；基线 v1.11.0（软删除替代 trash 快照 + sessionApi v2）、v1.10.0（`authorization.js` 单一授权投影）、v1.9.0（状态单一事实源与模块开关）、v1.8.4。
+- 验证：带宿主 env `npm test` 639/639（0 fail / 0 skip）；隔离 UI 验收 254/254（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
 - **两套 replay 游标**：HTTP RPC `task/public-events`（旧别名 `task/events/replay`）按单个任务的公开事件数组下标分页，`latestSeq`/`nextCursor` 是数组下标，不是全局 seq；经纬等外部编排仍使用 `sessionCollab.sessionApi.taskEvents.replay` 的全局连续 seq，两者不可混用。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 

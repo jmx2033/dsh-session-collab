@@ -741,13 +741,16 @@ async function incrementalSnapshot(ctx, service, payload, signal, state) {
 }
 
 async function snapshot(ctx, service, reviews, payload, signal) {
-  fields(payload, ['sessionId', 'offset', 'afterSeq', 'generation', 'baseSeq', 'mutationRevision', 'area'])
+  fields(payload, ['sessionId', 'offset', 'afterSeq', 'generation', 'baseSeq', 'mutationRevision', 'area', 'cursor'])
   if (payload.sessionId !== undefined) sessionId(payload.sessionId)
   const offset = payload.offset === undefined ? 0 : payload.offset
   check(Number.isSafeInteger(offset) && offset >= 0, '分页offset应为非负安全整数。')
   const area = payload.area === undefined ? 'all' : payload.area
   check(typeof area === 'string' && SNAPSHOT_AREAS.has(area), '快照范围 area 无效。')
-  const incremental = snapshotIncrementalMeta(payload)
+  if (payload.cursor !== undefined) check(typeof payload.cursor === 'boolean', 'cursor 应为布尔值。')
+  // 1.12.0 游标元数据 opt-in：只有 cursor:true 才启用增量并返回六游标字段；旧客户端带增量字段但不带 cursor 时忽略并返回普通全量页。
+  const cursorRequested = payload.cursor === true
+  const incremental = cursorRequested ? snapshotIncrementalMeta(payload) : null
   if (incremental) check(offset === 0 && area === 'all', '增量快照只用于默认分区的首屏请求。')
   const [storeSnapshot, settingsPacket] = await Promise.all([
     typeof service.store.snapshotRead === 'function'
@@ -798,7 +801,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   const candidates = snapshotCandidates(allTasks, settings, area)
   const result = {
     tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities, effectiveModules: service.effectiveModules,
-    generation, baseSeq, latestSeq, mutationRevision, resetCursor: true, afterSeq: latestSeq,
+    ...(cursorRequested ? { generation, baseSeq, latestSeq, mutationRevision, resetCursor: true, afterSeq: latestSeq } : {}),
     ...(area === 'all' ? {} : { area }),
   }
   const nextOffsetReserve = String(Number.MAX_SAFE_INTEGER).length - 'null'.length

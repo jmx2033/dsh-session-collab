@@ -220,7 +220,7 @@ test('collab/spawn forwards roleTag and snapshot exposes task roleTag', async t 
   assert.equal(calls.filter(row => row.spawnArgs).length, 1)
 
   const task = await createTask({ roleTag: payload.roleTag, requestId: 'snapshot-role-tag' })
-  const snapshot = await call('snapshot', { sessionId: source })
+  const snapshot = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(snapshot.value.tasks.find(row => row.id === task.id).roleTag, payload.roleTag)
 })
 
@@ -286,14 +286,14 @@ test('registers exact routes and dispatch waits for readiness', async t => {
 test('1.9.0 disabled modules reject their RPCs but keep effectiveModules visible', async t => {
   const { call } = await setup(t, undefined, { modules: { peerChat: false, archiveCleanup: false, roleManager: false } })
   assert.equal((await call('settings/update', { patch: { modules: { peerChat: false } } })).ok, true)
-  const snapshot = await call('snapshot', {})
+  const snapshot = await call('snapshot', { cursor: true,})
   assert.deepEqual(snapshot.value.effectiveModules, { peerChat: false, archiveCleanup: false, roleManager: false })
   for (const endpoint of ['peer_chat_read', 'task/archive-cleanup', 'task/cleanup-stale', 'task/archive-restore', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete']) {
     const result = await call(endpoint, endpoint === 'collab/roles/list' ? null : {})
     assert.equal(result.ok, false, endpoint)
     assert.equal(result.error.code, 'module-disabled', endpoint)
   }
-  assert.equal((await call('snapshot', {})).ok, true)
+  assert.equal((await call('snapshot', { cursor: true,})).ok, true)
 })
 
 test('1.9.0 task/public-events and legacy task/events/replay share the same implementation', async t => {
@@ -370,14 +370,14 @@ test('snapshot tolerates malformed participant rows during summary prefetch', as
     task: 'dirty', acceptance: 'ok', participants: [null, { sessionId: 42 }, {}, { sessionId: source, role: 'requester' }],
     events: [],
   }])
-  const { ok, value } = await call('snapshot', {})
+  const { ok, value } = await call('snapshot', { cursor: true,})
   assert.equal(ok, true)
   assert.equal(value.tasks[0].id, 'dirty-participants')
 })
 
 test('snapshot uses the fast settings path and never waits for the full model catalog', async t => {
   const { call, calls } = await setup(t)
-  const { ok, value } = await call('snapshot', {})
+  const { ok, value } = await call('snapshot', { cursor: true,})
   assert.equal(ok, true)
   assert.equal(value.settings.maxConcurrent, 2)
   assert.equal(calls.includes('get'), false)
@@ -387,7 +387,7 @@ test('snapshot exposes the current automatic collaboration budget without changi
   const { call, service } = await setup(t)
   service.setAutonomyPolicy({ collabProactivity: 'high', maxAutoCollabPerTask: 2 })
   service.getAutonomyBudget({ agent: { id: source }, turnId: 'ui-turn-7' })
-  const { ok, value } = await call('snapshot', { sessionId: source })
+  const { ok, value } = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(ok, true)
   assert.deepEqual(
     { used: value.autonomyBudget.used, limit: value.autonomyBudget.limit, blocked: value.autonomyBudget.blocked },
@@ -426,7 +426,7 @@ test('snapshot queries participant sessions via projections and never enumerates
     }
     return null
   }
-  const { ok, value } = await call('snapshot', { sessionId: source })
+  const { ok, value } = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(ok, true)
   assert.equal(listCalls, 0)
   assert.deepEqual(new Set(projectedIds), new Set([source, target]))
@@ -446,7 +446,7 @@ test('snapshot legacy list fallback enumerates at most once per request', async 
     signal?.throwIfAborted()
     return { items }
   }
-  const { ok, value } = await call('snapshot', { sessionId: source })
+  const { ok, value } = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(ok, true)
   assert.equal(listCalls, 1)
   assert.equal(value.sessions.some(row => row.id === 'session-unrelated'), true)
@@ -455,7 +455,7 @@ test('snapshot legacy list fallback enumerates at most once per request', async 
 test('snapshot retains the task timeline and only projects associated session summaries', async t => {
   const { call, createTask, root } = await setup(t)
   const task = await createTask({ review: { preset: 'dsh-stack' }, participants: [{ sessionId: source, role: 'requester' }] })
-  const { value } = await call('snapshot', { sessionId: source })
+  const { value } = await call('snapshot', { cursor: true, sessionId: source })
   const [projectedTask] = value.tasks
   const { relationshipKey, isPinned, isHistory, needsAttention, ...taskFields } = projectedTask
   const { requestFingerprint: _requestFingerprint, lastMutationRevision: _lastMutationRevision, ...publicTask } = task
@@ -479,7 +479,7 @@ test('snapshot retains the task timeline and only projects associated session su
   assert.equal(value.stats.total, 1)
   assert.equal(value.stats.relationships, 1)
   assert.doesNotMatch(JSON.stringify(value), /private|session-unrelated/)
-  assert.equal((await call('snapshot', { sessionId: 'session-unrelated' })).value.tasks[0].id, task.id)
+  assert.equal((await call('snapshot', { cursor: true, sessionId: 'session-unrelated' })).value.tasks[0].id, task.id)
 })
 
 test('snapshot projects canonical write access scopes without internal fingerprints', async t => {
@@ -487,7 +487,7 @@ test('snapshot projects canonical write access scopes without internal fingerpri
   const task = await createTask({
     requestId: 'write-scope', accessMode: 'write', writeScopes: ['src/z.js', 'src/a.js'],
   })
-  const { value } = await call('snapshot', { sessionId: source })
+  const { value } = await call('snapshot', { cursor: true, sessionId: source })
   const projected = value.tasks.find(row => row.id === task.id)
   assert.equal(projected.accessMode, 'write')
   assert.deepEqual(projected.writeScopes, ['src/a.js', 'src/z.js'])
@@ -499,7 +499,7 @@ test('snapshot exposes the terminal stopped timestamp', async t => {
   const task = await createTask()
   const stoppedAt = '2026-12-29T01:02:03.000Z'
   await service.store.update(task.id, { status: 'stopped', stoppedAt })
-  const { value } = await call('snapshot', { sessionId: source })
+  const { value } = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(value.tasks.find(row => row.id === task.id).stoppedAt, stoppedAt)
 })
 
@@ -525,7 +525,7 @@ test('snapshot projects history, attention, relationship and global statistics w
       ...(status === 'completed' ? { completedAt } : {}),
     })
   }
-  const { value } = await call('snapshot', { sessionId: 'session-unrelated' })
+  const { value } = await call('snapshot', { cursor: true, sessionId: 'session-unrelated' })
   const rows = new Map(value.tasks.map(row => [row.requestId, row]))
   assert.equal(rows.get('queued').needsAttention, false)
   assert.equal(rows.get('queued').isHistory, false)
@@ -559,7 +559,7 @@ test('snapshot projects history, attention, relationship and global statistics w
     secretStoreField: 'private-task-probe',
     events: [{ id: `event-${i}`, at: new Date(i).toISOString(), type: 'result', title: `row-${i}`, text: `result-${i}`, privateMetadata: 'private-task-probe' }],
   })))
-  const first = (await call('snapshot', { sessionId: 'session-editor' })).value
+  const first = (await call('snapshot', { cursor: true, sessionId: 'session-editor' })).value
   assert.equal(first.tasks.length, 100)
   assert.equal(first.tasks[0].id, 'row-0')
   assert.equal(first.nextOffset, 100)
@@ -574,7 +574,7 @@ test('snapshot projects history, attention, relationship and global statistics w
   const pages = [first]
   let page = first
   while (page.nextOffset !== null) {
-    page = (await call('snapshot', { sessionId: 'session-editor', offset: page.nextOffset })).value
+    page = (await call('snapshot', { cursor: true, sessionId: 'session-editor', offset: page.nextOffset })).value
     pages.push(page)
     ids.push(...page.tasks.map(row => row.id))
   }
@@ -586,7 +586,7 @@ test('snapshot projects history, attention, relationship and global statistics w
   assert.deepEqual(pages.at(-1).tasks[0].participants, [{ sessionId: 'session-editor', role: 'editor' }])
   assert.doesNotMatch(JSON.stringify(pages), /private-task-probe|secretStoreField/)
 
-  const unrelated = (await call('snapshot', { sessionId: 'session-unrelated' })).value
+  const unrelated = (await call('snapshot', { cursor: true, sessionId: 'session-unrelated' })).value
   assert.equal(unrelated.tasks.length, 100)
   assert.equal(unrelated.tasks[0].id, 'row-0')
   assert.equal(unrelated.nextOffset, 100)
@@ -599,7 +599,7 @@ test('snapshot offsets stay on append order when an earlier task updates and a t
     requesterId: `session-requester-${i}`, targetSessionId: `session-target-${i}`, task: `task-${i}`, status: 'completed',
   }))
   stubSnapshot(service, rows)
-  const first = (await call('snapshot', { sessionId: 'session-observer' })).value
+  const first = (await call('snapshot', { cursor: true, sessionId: 'session-observer' })).value
   assert.deepEqual(first.tasks.map(row => row.id), Array.from({ length: 100 }, (_, i) => `stable-${i}`))
   assert.equal(first.nextOffset, 100)
 
@@ -608,8 +608,8 @@ test('snapshot offsets stay on append order when an earlier task updates and a t
     id: 'stable-201', updatedAt: '2026-12-14T09:00:00.000Z', createdAt: '2026-12-14T09:00:00.000Z',
     requesterId: 'session-requester-new', targetSessionId: 'session-target-new', task: 'new task', status: 'queued',
   })
-  const second = (await call('snapshot', { sessionId: 'session-observer', offset: first.nextOffset })).value
-  const third = (await call('snapshot', { sessionId: 'session-observer', offset: second.nextOffset })).value
+  const second = (await call('snapshot', { cursor: true, sessionId: 'session-observer', offset: first.nextOffset })).value
+  const third = (await call('snapshot', { cursor: true, sessionId: 'session-observer', offset: second.nextOffset })).value
   const ids = [...first.tasks, ...second.tasks, ...third.tasks].map(row => row.id)
   assert.deepEqual(ids, Array.from({ length: 201 }, (_, i) => `stable-${i}`).concat('stable-201'))
   assert.equal(second.nextOffset, 200)
@@ -636,7 +636,7 @@ test('snapshot projects only public nested evidence and notification receipt met
       privateEventData: hidden,
     }, { type: 'thinking', title: hidden, text: hidden }],
   })
-  const value = (await call('snapshot', {})).value
+  const value = (await call('snapshot', { cursor: true,})).value
   const projected = value.tasks[0]
   assert.equal(projected.notificationMessageId, 'message-public')
   assert.equal(projected.notificationTarget, 'next-step')
@@ -653,7 +653,7 @@ test('snapshot projects only public nested evidence and notification receipt met
 test('snapshot rejects invalid pagination offsets', async t => {
   const { call } = await setup(t)
   for (const offset of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1']) {
-    assert.equal((await call('snapshot', { offset })).error.code, 'invalid-input')
+    assert.equal((await call('snapshot', { cursor: true, offset })).error.code, 'invalid-input')
   }
 })
 
@@ -667,11 +667,11 @@ test('snapshot paginates again when the 400000-character budget shortens a page'
       id: `large-${i}-${event}`, at: new Date(i).toISOString(), type: 'check', title: `check-${event}`, text: 'x'.repeat(8000),
     })),
   })))
-  const first = (await call('snapshot', {})).value
+  const first = (await call('snapshot', { cursor: true,})).value
   assert.ok(JSON.stringify(first).length <= 400000)
   assert.ok(first.nextOffset > 0 && first.nextOffset < 3)
   assert.equal(first.truncated, true)
-  const second = (await call('snapshot', { offset: first.nextOffset })).value
+  const second = (await call('snapshot', { cursor: true, offset: first.nextOffset })).value
   assert.equal(second.tasks[0].id, `large-${first.nextOffset}`)
   assert.equal(second.nextOffset, first.nextOffset + second.tasks.length)
 })
@@ -697,7 +697,7 @@ test('snapshot preserves task participant summaries ahead of near-budget events'
   const pages = []
   let offset = 0
   while (true) {
-    const page = (await call('snapshot', { offset })).value
+    const page = (await call('snapshot', { cursor: true, offset })).value
     pages.push(page)
     if (page.nextOffset === null) break
     assert.ok(page.nextOffset > offset)
@@ -729,7 +729,7 @@ test('snapshot clips a single oversized public task while advancing the root off
       id: `after-${i}`, requesterId: source, targetSessionId: target, status: 'queued', task: 'next', events: [],
     })),
   ])
-  const first = (await call('snapshot', {})).value
+  const first = (await call('snapshot', { cursor: true,})).value
   assert.ok(JSON.stringify(first).length <= 400000)
   assert.equal(first.tasks[0].id, 'oversized-task')
   assert.equal(first.tasks[0].requesterId, source)
@@ -740,7 +740,7 @@ test('snapshot clips a single oversized public task while advancing the root off
   assert.ok(first.nextOffset > 0 && first.nextOffset <= 100)
   assert.equal(first.nextOffset, first.tasks.length)
 
-  const second = (await call('snapshot', { offset: first.nextOffset })).value
+  const second = (await call('snapshot', { cursor: true, offset: first.nextOffset })).value
   assert.equal(second.tasks[0].id, `after-${first.nextOffset - 1}`)
   assert.equal(second.nextOffset, null)
 })
@@ -751,14 +751,14 @@ test('snapshot caps event count and text while retaining latest entries under a 
   const events = Array.from({ length: 60 }, (_, i) => ({ type: 'review', title: `row-${i}`, text: '短' }))
   await service.store.update(task.id, { status: 'completed', notificationStatus: 'consumed', completedAt: '2026-12-30T08:00:00.000Z' })
   await service.store.update(task.id, { events })
-  const small = (await call('snapshot', {})).value
+  const small = (await call('snapshot', { cursor: true,})).value
   assert.equal(small.truncated, true)
   assert.equal(small.tasks[0].task.length, 8000)
   assert.equal(small.tasks[0].events.length, 50)
   assert.equal(small.tasks[0].events[0].title, 'row-10')
   assert.equal((await service.store.list())[0].events.length, 60)
   await service.store.update(task.id, { events: events.map(row => ({ ...row, text: '"'.repeat(10000) })) })
-  const big = (await call('snapshot', {})).value
+  const big = (await call('snapshot', { cursor: true,})).value
   assert.equal(big.truncated, true)
   assert.ok(JSON.stringify(big).length <= 400000)
   assert.equal(big.tasks[0].events.at(-1).text.length, 8000)
@@ -1368,12 +1368,12 @@ test('RPC peer_chat_send uses payload.sessionId as actor, rejects forged actor f
   assert.equal(duplicate.ok, true)
   assert.equal(duplicate.value.duplicate, true)
   assert.equal(followups.length, 1)
-  const snapshot = await call('snapshot', { sessionId: peer })
+  const snapshot = await call('snapshot', { cursor: true, sessionId: peer })
   assert.equal(snapshot.ok, true)
   assert.ok(snapshot.value.chats)
   assert.equal(snapshot.value.chats.threads.length, 1)
   assert.equal(snapshot.value.chats.unreadTotal, 1)
-  const anonymous = await call('snapshot', {})
+  const anonymous = await call('snapshot', { cursor: true,})
   assert.equal(anonymous.ok, true)
   assert.equal(anonymous.value.chats, undefined)
 })
@@ -1412,14 +1412,14 @@ function baselineOf(value) {
   return { generation: value.generation, baseSeq: value.baseSeq, afterSeq: value.afterSeq, mutationRevision: value.mutationRevision }
 }
 async function incrementalCall(call, baseline, extra = {}) {
-  return call('snapshot', { afterSeq: baseline.afterSeq, generation: baseline.generation, baseSeq: baseline.baseSeq, mutationRevision: baseline.mutationRevision, ...extra })
+  return call('snapshot', { cursor: true, afterSeq: baseline.afterSeq, generation: baseline.generation, baseSeq: baseline.baseSeq, mutationRevision: baseline.mutationRevision, ...extra })
 }
 
 test('1.8.3 snapshot exposes generation/baseSeq/latestSeq/mutationRevision/resetCursor without changing default pagination or stats', async t => {
   const { call, createTask, service, reviewStateFile } = await setup(t)
   const first = await createTask({ requestId: 'cursor-a' })
   const second = await createTask({ requestId: 'cursor-b' })
-  const { value } = await call('snapshot', { sessionId: source })
+  const { value } = await call('snapshot', { cursor: true, sessionId: source })
   assert.deepEqual(Object.keys(value.generation).sort(), ['settings', 'store'])
   assert.ok(Number.isSafeInteger(value.generation.store) && value.generation.store >= 1)
   assert.ok(Number.isSafeInteger(value.generation.settings) && value.generation.settings >= 1)
@@ -1437,11 +1437,11 @@ test('1.8.3 snapshot exposes generation/baseSeq/latestSeq/mutationRevision/reset
   // settings 写盘只推进 generation.settings；store 结构变更只推进 generation.store。
   const settingsBefore = value.generation.settings
   await call('settings/update', { patch: { pollIntervalMs: 3000 } })
-  const afterSettings = (await call('snapshot', {})).value
+  const afterSettings = (await call('snapshot', { cursor: true,})).value
   assert.equal(afterSettings.generation.settings, settingsBefore + 1)
   assert.equal(afterSettings.generation.store, value.generation.store)
   await service.store.remove(second.id)
-  const afterRemove = (await call('snapshot', {})).value
+  const afterRemove = (await call('snapshot', { cursor: true,})).value
   assert.equal(afterRemove.generation.store, value.generation.store + 1)
   assert.equal(afterRemove.generation.settings, afterSettings.generation.settings)
   assert.equal(afterRemove.baseSeq, afterRemove.latestSeq)
@@ -1456,7 +1456,7 @@ test('1.8.3 incremental snapshot returns only changed tasks (including pure-fiel
   const { call, createTask, service, sessionController, items } = await setup(t)
   const first = await createTask({ requestId: 'inc-a' })
   const second = await createTask({ requestId: 'inc-b' })
-  const full = (await call('snapshot', { sessionId: source })).value
+  const full = (await call('snapshot', { cursor: true, sessionId: source })).value
   let baseline = baselineOf(full)
   assert.equal(full.resetCursor, true)
   assert.equal(full.tasks.length, 2)
@@ -1521,7 +1521,7 @@ test('1.8.3 incremental snapshot returns only changed tasks (including pure-fiel
 test('1.8.3 incremental falls back to resetCursor full when generation/baseSeq/afterSeq/projections/truncation do not match', async t => {
   const { call, createTask, service, sessionController } = await setup(t)
   const first = await createTask({ requestId: 'fallback-a' })
-  const full = (await call('snapshot', {})).value
+  const full = (await call('snapshot', { cursor: true,})).value
   const baseline = baselineOf(full)
   await service.store.update(first.id, { review: { preset: 'x' } })
 
@@ -1538,7 +1538,7 @@ test('1.8.3 incremental falls back to resetCursor full when generation/baseSeq/a
   const wrongBase = await incrementalCall(call, { ...baseline, baseSeq: baseline.baseSeq + 1 })
   assert.equal(wrongBase.value.resetCursor, true)
   // afterSeq 越界（小于 baseSeq 或大于 latestSeq）。
-  const latest = (await call('snapshot', {})).value.latestSeq
+  const latest = (await call('snapshot', { cursor: true,})).value.latestSeq
   const beforeBase = await incrementalCall(call, { ...baseline, afterSeq: -1 })
   assert.equal(beforeBase.error.code, 'invalid-input')
   const tooFar = await incrementalCall(call, { ...baseline, afterSeq: latest + 1 })
@@ -1574,7 +1574,7 @@ test('1.8.3 incremental falls back to full when more than 100 tasks changed or t
     events: [], lastMutationRevision: 5, lastEventSeq: 0, updatedAt: new Date(1000 + i).toISOString(),
   }))
   stubSnapshot(service, rows)
-  const full = (await call('snapshot', {})).value
+  const full = (await call('snapshot', { cursor: true,})).value
   const baseline = baselineOf(full)
   const overflow = (await incrementalCall(call, baseline)).value
   assert.equal(overflow.resetCursor, true)
@@ -1584,7 +1584,7 @@ test('1.8.3 incremental falls back to full when more than 100 tasks changed or t
   // 预算截断：1 个变更任务但公开事件超预算 → 全量回退。
   const huge = [{ ...rows[0], lastMutationRevision: 99, events: Array.from({ length: 60 }, (_, i) => ({ id: `huge-${i}`, at: '2026-12-30T00:00:00.000Z', type: 'check', title: `huge-${i}`, text: 'x'.repeat(8000) })) }]
   stubSnapshot(service, huge)
-  const hugeFull = (await call('snapshot', {})).value
+  const hugeFull = (await call('snapshot', { cursor: true,})).value
   const hugeBaseline = { generation: hugeFull.generation, baseSeq: hugeFull.baseSeq, afterSeq: hugeFull.afterSeq, mutationRevision: 0 }
   const fallback = (await incrementalCall(call, hugeBaseline)).value
   assert.equal(fallback.resetCursor, true)
@@ -1618,7 +1618,7 @@ test('1.8.3 task/events/replay is read-only, whitelisted, paginated and strips p
   assert.deepEqual(page.events.map(event => event.id), ['e1', 'e4'])
   assert.equal(page.events[0].privateToken, undefined)
   assert.deepEqual(page.events[1].checks, [{ command: 'npm test', status: 'passed', output: 'ok', exitCode: 0 }])
-  assert.deepEqual(page.generation, { store: before.snapshotGeneration, settings: (await call('snapshot', {})).value.generation.settings })
+  assert.deepEqual(page.generation, { store: before.snapshotGeneration, settings: (await call('snapshot', { cursor: true,})).value.generation.settings })
   assert.doesNotMatch(JSON.stringify(page), new RegExp(hidden))
   assert.doesNotMatch(JSON.stringify(page), /thinking|reasoning/)
 
@@ -1665,7 +1665,7 @@ test('1.8.3 event slimming applies only to completed tasks with more than 50 eve
   activeEvents.push({ id: 'a-thinking', at: '2026-12-30T00:00:59.500Z', type: 'reasoning', title: 'hidden', text: 'hidden' })
   await service.store.update(active.id, { events: activeEvents })
 
-  const { value } = await call('snapshot', {})
+  const { value } = await call('snapshot', { cursor: true,})
   const slim = value.tasks.find(row => row.id === done.id)
   const open = value.tasks.find(row => row.id === active.id)
   assert.equal(value.truncated, false, 'slimming completed events is not a truncation')
@@ -1706,26 +1706,26 @@ test('1.8.3 stats cache follows generation/mutationRevision/settings and the ser
   const completedAt = new Date().toISOString()
   const done = await createTask({ requestId: 'stats-done' })
   await service.store.update(done.id, { status: 'completed', notificationStatus: 'consumed', completedAt })
-  const first = (await call('snapshot', {})).value
+  const first = (await call('snapshot', { cursor: true,})).value
   assert.equal(first.stats.completedToday, 1)
   assert.equal(first.stats.history, 1)
 
   // 同一天、无变化：命中缓存，数值一致。
-  const second = (await call('snapshot', {})).value
+  const second = (await call('snapshot', { cursor: true,})).value
   assert.deepEqual(second.stats, first.stats)
   assert.equal(second.mutationRevision, first.mutationRevision)
 
   // 普通提交（mutationRevision 变化）让缓存失效：新增任务立刻计入 stats。
   const pending = await createTask({ requestId: 'stats-pending' })
   await service.store.update(pending.id, { notificationStatus: 'pending' })
-  const third = (await call('snapshot', {})).value
+  const third = (await call('snapshot', { cursor: true,})).value
   assert.ok(third.mutationRevision > first.mutationRevision)
   assert.equal(third.stats.total, 2)
   assert.equal(third.stats.needsAttention, 1)
 
   // settings 指纹变化让缓存失效：关掉“完成后移入历史”后 completed 不再计入 history。
   await call('settings/update', { patch: { moveCompletedToHistory: false } })
-  const fourth = (await call('snapshot', {})).value
+  const fourth = (await call('snapshot', { cursor: true,})).value
   assert.equal(fourth.stats.history, 0)
   assert.equal(fourth.stats.current, 2)
   await call('settings/update', { patch: { moveCompletedToHistory: true } })
@@ -1739,14 +1739,14 @@ test('1.8.3 stats cache follows generation/mutationRevision/settings and the ser
   }
   globalThis.Date = NextDay
   try {
-    const nextDay = (await call('snapshot', {})).value
+    const nextDay = (await call('snapshot', { cursor: true,})).value
     assert.equal(nextDay.stats.completedToday, 0)
     assert.equal(nextDay.stats.total, 2)
     assert.equal(nextDay.stats.history, 1)
   } finally {
     globalThis.Date = RealDate
   }
-  const back = (await call('snapshot', {})).value
+  const back = (await call('snapshot', { cursor: true,})).value
   assert.equal(back.stats.completedToday, 1, 'same-day cache key is stable again')
 })
 
@@ -1768,12 +1768,12 @@ test('1.8.3 area=active (active-first) and area=history are opt-in with independ
   const stopped = await createTask({ requestId: 'area-stopped' })
   await service.store.update(stopped.id, { status: 'stopped', notificationStatus: 'none' })
 
-  const all = (await call('snapshot', {})).value
+  const all = (await call('snapshot', { cursor: true,})).value
   assert.equal(all.tasks.length, 28)
   assert.equal(all.area, undefined)
   assert.equal(all.resetCursor, true)
 
-  const active = (await call('snapshot', { area: 'active' })).value
+  const active = (await call('snapshot', { cursor: true, area: 'active' })).value
   assert.equal(active.area, 'active')
   assert.equal(active.resetCursor, true)
   assert.equal(active.nextOffset, null)
@@ -1787,7 +1787,7 @@ test('1.8.3 area=active (active-first) and area=history are opt-in with independ
   assert.deepEqual(activeIds.slice(0, 3), [queued.id, dispatched.id, attention.id], 'active/attention tasks come first')
   assert.equal(activeIds.includes(history[0]), false, 'older history tasks stay out of the active-first window')
 
-  const past = (await call('snapshot', { area: 'history' })).value
+  const past = (await call('snapshot', { cursor: true, area: 'history' })).value
   assert.equal(past.area, 'history')
   assert.deepEqual(past.stats, all.stats)
   const pastIds = past.tasks.map(row => row.id)
@@ -1796,13 +1796,13 @@ test('1.8.3 area=active (active-first) and area=history are opt-in with independ
   assert.equal(pastIds.includes(attention.id), false, 'pending notification is not history')
   assert.ok(pastIds.includes(stopped.id))
   // 独立游标：offset 在该分区自己的过滤列表上推进。
-  const page = (await call('snapshot', { area: 'history', offset: 20 })).value
+  const page = (await call('snapshot', { cursor: true, area: 'history', offset: 20 })).value
   assert.deepEqual(page.tasks.map(row => row.id), pastIds.slice(20))
   assert.equal(page.nextOffset, null)
   assert.equal(page.area, 'history')
 
   for (const area of ['bogus', 1, null]) {
-    const bad = await call('snapshot', { area })
+    const bad = await call('snapshot', { cursor: true, area })
     assert.equal(bad.ok, false)
     assert.equal(bad.error.code, 'invalid-input')
   }
@@ -1818,7 +1818,7 @@ test('1.8.3 area=active (active-first) and area=history are opt-in with independ
 
 test('1.8.3 snapshot validates incremental opt-in fields strictly', async t => {
   const { call } = await setup(t)
-  const full = (await call('snapshot', {})).value
+  const full = (await call('snapshot', { cursor: true,})).value
   const baseline = baselineOf(full)
   for (const payload of [
     { afterSeq: 0 },
@@ -1832,9 +1832,21 @@ test('1.8.3 snapshot validates incremental opt-in fields strictly', async t => {
     { ...baseline, generation: { store: -1, settings: 0 } },
     { ...baseline, unknown: true },
   ]) {
-    const result = await call('snapshot', payload)
+    const result = await call('snapshot', { cursor: true, ...payload })
     assert.equal(result.ok, false, JSON.stringify(payload))
     assert.equal(result.error.code, 'invalid-input', JSON.stringify(payload))
+  }
+  // 1.12.0：不带 cursor:true 时忽略增量字段，返回无游标字段的普通全量页（不报错）；cursor 必须是布尔。
+  const legacy = await call('snapshot', { ...baseline, afterSeq: -1 })
+  assert.equal(legacy.ok, true)
+  assert.equal(Object.hasOwn(legacy.value, 'generation'), false)
+  assert.equal(Object.hasOwn(legacy.value, 'resetCursor'), false)
+  assert.equal(Object.hasOwn(legacy.value, 'afterSeq'), false)
+  assert.ok(Array.isArray(legacy.value.tasks))
+  for (const bad of ['true', 1, null, {}]) {
+    const result = await call('snapshot', { cursor: bad })
+    assert.equal(result.ok, false, JSON.stringify(bad))
+    assert.equal(result.error.code, 'invalid-input')
   }
 })
 
@@ -1849,7 +1861,7 @@ test('1.8.4 task/action acknowledge archives failed tasks requester-only with va
   const eventsBefore = await service.replayTaskEvents({ limit: 500 })
   const storedBefore = JSON.parse(await readFile(stateFile, 'utf8'))
 
-  const beforeSnapshot = await call('snapshot', { sessionId: source })
+  const beforeSnapshot = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(beforeSnapshot.ok, true)
   assert.equal(beforeSnapshot.value.stats.needsAttention, 1)
   assert.equal(beforeSnapshot.value.stats.history, 0)
@@ -1904,7 +1916,7 @@ test('1.8.4 task/action acknowledge archives failed tasks requester-only with va
   assert.equal(repeated.value.acknowledgedAt, acked.value.acknowledgedAt)
   assert.equal((await service.store.list()).find(row => row.id === failed.id).updatedAt, after.updatedAt)
 
-  const snapshot = await call('snapshot', { sessionId: source })
+  const snapshot = await call('snapshot', { cursor: true, sessionId: source })
   assert.equal(snapshot.ok, true)
   const projected = snapshot.value.tasks.find(row => row.id === failed.id)
   assert.equal(projected.acknowledgedAt, acked.value.acknowledgedAt)
@@ -1984,7 +1996,7 @@ test('1.11.0 incremental snapshot falls back to full after soft delete, restore 
   const old = '2026-10-01T00:00:00.000Z'
   const created = (await service.store.create({ requesterId: source, targetSessionId: target, repoPath: process.cwd(), task: 'incremental soft delete', acceptance: 'ok', requestId: 'inc-sd-1' })).task
   await service.store.update(created.id, { status: 'completed', notificationStatus: 'consumed', updatedAt: old, createdAt: old })
-  const full = (await call('snapshot', { sessionId: source })).value
+  const full = (await call('snapshot', { cursor: true, sessionId: source })).value
   assert.deepEqual(full.tasks.map(row => row.id), [created.id])
   const baseline = baselineOf(full)
   const previewResp = await call('task/archive-cleanup', { dryRun: true, scope: { kind: 'all' } })

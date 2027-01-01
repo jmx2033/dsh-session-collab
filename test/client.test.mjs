@@ -67,9 +67,9 @@ test('Connection RPC uses the shared API channel with slash-separated feature en
   await api.taskAction({ taskId: task.id, sourceSessionId: task.requesterId, action: 'cancel' })
   await api.styles()
   assert.deepEqual(plain(calls), [
-    ['/api', 'session-collab/snapshot', {}],
-    ['/api', 'session-collab/snapshot', { sessionId: 'session-author' }],
-    ['/api', 'session-collab/snapshot', { sessionId: 'session-author', offset: 100 }],
+    ['/api', 'session-collab/snapshot', { cursor: true }],
+    ['/api', 'session-collab/snapshot', { sessionId: 'session-author', cursor: true }],
+    ['/api', 'session-collab/snapshot', { sessionId: 'session-author', offset: 100, cursor: true }],
     ['/api', 'session-collab/session/catalog', null],
     ['/api', 'session-collab/settings/get', null],
     ['/api', 'session-collab/settings/update', { patch: { reviewModel: 'review-model' } }],
@@ -1767,13 +1767,30 @@ test('1.8.3 slimmed completed tasks keep completion-day evidence and report sear
   assert.equal(ui.filterTasks([legacy], sessions, 'session-author', { current: false, query: 'check-49', filter: 'all' }).length, 1)
 })
 
-test('1.8.3 createApi snapshot keeps default payloads and appends opt-in incremental fields only when asked', async () => {
+test('1.12.0 createApi snapshot opts into cursor metadata and falls back to legacy shape when the server rejects cursor', async () => {
   const calls = []
   const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: { tasks: [] } } })
   await api.snapshot('session-author')
   await api.snapshot('session-author', undefined, { afterSeq: 3, generation: { store: 2, settings: 1 }, baseSeq: 0, mutationRevision: 4 })
-  assert.deepEqual(plain(calls[0][2]), { sessionId: 'session-author' })
-  assert.deepEqual(plain(calls[1][2]), { sessionId: 'session-author', afterSeq: 3, generation: { store: 2, settings: 1 }, baseSeq: 0, mutationRevision: 4 })
+  assert.deepEqual(plain(calls[0][2]), { sessionId: 'session-author', cursor: true })
+  assert.deepEqual(plain(calls[1][2]), { sessionId: 'session-author', afterSeq: 3, generation: { store: 2, settings: 1 }, baseSeq: 0, mutationRevision: 4, cursor: true })
+
+  // 旧服务端严格拒绝未知字段 cursor → 自动改发旧形状并记住 legacy，后续不再带 cursor。
+  const legacyCalls = []
+  const legacy = ui.createApi(async (...args) => {
+    legacyCalls.push(args)
+    if (args[2]?.cursor !== undefined) return { ok: false, error: { code: 'invalid-input', message: '请求字段不符合要求。' } }
+    return { ok: true, value: { tasks: [], sessions: [] } }
+  })
+  assert.deepEqual(plain(await legacy.snapshot('session-author')), { tasks: [], sessions: [] })
+  assert.deepEqual(legacyCalls.map(call => plain(call[2])), [{ sessionId: 'session-author', cursor: true }, { sessionId: 'session-author' }])
+  await legacy.snapshot('session-author')
+  assert.deepEqual(plain(legacyCalls[2][2]), { sessionId: 'session-author' })
+  assert.equal(legacyCalls.length, 3)
+
+  // 非 cursor 的 invalid-input 也回退一次；回退仍失败则把错误抛出，不吞掉。
+  const failing = ui.createApi(async () => ({ ok: false, error: { code: 'invalid-input', message: 'sessionId 格式不正确。' } }))
+  await assert.rejects(() => failing.snapshot('session-author'), /sessionId 格式不正确/)
 })
 
 test('1.8.3 createApi exposes task/events/replay with receipt validation', async () => {

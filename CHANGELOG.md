@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.12.0] - 2026-12-31
+
+- **事件日志独立 append-only 文件（架构收敛第 4 期）**：新增 `task-events.jsonl`（与 tasks.json 同目录，`TaskStore` 选项 `eventsFile` 可覆盖）；每行 `{seq,taskId,type,at,data}`，seq 从 1 严格连续。tasks.json 不再持久化 `taskEvents` 数组（`#write` 剥离），只保留 `eventSequence` 作为提交点；内存 `#state.taskEvents` 保持完整，`appendTaskEvent` 与 mutator/reader 不改。`replayTaskEvents`/`snapshotRead`/`latestTaskEvent` 读取语义、字段、seq、`deletedTaskIds`、游标零改；sessionApi 仍 v2（经纬零改）。
+- **提交/回滚协议**：`#commit` 先 append 新事件到事件文件（追加前核对文件字节数 = 已提交长度，残留尾巴先安全裁剪）→ 再原子写 tasks.json（提交点）→ 成功后更新 `#state`、`lastEventSeqByTask`、`eventsBytes` 并发布投影；tasks.json 写失败 → 截断事件文件回上一字节长度并抛错，内存与 lastEventSeq 不推进；截断失败或追加前裁剪失败 → 事件日志标记 faulted，后续写提交一律拒绝（`session-collab task event log is faulted; restart required`）直到重启，新实例 init 修剪后恢复。
+- **事件文件解析/init 顺序**：从文件头取最长合法连续前缀 `1..k`（事件结构校验、完整行可解析）；`k ≥ E`（E=tasks.eventSequence）时第 E 条之后一切字节/行（撕裂半行、多余行、跳号）视为未提交尾巴原子重写裁剪；`k < E`、committed 内损坏/缺口/重复、`E>0` 而文件缺失/为空 → fail-closed；tasks.json 不存在（E=0）而事件文件非空 → 裁为空。init 全部校验先在内存完成（内嵌旧 taskEvents 校验/规范化、事件文件解析、recovery、validateTrash/合并/validateState/sequence/requestId），任一失败不写任何文件（不创建事件文件、不改 tasks.json/trash.json）；全部通过后才按序「原子写事件文件 → 原子写剥离 taskEvents 的 tasks.json → 清 trash → 置 state/loaded/发布」。旧内嵌 `taskEvents` 一次性迁移（eventSequence 缺失/大于 lastSeq 时以 lastSeq 为提交点规范化），再次 init 幂等。
+- **轮询简化与 cursor opt-in**：事件加载/追加时维护 `lastEventSeqByTask`，`snapshotRead` 直接查表（O(tasks)）不再每轮扫描全量事件。`snapshot` 新增可选布尔 payload 字段 `cursor`（加入 `fields()` 白名单，只接受 boolean，非布尔 → invalid-input）：只有 `cursor:true` 才启用增量并返回六游标字段（`generation/baseSeq/latestSeq/mutationRevision/resetCursor/afterSeq`）；`stats` 保持默认返回；`area` 仍 opt-in；事件精简保持现状。旧客户端带增量字段但不带 `cursor:true` → 忽略增量字段、返回无游标字段的普通全量页（不报错）；客户端 `createApi.snapshot` 始终带 `cursor:true`，旧 v1.11 严格 `fields()` 返回 invalid-input 时自动回退不带 cursor 的旧形状并记住 legacy，后续纯全量分页。
+- **测试/基准**：store 新增事件文件基础/重开、撕裂半行与多余/跳号尾巴裁剪、committed 损坏与文件缺失 fail-closed、tasks 写失败截断回滚与 lastEventSeq 不推进、faulted 拒绝写直到重启、旧内嵌迁移失败不写任何文件（B-1）与规范化；rpc 测试 snapshot 调用传 `cursor:true` 并新增无 cursor 软降级全量页与 cursor 类型校验；client 新增 cursor 默认携带与旧服务端回退 legacy 用例；`test/snapshot-benchmark.mjs` 传 `cursor:true` 并适配事件文件夹具。
+- 边界：不改 Peer Chat、`settings.modules`、写守卫策略、软删除语义、`task/public-events` 数组下标游标；`sessionApi` 仍 v2；不做事件压缩/归档。
+- 验证（实测）：带宿主 env `npm test` **639/639**（0 fail / 0 skip）；隔离 UI 验收 **254/254**（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 全部门槛 PASS（11/11，`resetCursor=0`、`list=0`、`TASK_EVENT_GAP=0`、CPU 降 99.3%）。真实宿主 smoke 仍待人工执行。
+
 ## [1.11.0] - 2026-12-31
 
 - **软删除替代 trash 快照（架构收敛第 3 期）**：任务行新增可选三字段同进同退 `deletedAt`（ISO）/ `deletedBy`（`archive-cleanup`/`stale-cleanup`/`manual`）/ `deletedBatchId`（同批 deletedAt 必须相同）；不新增 status（`TASK_STATES`/`isActiveGrantTask` 不变）；`validateState` 校验三字段。`buildActiveIndex` 跳过墓碑（不授予授权、不使 target invalid）。
