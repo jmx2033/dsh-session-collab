@@ -1449,3 +1449,22 @@ test('sessionRuntime backfill persistence failure degrades to memory and still d
   assert.ok(f.warnings.some(message => message.includes('sessionRuntime could not be persisted')))
   assert.equal(f.ctx.get('permissionPresets').current(f.sessionMap.get(targetId).session), 'danger-full-access')
 })
+
+test('1.9.0 disabled roleManager rejects new custom spawn but preserves idempotent replay', async t => {
+  const f = await fixture()
+  t.after(f.dispose)
+  await saveCustomRole(f.config, { id: 'custom.architect', label: '架构', defaultAccessMode: 'read', enabled: true })
+  const disabled = f.createService()
+  disabled.service = f.service
+  f.service.effectiveModules = { peerChat: true, archiveCleanup: true, roleManager: false }
+  await assert.rejects(disabled.spawn({ collabRoleId: 'custom.architect', task: '架构方案', acceptance: '给出方案', repoPath: f.repository, requestId: 'new-custom' }, f.exec), error => error?.rpcCode === 'ROLE_MANAGER_DISABLED')
+  f.service.effectiveModules = { peerChat: true, archiveCleanup: true, roleManager: true }
+  const enabled = f.createService()
+  const args = { collabRoleId: 'custom.architect', task: '架构方案', acceptance: '给出方案', repoPath: f.repository, requestId: 'spawn-custom-disabled-1' }
+  const first = await enabled.spawn(args, f.exec)
+  assert.equal(first.status, 'queued')
+  f.service.effectiveModules = { peerChat: true, archiveCleanup: true, roleManager: false }
+  const replay = await disabled.spawn(args, f.exec)
+  assert.equal(replay.duplicateRequest, true)
+  assert.equal(replay.taskId, first.taskId)
+})

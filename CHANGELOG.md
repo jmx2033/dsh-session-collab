@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.9.0] - 2026-12-31
+
+- **状态单一事实源（task-states.js）**：新增唯一状态集合 `TASK_STATES`（8 个持久状态）、`ACTIVE_TASK_STATES`（保留 delivery-unknown）、`NOTICE_TERMINAL_STATES`、`CLEANUP_TERMINAL_STATUSES`、`SNAPSHOT_ACTIVE_STATUSES`（7 成员展示判据）与 `isActiveGrantTask` 谓词；`store.js` 保留 re-export 兼容；`collaboration.js`、`write-safety.js`、`rpc.js`、`archive-cleanup.js` 统一引用，删除重复集合与 stopped 特判；未知状态仍 fail-closed。
+- **设置分层校验**：`settings.js` 导出 `WRITABLE_SETTING_KEYS` 与 `normalizeModules`；`rpc.js` 复用可写白名单（legacy 只读键、`pinnedCollaborations`、`maxConcurrent`、`schedulingPolicy` 边界保持）；`settings.modules = { peerChat, archiveCleanup, roleManager }` 默认全开，严格三布尔，partial patch 只改传入模块，schemaVersion 仍为 2。
+- **可禁用模块（重载生效）**：`effectiveModules` 在 `snapshot`（全量与增量）与 `session/catalog` 返回，客户端据此隐藏 Peer Chat tab/视图、清理入口/面板与 RoleManager；关闭 peerChat 跳过 ChatStore 构造/init/锁目录与 3 工具，相关 RPC 在 dispatch 返回 `module-disabled`；关闭 archiveCleanup 跳过 N1 对账与 trash GC、不注册清理工具入口，清理/恢复/旧异常 RPC 在 dispatch 返回 `module-disabled`；关闭 roleManager 隐藏角色管理与内置角色默认编辑，角色 RPC 在 dispatch 返回 `module-disabled`，新建 custom spawn 返回 `ROLE_MANAGER_DISABLED`，既有幂等重放与已派发任务不受影响。开关在 `settings/update` 保存后需重载生效，启动时以持久化 reviews.json 的 settings.modules 计算。
+- **replay 去歧义**：新增 RPC `task/public-events` 与旧名 `task/events/replay` 同实现，旧名保留一版；`describeSessionApi` 仅补 `distinctFromPublicEventsRpc` 说明，不改 `version/字段/事件类型/游标/seq`；sessionApi v1 与全局 seq 零改。
+- **Peer Chat 边界放宽与唤醒**：移除 `CHAT_WORKSPACE_MISMATCH`（cwd 字符串精确相等）与 `CHAT_TARGET_NOT_LIVE` 退休；同 DSH 实例的主会话可跨 cwd 互通，目标离线时复用 `runtime.acquireAgent`（`sessionController.resolveAgent` → `agents.resume`）唤醒后再投递，不建任务账本、不授予写权限、不继承 cwd 作为执行目录；归档/roleSession/subagent 仍拒绝。唤醒在落盘前 preflight，失败固定返回新码 `CHAT_TARGET_WAKE_FAILED` 且零落盘、同 requestId 可重试；await 后复检归档/角色防 TOCTOU，chat 内 per-target 单飞避免 chat 自并发重复唤醒（与协作派发同时唤醒同一目标时依赖宿主 `resolveAgent` 原子性，属已记录残余条件）。唤醒成功但 `followup` 抛错时返回 `CHAT_DELIVERY_FAILED`、消息保留 `failed` 且不自动重发；同 requestId 重试返回原失败消息，人工重发需用新 requestId（followup 可能在入队后抛错，可能重复投递）。
+- 已知折中：客户端 `client.js` 仍保留与服务端对齐的本地 `DEFAULTS`/`WRITABLE_SETTING_KEYS`（模块工厂不能直接 import 服务端 `settings.js`；服务端 `settings.js`/`rpc.js` 为 strict 权威，`settingsPatch` 按白名单过滤只发可写字段并包含 `modules`）；彻底共享 settings 常量后置为单独改动。
+- 验证（实测）：带宿主 env `npm test` **617/617**（0 fail / 0 skip）；隔离 UI 验收 **254/254**（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 全部门槛 PASS（`TASK_EVENT_GAP=0`、`resetCursor=0`、`list=0`、CPU 降 99.2%）。真实宿主 smoke 仍待人工执行。
+
 ## [1.8.4] - 2026-12-31
 
 - **状态与写守卫收敛**：`write-safety.js` 与 `collaboration.js` 的 `TASK_STATUSES` 补 `stopped`，`classifyTask(stopped)` 归历史、不计异常，停止任务不再让目标会话被写守卫判 `unknown` 锁死；写守卫移除 `previouslyKnown && matching.length===0 → unknown`（任务清理后放行），保留 `knownTargets` 仅在成功读取时刷新，任务列表读取失败时对已知目标仍 fail-closed；`acknowledged` 的 `delivery-unknown` 不再占用 active 授权；`runtime.delegate` 与 `review.create/spawn` 入口拒绝协作者递归派发（`COLLAB_RECURSIVE_FORBIDDEN`）。

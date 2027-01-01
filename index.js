@@ -11,7 +11,7 @@ import { createRoleSessionService } from './role-sessions.js'
 import { createChatService } from './chat.js'
 import { ChatStore, resolveChatFile } from './chat-store.js'
 import { SESSION_API_VERSION, TASK_EVENT_API_VERSION, TASK_EVENT_TYPES, TASK_READ_API_VERSION, describeSessionApi, publicTaskSnapshot } from './session-api.js'
-import { COLLAB_PROACTIVITY_LEVELS, listCreatedReviewSessionIds, resolveReviewStateFile } from './settings.js'
+import { COLLAB_PROACTIVITY_LEVELS, listCreatedReviewSessionIds, normalizeModules, resolveReviewStateFile } from './settings.js'
 import { PLUGIN_VERSION } from './version.js'
 
 function currentPluginVersion() {
@@ -66,7 +66,15 @@ function register(ctx, service, definition) {
 }
 
 export function apply(ctx, config = {}) {
-  const service = createCollaborationService(ctx, config)
+  let effectiveModules
+  try {
+    const persisted = JSON.parse(readFileSync(resolveReviewStateFile(config), 'utf8'))
+    effectiveModules = Object.freeze(normalizeModules(persisted?.settings?.modules))
+  } catch {
+    effectiveModules = Object.freeze(normalizeModules(config?.reviewSettings?.modules))
+  }
+  const service = createCollaborationService(ctx, { ...config, reviewSettings: { ...(config?.reviewSettings || {}), modules: effectiveModules } })
+  service.effectiveModules = effectiveModules
   let collabProactivity = normalizeProactivity(config?.reviewSettings?.collabProactivity)
   let maxAutoCollabPerTask = normalizeAutoCollabLimit(config?.reviewSettings?.maxAutoCollabPerTask)
   let workspacePolicies = config?.reviewSettings?.workspacePolicies || {}
@@ -168,10 +176,13 @@ export function apply(ctx, config = {}) {
   } catch {
     chatServiceAvailable = false
   }
-  const chatStore = new ChatStore({ filePath: resolveChatFile({ stateFile: service.store.filePath }) })
-  const chats = createChatService({ ctx, store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions })
-  service.chats = chats
-  service.chatStore = chatStore
+  let chats
+  if (effectiveModules.peerChat) {
+    const chatStore = new ChatStore({ filePath: resolveChatFile({ stateFile: service.store.filePath }) })
+    chats = createChatService({ ctx, store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions, acquireAgent: service.acquireAgent })
+    service.chats = chats
+    service.chatStore = chatStore
+  }
   service.sessionApi = {
     version: SESSION_API_VERSION,
     describe: () => describeSessionApi(),
@@ -184,7 +195,7 @@ export function apply(ctx, config = {}) {
   service.setReviewRouteRefresher?.(review => reviews.refreshReviewRoutes(review))
   service.ready = (async () => {
     await service.initialize()
-    if (chatServiceAvailable) await chatStore.init().catch(error => ctx.logger?.warn?.('session-collab chat store init failed: ' + (error?.message || error)))
+    if (chatServiceAvailable && effectiveModules.peerChat) await service.chatStore.init().catch(error => ctx.logger?.warn?.('session-collab chat store init failed: ' + (error?.message || error)))
     if (disposed) return undefined
     const disposeWriteSafety = await installWriteSafetyGuard(ctx, { listTasks: () => service.listTasks() })
     if (disposed) {
@@ -409,7 +420,7 @@ export function apply(ctx, config = {}) {
   })
   register(ctx, service, {
     name: 'collab_spawn',
-    description: '按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes），或已启用的 custom.<slug> 自定义角色。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法 writeScopes。自动派发预算按来源会话+当前 turn/root request 强制执行；主人明确触发仅以宿主 exec.explicit=true 标记豁免，模型不得用 userRequested 自报绕过。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认（内置角色可在 roleModelRoutes 按角色分别配置 provider/model/effort/候选，自定义角色用自己的 modelRoute）> 同砚默认审查供应商/模型（若已配置）> 宿主默认；只在同角色候选内回退，全部不可用则报错。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。',
+    description: `按协作角色创建新的独立协作会话。collabRoleId 可为内置 review（审查，默认 read）、develop（开发，默认 write，需显式 repoPath+writeScopes）、research（调研，默认 read）、verify（验证，默认 read，运行实际检查并报告证据）、docs（文档，默认 write，需显式 repoPath+writeScopes）${effectiveModules.roleManager ? '，或已启用的 custom.<slug> 自定义角色' : '（角色管理模块已禁用，仅内置角色）'}。角色只提供默认值与政策；任务显式 accessMode/writeScopes 决定最终权限，write 必须给绝对 repoPath 和非空合法 writeScopes。自动派发预算按来源会话+当前 turn/root request 强制执行；主人明确触发仅以宿主 exec.explicit=true 标记豁免，模型不得用 userRequested 自报绕过。可选 modelRoute 仅作用于本次 spawn 会话：显式 > 角色默认（内置角色可在 roleModelRoutes 按角色分别配置 provider/model/effort/候选，自定义角色用自己的 modelRoute）> 同砚默认审查供应商/模型（若已配置）> 宿主默认；只在同角色候选内回退，全部不可用则报错。新会话标题使用“同砚·<角色>：”。这是新入口，旧 collab_review 仍兼容；collab_delegate 仍用于已有会话。`,
     parameters: {
       type: 'object',
       properties: {
@@ -450,10 +461,10 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) { await service.ready; return reviews.create(args, exec) },
   })
-  if (chatServiceAvailable) {
+  if (chatServiceAvailable && effectiveModules.peerChat) {
   register(ctx, service, {
     name: 'peer_chat_send',
-    description: '发送一条同砚对等对话消息（非协作任务消息，不改变任务状态、不需要 collab_finish）。to 为目标主会话 ID，必须在线且与当前会话同工作区；roleSessions 创建的 role session 不可作为 from 或 to；支持 threadId/replyTo/requestId/newThread。',
+    description: '发送一条同砚对等对话消息（非协作任务消息，不改变任务状态、不需要 collab_finish）。to 为目标主会话 ID，同 DSH 实例的主会话可跨 cwd 互通，目标离线时通过宿主唤醒后投递；cwd 不继承为目标执行目录，peer chat 不是任务授权、不用于跨目录委托修改；归档/role session/subagent 拒绝。唤醒成功但投递失败时不自动重发，同 requestId 返回原失败消息，人工重发需用新 requestId（可能重复投递）；支持 threadId/replyTo/requestId/newThread。',
     parameters: {
       type: 'object',
       properties: {

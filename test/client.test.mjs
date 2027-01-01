@@ -841,7 +841,7 @@ test('settings page groups legacy sections into four accessible groups with summ
   const sections = []
   const collectSections = node => { if (!node || typeof node !== 'object') return; if (node.type === 'section' && String(node.props?.className || '').includes('ty-settings-section')) sections.push(node); for (const child of node.props?.children || []) collectSections(child) }
   collectSections(view)
-  assert.deepEqual(sections.map(s => text(find(s, node => node.type === 'h3'))), ['协作热情度', '按工作区覆盖策略', '审查会话', '自动重跑兜底路由池', '只读参考根（外部参考资料）', '审查工作区', '运行与刷新', '默认展示', '会话归档与历史'])
+  assert.deepEqual(sections.map(s => text(find(s, node => node.type === 'h3'))), ['协作热情度', '按工作区覆盖策略', '审查会话', '自动重跑兜底路由池', '只读参考根（外部参考资料）', '审查工作区', '运行与刷新', '默认展示', '会话归档与历史', '可禁用模块（重载后生效）'])
   const names = new Set()
   const collectNames = node => { if (!node || typeof node !== 'object') return; if (node.props?.name) names.add(node.props.name); for (const child of node.props?.children || []) collectNames(child) }
   collectNames(view)
@@ -1781,7 +1781,7 @@ test('1.8.3 createApi exposes task/events/replay with receipt validation', async
   const receipt = { version: 1, events: [{ id: 'e1', type: 'review', text: '公开' }], after: 0, taskId: 'task-one', nextCursor: 1, latestSeq: 1, hasMore: false, generation: { store: 1, settings: 0 } }
   const api = ui.createApi(async (...args) => { calls.push(args); return { ok: true, value: receipt } })
   assert.deepEqual(plain(await api.replayTaskEvents({ taskId: 'task-one', after: 0, limit: 50 })), receipt)
-  assert.deepEqual(plain(calls[0]), ['/api', 'session-collab/task/events/replay', { taskId: 'task-one', after: 0, limit: 50 }])
+  assert.deepEqual(plain(calls[0]), ['/api', 'session-collab/task/public-events', { taskId: 'task-one', after: 0, limit: 50 }])
   const broken = ui.createApi(async () => ({ ok: true, value: { ...receipt, events: 'nope' } }))
   await assert.rejects(() => broken.replayTaskEvents({ taskId: 'task-one' }), /回放回执不完整/)
   const mismatched = ui.createApi(async () => ({ ok: true, value: { ...receipt, taskId: 'other' } }))

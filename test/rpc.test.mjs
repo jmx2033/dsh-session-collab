@@ -19,7 +19,7 @@ function stubSnapshot(service, tasks) {
   service.store.snapshotRead = async () => ({ tasks, latestSeq: 0, baseSeq: 0, snapshotGeneration: 1, mutationRevision: 0 })
 }
 
-async function setup(t, ready) {
+async function setup(t, ready, options = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'collab-rpc-'))
   const stateFile = path.join(root, 'tasks.json')
   const otherPath = path.join(root, 'other')
@@ -104,7 +104,8 @@ async function setup(t, ready) {
   const workspaceRegistry = { list() { return workspaces }, get archivedSessionIds() { return archivedSessionIds } }
   const roleSessionsFixture = { list: async () => Array.isArray(service?.roleSessions?.records) ? service.roleSessions.records : [] }
   const runtimeCtx = { get(name) { return name === 'agents' ? agentsApi : name === 'sessionQuery' ? sessionQuery : name === 'workingDirectory' ? workingDirectory : name === 'workspaceRegistry' ? workspaceRegistry : name === 'roleSessions' ? roleSessionsFixture : undefined } }
-  const service = createCollaborationService(runtimeCtx, { stateFile })
+  const service = createCollaborationService(runtimeCtx, { stateFile, reviewSettings: options.modules ? { modules: options.modules } : undefined })
+  service.effectiveModules = options.modules || { peerChat: true, archiveCleanup: true, roleManager: true }
   t.after(async () => {
     await service.dispose()
     assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()))
@@ -114,12 +115,13 @@ async function setup(t, ready) {
   await service.initialize()
   const chatStore = new ChatStore({ filePath: path.join(root, 'chats.json'), ownerId: 'rpc-owner' })
   await chatStore.init()
-  service.chats = createChatService({ store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions: roleSessionsFixture, getService: name => runtimeCtx.get(name) })
+  service.chats = createChatService({ store: chatStore, registerChatMessage: service.registerChatMessage, roleSessions: roleSessionsFixture, acquireAgent: options.acquireAgent ?? service.acquireAgent, getService: name => runtimeCtx.get(name) })
   const testWriteSafety = async () => {}
   testWriteSafety.ensureAgent = async () => {}
   service.setWriteSafetyInstaller(testWriteSafety)
   let routes
   const scoped = {
+    effectiveModules: service.effectiveModules,
     get(name) { return { agents: agentsApi, sessionController, workspaceRegistry, workingDirectory }[name] },
     connection: { fetch: { register(route) {
       routes ??= new Map()
@@ -266,7 +268,7 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   let release
   const ready = new Promise(resolve => { release = resolve })
   const { call, calls, routes } = await setup(t, ready)
-  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
+  const paths = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'task/public-events', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
     .map(endpoint => `/api/session-collab/${endpoint}`).sort()
   assert.deepEqual([...routes.keys()].sort(), paths)
   for (const route of routes.values()) {
@@ -279,6 +281,31 @@ test('registers exact routes and dispatch waits for readiness', async t => {
   release()
   assert.equal((await reading).value.settings.maxConcurrent, 2)
   assert.deepEqual(calls, ['get'])
+})
+
+test('1.9.0 disabled modules reject their RPCs but keep effectiveModules visible', async t => {
+  const { call } = await setup(t, undefined, { modules: { peerChat: false, archiveCleanup: false, roleManager: false } })
+  assert.equal((await call('settings/update', { patch: { modules: { peerChat: false } } })).ok, true)
+  const snapshot = await call('snapshot', {})
+  assert.deepEqual(snapshot.value.effectiveModules, { peerChat: false, archiveCleanup: false, roleManager: false })
+  for (const endpoint of ['peer_chat_read', 'task/archive-cleanup', 'task/cleanup-stale', 'task/archive-restore', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete']) {
+    const result = await call(endpoint, endpoint === 'collab/roles/list' ? null : {})
+    assert.equal(result.ok, false, endpoint)
+    assert.equal(result.error.code, 'module-disabled', endpoint)
+  }
+  assert.equal((await call('snapshot', {})).ok, true)
+})
+
+test('1.9.0 task/public-events and legacy task/events/replay share the same implementation', async t => {
+  const { call, createTask, service } = await setup(t)
+  const created = await createTask({ requestId: 'public-events-alias' })
+  await service.store.update(created.id, { events: [{ id: 'e1', at: '2026-12-30T00:00:01.000Z', type: 'review', title: '记录一', text: '公开' }] })
+  const modern = await call('task/public-events', { taskId: created.id, after: 0, limit: 10 })
+  const legacy = await call('task/events/replay', { taskId: created.id, after: 0, limit: 10 })
+  assert.equal(modern.ok, true)
+  assert.deepEqual(modern.value, legacy.value)
+  assert.equal(modern.value.latestSeq, 1)
+  assert.equal(modern.value.hasMore, false)
 })
 
 test('session catalog lists every workspace and primary session using metadata only', async t => {
@@ -1895,4 +1922,58 @@ test('1.8.4 task/action acknowledge archives failed tasks requester-only with va
   assert.equal(unknownAck.ok, true)
   assert.equal(unknownAck.value.status, 'delivery-unknown')
   assert.equal(unknownAck.value.acknowledgedBy, source)
+})
+
+test('1.9.0 effectiveModules comes from persisted settings on fresh apply', async t => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { apply } = await import('../index.js')
+  const root = await fs.mkdtemp(path.join(os.default.tmpdir(), 'dsh-190-modules-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const stateFile = path.join(root, 'reviews.json')
+  await fs.writeFile(stateFile, JSON.stringify({ version: 1, settings: { modules: { peerChat: false } }, requests: [] }))
+  let registered
+  const ctx = {
+    inject() {},
+    on() { return () => {} },
+    tools: { register(def) { registered ??= {}; registered[def.name] = def } },
+    connection: { fetch: { register() { return async () => {} } } },
+    get: name => name === 'sessionCollab' ? registered?.service : undefined,
+    logger: { warn() {} },
+  }
+  const service = apply(ctx, { stateFile })
+  assert.deepEqual(service.effectiveModules, { peerChat: false, archiveCleanup: true, roleManager: true })
+  await service.dispose()
+})
+
+test('1.9.0 peer chat RPC works across cwd and wakes offline target', async t => {
+  const { call, service, items, chatStore } = await setup(t)
+  const peer = 'session-cross-cwd-peer'
+  const otherRoot = path.join(path.dirname(service.store.filePath), 'other-workspace')
+  await mkdir(otherRoot, { recursive: true })
+  items.push({ sessionId: peer, cwd: otherRoot, running: false })
+  let acquired = 0
+  service.chats = createChatService({
+    store: chatStore,
+    registerChatMessage: service.registerChatMessage,
+    roleSessions: { list: async () => [] },
+    acquireAgent: async id => {
+      acquired += 1
+      assert.equal(id, peer)
+      return { id: peer, followup() { return Promise.resolve() } }
+    },
+    getService: name => name === 'agents' ? { get: () => undefined }
+      : name === 'sessionQuery' ? { readSession: async id => ({ session: { id, cwd: id === peer ? otherRoot : items.find(row => row.sessionId === id)?.cwd } }) }
+        : name === 'workspaceRegistry' ? { archivedSessionIds: [] } : undefined,
+  })
+  const actor = 'session-origin'
+  const sent = await call('peer_chat_send', { sessionId: actor, to: peer, text: '跨目录唤醒', requestId: 'rpc-cross-cwd' })
+  assert.equal(sent.ok, true, JSON.stringify(sent.error))
+  assert.equal(acquired, 1)
+  const read = await call('peer_chat_read', { sessionId: peer, threadId: sent.value.thread.id, after: 0, limit: 10 })
+  assert.equal(read.ok, true)
+  assert.equal(read.value.messages.length, 1)
+  const deleted = await call('peer_chat_thread_delete', { sessionId: peer, threadId: sent.value.thread.id, confirm: true })
+  assert.equal(deleted.ok, true)
 })

@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fingerprintTaskPayload, normalizeAccessControl } from './collaboration.js'
+import { ACTIVE_TASK_STATES, TASK_STATES } from './task-states.js'
 import { TASK_EVENT_API_VERSION } from './session-api.js'
 import {
   TRASH_FORMAT_VERSION, TRASH_MAX_BYTES, TRASH_MAX_ITEMS_PER_BATCH, TRASH_RETENTION_MS,
@@ -14,17 +15,7 @@ const FORMAT_VERSION = 1
 const PROGRESS_EVENT_TYPES = new Set(['review', 'modification', 'check', 'blocked'])
 const REPLAY_DEFAULT_LIMIT = 100
 const REPLAY_MAX_LIMIT = 500
-export const ACTIVE_TASK_STATES = new Set(['dispatching', 'dispatched', 'delivery-unknown'])
-const TASK_STATES = new Set([
-  'queued',
-  'dispatching',
-  'dispatched',
-  'delivery-unknown',
-  'completed',
-  'cancelled',
-  'stopped',
-  'failed',
-])
+export { ACTIVE_TASK_STATES, TASK_STATES }
 
 export function dshHome(env = process.env, home = os.homedir()) {
   const configured = env.DSH_HOME
@@ -270,12 +261,14 @@ export class TaskStore {
   #trash = emptyTrash()
   #loaded = false
   #tail = Promise.resolve()
+  #skipTrashInit = false
 
   constructor(filePath = defaultStateFile(), options = {}) {
     this.#filePath = path.resolve(filePath)
     const dir = path.dirname(this.#filePath)
     this.#trashFile = path.resolve(typeof options.trashFile === 'string' && options.trashFile ? options.trashFile : path.join(dir, 'trash.json'))
     this.#backupsDir = path.resolve(typeof options.backupsDir === 'string' && options.backupsDir ? options.backupsDir : path.join(dir, 'backups'))
+    this.#skipTrashInit = options.skipTrashInit === true
   }
 
   get filePath() {
@@ -341,12 +334,14 @@ export class TaskStore {
         if (error?.code !== 'ENOENT') throw error
         loaded = { version: FORMAT_VERSION, tasks: [] }
       }
-      let trash
-      try {
-        trash = validateTrash(JSON.parse(await readFile(this.#trashFile, 'utf8')))
-      } catch (error) {
-        if (error?.code !== 'ENOENT') throw error
-        trash = emptyTrash()
+      let trash = emptyTrash()
+      if (!this.#skipTrashInit) {
+        try {
+          trash = validateTrash(JSON.parse(await readFile(this.#trashFile, 'utf8')))
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          trash = emptyTrash()
+        }
       }
       const recovered = clone(loaded)
       recovered.sequence = Number.isSafeInteger(recovered.sequence) ? recovered.sequence : 0
@@ -930,5 +925,3 @@ export class TaskStore {
     })
   }
 }
-
-export { TASK_STATES }

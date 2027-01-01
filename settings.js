@@ -42,12 +42,15 @@ export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   pinnedCollaborations: [],
   historyRetentionDays: 0,
   schedulingPolicy: SCHEDULING_POLICY,
+  modules: Object.freeze({ peerChat: true, archiveCleanup: true, roleManager: true }),
 })
 
 const FORMAT_VERSION = 1
 const STATE_SCHEMA_VERSION = 2
 const SETTING_KEYS = new Set(Object.keys(DEFAULT_REVIEW_SETTINGS))
 const LEGACY_PERMISSION_SETTING_KEYS = new Set(['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset'])
+export const WRITABLE_SETTING_KEYS = new Set([...SETTING_KEYS].filter(key =>
+  key !== 'maxConcurrent' && key !== 'pinnedCollaborations' && key !== 'schedulingPolicy' && !LEGACY_PERMISSION_SETTING_KEYS.has(key)))
 const SESSION_RUNTIME_PERMISSION_PRESETS = new Set(['danger-full-access', 'workspace-write'])
 const SESSION_RUNTIME_FIELDS = new Set(['permissionPreset', 'subagents'])
 const READ_ONLY_MIGRATION_ERROR_CODES = new Set(['EACCES', 'EROFS', 'EBUSY', 'EPERM', 'ETXTBSY', 'ELOCKED'])
@@ -317,10 +320,19 @@ export function resolveSessionRuntime(roleId, settings = {}, explicit) {
   return { permissionPreset, subagents, roleId, source }
 }
 
+export function normalizeModules(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('modules must be an object')
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(DEFAULT_REVIEW_SETTINGS.modules, key)) throw new TypeError(`unknown module: ${key}`)
+    if (typeof value[key] !== 'boolean') throw new TypeError(`module ${key} must be a boolean`)
+  }
+  return { ...DEFAULT_REVIEW_SETTINGS.modules, ...value }
+}
+
 export function normalizeSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('settings must be an object')
   const merged = { ...DEFAULT_REVIEW_SETTINGS, ...value, schedulingPolicy: SCHEDULING_POLICY }
-  const settings = Object.fromEntries(Object.keys(DEFAULT_REVIEW_SETTINGS).map(key => [key, merged[key]]))
+  const settings = Object.fromEntries(Object.keys(DEFAULT_REVIEW_SETTINGS).map(key => [key, key === 'modules' ? normalizeModules(merged[key]) : merged[key]]))
   for (const key of ['reviewProvider', 'reviewModel', 'defaultWorkspace']) {
     if (typeof settings[key] !== 'string') throw new TypeError(`${key} must be text`)
     settings[key] = settings[key].trim()
@@ -624,6 +636,9 @@ export async function saveSettings(config = {}, patch = {}) {
       if (!next.sessionDefaults || typeof next.sessionDefaults !== 'object' || Array.isArray(next.sessionDefaults)) throw new TypeError('sessionDefaults must be an object')
       // A partial runtime patch updates only the named defaults; it must not silently reset the other field.
       next.sessionDefaults = { ...state.settings.sessionDefaults, ...next.sessionDefaults }
+    }
+    if (Object.hasOwn(next, 'modules')) {
+      next.modules = normalizeModules({ ...state.settings.modules, ...next.modules })
     }
     state.settings = normalizeSettings({ ...state.settings, ...next })
     return state.settings

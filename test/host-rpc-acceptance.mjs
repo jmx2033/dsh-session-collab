@@ -81,11 +81,12 @@ try {
     workspaces: [{ id: 'acceptance-workspace', path: temp, title: 'Acceptance workspace' }],
     sessions: [{ id: 'session-owner', title: 'Owner session', workspaceId: 'acceptance-workspace', cwd: temp, status: 'inactive', selectable: true }],
     truncated: false,
+    effectiveModules: { peerChat: true, archiveCleanup: true, roleManager: true },
   })
   const catalogBadInput = await post('/api/session-collab/session/catalog', envelope('session-collab/session/catalog', { unexpected: true }))
   assert.equal((await catalogBadInput.json()).result.error.code, 'invalid-input')
 
-  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'relationship/action']
+  const endpoints = ['snapshot', 'session/catalog', 'styles', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'task/public-events', 'relationship/action', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
   for (const endpoint of endpoints) {
     const visitorResponse = await post(`/api/session-collab/${endpoint}`, envelope(`session-collab/${endpoint}`, null), visitor)
     assert.equal(visitorResponse.status, 403, `visitor must not reach ${endpoint}`)

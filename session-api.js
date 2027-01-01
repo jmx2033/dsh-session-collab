@@ -325,6 +325,7 @@ export function describeSessionApi() {
       replayReturns: ['version', 'events', 'after', 'nextCursor', 'latestSeq', 'hasMore', 'deletedTaskIds?'],
       cursorSemantics: 'Pass nextCursor as the next after value. When hasMore is false, nextCursor equals latestSeq (including events skipped by a taskId filter).',
       deletedTaskIdsSemantics: 'Optional top-level array on replay: taskIds touched by the events in THIS returned window whose task row is currently absent from tasks (e.g. removed by archive cleanup). Omitted when empty. Events keep their original data/seq; no generation/epoch is introduced. Orchestrators must absorb deletedTaskIds before consuming the page: every event of those taskIds (including linked task.completed) is recorded as task.event.skipped without reading results or advancing node state, only the cursor advances. After archive-restore returns restoredTaskIds, ignore that taskId\'s old events through the orchestrator\'s recovery generation; the store never replays old events or rewinds the global seq.',
+      distinctFromPublicEventsRpc: 'This sessionApi replay uses the global monotonic seq cursor. The separate HTTP RPC task/public-events (legacy alias task/events/replay) pages one task\'s public event array with array-index cursors and returns generation; its latestSeq/nextCursor are NOT global seq values and must not be mixed with this cursor.',
     },
     finish: {
       extensionVersion: RESULT_EXTENSION_VERSION,

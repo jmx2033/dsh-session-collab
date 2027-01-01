@@ -94,7 +94,7 @@ async function call(channel,endpoint,payload){
      const participantIds=new Set(page.flatMap(task=>[task.requesterId,task.targetSessionId,...(task.participants||[]).map(row=>row.sessionId)].filter(Boolean)));
      const pageSessions=sessions.filter(row=>participantIds.has(row.id));
      const nextOffset=offset+page.length<tasks.length?offset+page.length:null;
-     const common={settings,...(payload?.sessionId?{chats:chatSummary(payload.sessionId)}:{}),autonomyBudget:{used:1,limit:4,blocked:false},...(control.statsOverride?{stats:control.statsOverride}:{}),capabilities:{createReview:true,taskActions:true}};
+     const common={settings,...(payload?.sessionId?{chats:chatSummary(payload.sessionId)}:{}),autonomyBudget:{used:1,limit:4,blocked:false},...(control.statsOverride?{stats:control.statsOverride}:{}),capabilities:{createReview:true,taskActions:true},effectiveModules:control.effectiveModules||{peerChat:true,archiveCleanup:true,roleManager:true}};
      if(control.badCursor&&offset===0)return {ok:true,value:clone({tasks:page,sessions:pageSessions,...common,nextOffset:offset,truncated:true})};
      if(control.incremental){
        const st=control.incremental;const generation={store:st.store,settings:st.settings};
@@ -1094,7 +1094,14 @@ try {
    await check('1.8.4 archived failed task is visible in the history archive with its original status, events and no duplicate acknowledge button', `(()=>{const rows=[...document.querySelectorAll('.ty-task')];const row=rows.find(n=>n.dataset.taskId==='ack-failed');const main=document.querySelector('.ty-main');return !!row&&row.innerText.includes('遇到问题')&&document.querySelector('.ty-layout').dataset.area==='history'&&main.innerText.includes('未能唤醒')&&main.innerText.includes('model route 503')&&document.querySelector('.ty-inspector').innerText.includes('已标记为已处理')&&document.querySelectorAll('[data-acknowledge="true"]').length===0})()`)
    await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
    await pause(120)
-   await check('1.8.4 archived history view at 390px has no horizontal overflow', `document.documentElement.scrollWidth===390`)
+  await check('1.8.4 archived history view at 390px has no horizontal overflow', `document.documentElement.scrollWidth===390`)
+  await evaluate(`fixture.control.effectiveModules={peerChat:false,archiveCleanup:false,roleManager:false};fixture.mount('conversation.view','sample-author')`)
+  await wait(`!!document.querySelector('.ty-workflow')&&!document.querySelector('[data-pane="chat"]')`)
+  await check('1.9.0 effectiveModules hides disabled peer chat tab, cleanup controls and role manager', `(()=>{const tabs=[...document.querySelectorAll('[data-pane]')].map(n=>n.dataset.pane);return !tabs.includes('chat')&&!document.querySelector('[data-archive-cleanup]')&&!document.querySelector('[data-role-manager], .ty-role-manager')})()`)
+  await evaluate(`document.querySelector('[data-open-settings="true"]').click()`)
+  await wait(`!!document.querySelector('[data-module-switches="true"]')`)
+  await check('1.9.0 module switches remain visible in main settings even when roleManager is disabled', `(()=>{const box=document.querySelector('[data-module-switches="true"]');const keys=[...box.querySelectorAll('input[name^="modules."]')].map(n=>n.name);return box.innerText.includes('重载后生效')&&keys.join(',')==='modules.peerChat,modules.archiveCleanup,modules.roleManager'})()`)
+  await evaluate(`fixture.control.effectiveModules={peerChat:true,archiveCleanup:true,roleManager:true}`)
    await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
    await evaluate(`delete document.visibilityState;delete window.__collabVisibility;localStorage.setItem('session-collab-theme','night')`)
    assert.deepEqual(errors, [], 'no uncaught browser exceptions')

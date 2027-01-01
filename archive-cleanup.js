@@ -1,6 +1,7 @@
 // 1.8.2 历史档案清理的纯函数：候选判定、脱敏审计备份、trash.json 校验与 GC。
 // 这里不碰磁盘也不碰时钟以外的状态，便于单测；写盘与事务在 store.js。
 import { relationshipKey } from './collaboration.js'
+import { CLEANUP_TERMINAL_STATUSES } from './task-states.js'
 
 export const TRASH_FORMAT_VERSION = 1
 export const TRASH_MAX_BYTES = 64 * 1024 * 1024
@@ -12,7 +13,7 @@ export const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
 export const CLEANUP_SCOPE_STATUSES = Object.freeze(['completed', 'cancelled', 'stopped', 'failed', 'delivery-unknown'])
 const CANDIDATE_STATUSES = new Set(['completed', 'cancelled', 'stopped', 'failed'])
 const NONE_NOTICE_STATUSES = new Set(['completed', 'cancelled', 'stopped'])
-const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'stopped', 'failed', 'delivery-unknown'])
+const TERMINAL_STATUSES = CLEANUP_TERMINAL_STATUSES
 const ACTIVE_RETAINED_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown'])
 // cleanup-stale 的通知状态白名单：只有明确未通知或已消费才可清理；未知/缺失一律保留。
 const STALE_NOTIFICATION_STATUSES = new Set(['none', 'consumed'])

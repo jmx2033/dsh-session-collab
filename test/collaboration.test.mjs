@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { classifyTask, fingerprintTaskPayload, normalizeAccessControl, relationshipKey, taskStats } from '../collaboration.js'
+import { ACTIVE_TASK_STATES, NOTICE_TERMINAL_STATES, SNAPSHOT_ACTIVE_STATUSES, TASK_STATES, isActiveGrantTask } from '../task-states.js'
 
 const task = (id, status, notificationStatus = 'none', extra = {}) => ({
   id,
@@ -112,5 +113,21 @@ test('access scopes normalize safely and preserve legacy read fingerprints', () 
   assert.throws(() => normalizeAccessControl('other', []), /accessMode/)
   for (const scope of ['.', '../outside', 'src/../outside', '/etc/passwd', 'D:\\repo\\src', 'src/*', 'src/\u0000bad']) {
     assert.throws(() => normalizeAccessControl('write', [scope]), /writeScopes/)
+  }
+})
+
+test('1.9.0 single source of truth for task state sets and active grant predicate', () => {
+  assert.deepEqual([...TASK_STATES].sort(), ['cancelled', 'completed', 'delivery-unknown', 'dispatched', 'dispatching', 'failed', 'queued', 'stopped'])
+  assert.deepEqual([...ACTIVE_TASK_STATES].sort(), ['delivery-unknown', 'dispatched', 'dispatching'])
+  assert.deepEqual([...NOTICE_TERMINAL_STATES].sort(), ['cancelled', 'completed', 'stopped'])
+  assert.deepEqual([...SNAPSHOT_ACTIVE_STATUSES].sort(), ['delivery-unknown', 'dispatched', 'dispatching', 'modifying', 'queued', 'reviewing', 'stop-requested'])
+  assert.equal(isActiveGrantTask({ status: 'delivery-unknown' }), true)
+  assert.equal(isActiveGrantTask({ status: 'delivery-unknown', acknowledgedAt: '2026-12-31T00:00:00.000Z' }), false)
+  assert.equal(isActiveGrantTask({ status: 'stopped' }), false)
+  for (const status of TASK_STATES) {
+    const row = task(`state-${status}`, status, 'consumed')
+    const expected = classifyTask(row, { moveCancelledToHistory: false })
+    assert.equal(expected.needsAttention, ['failed', 'delivery-unknown'].includes(status), status)
+    assert.equal(expected.isHistory, status === 'completed', status)
   }
 })

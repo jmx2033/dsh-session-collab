@@ -122,7 +122,7 @@ test('registers the eight collaboration tools without webServer injection', asyn
     '/api/session-collab/collab/roles/delete', '/api/session-collab/collab/roles/list', '/api/session-collab/collab/roles/save', '/api/session-collab/collab/spawn',
     '/api/session-collab/peer_chat_read', '/api/session-collab/peer_chat_send', '/api/session-collab/peer_chat_thread_delete',
     '/api/session-collab/relationship/action', '/api/session-collab/review/create', '/api/session-collab/session/catalog', '/api/session-collab/settings/get', '/api/session-collab/settings/update',
-    '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action', '/api/session-collab/task/archive-cleanup', '/api/session-collab/task/archive-restore', '/api/session-collab/task/cleanup-stale', '/api/session-collab/task/events/replay',
+    '/api/session-collab/snapshot', '/api/session-collab/styles', '/api/session-collab/task/action', '/api/session-collab/task/archive-cleanup', '/api/session-collab/task/archive-restore', '/api/session-collab/task/cleanup-stale', '/api/session-collab/task/events/replay', '/api/session-collab/task/public-events',
   ])
   assert.deepEqual([...tools.keys()], [
     'collab_delegate',

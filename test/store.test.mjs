@@ -1226,3 +1226,19 @@ test('1.8.4 validateState accepts paired acknowledgement fields and rejects malf
     await assert.rejects(() => new TaskStore(file).init(), /acknowledgement/)
   }
 })
+
+test('1.9.0 skipTrashInit still recovers dispatching tasks and ignores corrupt trash', async t => {
+  const dir = await withTemp(t)
+  const file = path.join(dir, 'tasks.json')
+  const trashFile = path.join(dir, 'trash.json')
+  const first = new TaskStore(file)
+  await first.init()
+  const created = await first.create({ requesterId: 'session-requester', targetSessionId: 'session-worker', repoPath: dir, task: 'recover me', acceptance: 'ok' })
+  await first.update(created.task.id, { status: 'dispatching' })
+  await writeFile(trashFile, '{not json', 'utf8')
+  const second = new TaskStore(file, { skipTrashInit: true })
+  await second.init()
+  const recovered = (await second.list()).find(row => row.id === created.task.id)
+  assert.equal(recovered.status, 'delivery-unknown')
+  assert.equal(await readFile(trashFile, 'utf8'), '{not json')
+})

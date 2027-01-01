@@ -9,7 +9,7 @@ import { createChatService } from '../chat.js'
 const ALICE = 'session-alice'
 const BOB = 'session-bob'
 
-async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl, roleSessions = { list: async () => [] } } = {}) {
+async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/repo', [BOB]: 'D:/repo' }, agentsImpl, roleSessions = { list: async () => [] }, acquireAgent } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-chat-'))
   t.after(async () => {
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -37,6 +37,7 @@ async function setup(t, { archived, live = [ALICE, BOB], cwd = { [ALICE]: 'D:/re
     store,
     registerChatMessage: (messageId, info) => registered.push({ messageId, ...info }),
     roleSessions,
+    acquireAgent,
     getService: key => {
       if (key === 'agents') return agentsImpl ?? { get: id => liveAgents.get(id) }
       if (key === 'workspaceRegistry') return archiveState.available ? { archivedSessionIds: archiveState.ids } : undefined
@@ -76,10 +77,11 @@ test('chat B2 send wraps message text, delivers to live agent, records sent', as
   assert.equal(message.hop, 0)
 })
 
-test('chat B2 non-live target is rejected without persisting or resuming', async t => {
-  const { service, followups, store } = await setup(t, { live: [ALICE] })
-  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_TARGET_NOT_LIVE')
+test('chat B2 non-live target fails to wake without persisting or resuming', async t => {
+  const { service, followups, store, registered } = await setup(t, { live: [ALICE], acquireAgent: async () => { throw new Error('cannot wake') } })
+  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_TARGET_WAKE_FAILED')
   assert.equal(followups.length, 0)
+  assert.equal(registered.length, 0)
   const state = await store.read(state => state)
   assert.equal(Object.keys(state.messages).length, 0)
   assert.equal(Object.keys(state.threads).length, 0)
@@ -97,10 +99,10 @@ test('chat B2 archived target and unavailable archive state are rejected before 
 test('chat B2 archiving between checks fails the persisted message without followup', async t => {
   const { service, followups, archiveState, store } = await setup(t)
   const originalGet = service.store
-  // The registry object is read twice: before live check and before followup.
+  // The registry object is read before wake, after wake, and before followup.
   let reads = 0
   Object.defineProperty(archiveState, 'ids', {
-    get() { reads += 1; return reads >= 2 ? [BOB] : [] },
+    get() { reads += 1; return reads >= 3 ? [BOB] : [] },
     set() {},
   })
   await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_TARGET_ARCHIVED')
@@ -116,8 +118,47 @@ test('chat validation rejects self, non-primary, workspace mismatch and invalid 
   await assert.rejects(() => service.send(ALICE, sendArgs('not-a-session', 'hi')), error => error?.code === 'CHAT_TARGET_INVALID')
   await assert.rejects(() => service.send(ALICE, sendArgs('session-ghost', 'hi')), error => error?.code === 'CHAT_TARGET_NOT_FOUND')
   await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'x'.repeat(8001))), error => error?.code === 'CHAT_TEXT_TOO_LONG')
-  const mismatch = await setup(t, { cwd: { [ALICE]: 'D:/repo', [BOB]: 'D:/other' } })
-  await assert.rejects(() => mismatch.service.send(ALICE, sendArgs(BOB, 'hi')), error => error?.code === 'CHAT_WORKSPACE_MISMATCH')
+  const crossCwd = await setup(t, { cwd: { [ALICE]: 'D:/repo', [BOB]: 'D:/other' } })
+  assert.equal((await crossCwd.service.send(ALICE, sendArgs(BOB, 'hi'))).ok, true)
+})
+
+test('1.9.0 peer chat wakes offline target via acquireAgent without inheriting sender cwd', async t => {
+  const followups = []
+  let acquires = 0
+  const { service, registered, store } = await setup(t, {
+    live: [ALICE],
+    cwd: { [ALICE]: 'D:/repo', [BOB]: 'D:/other' },
+    acquireAgent: async id => {
+      acquires += 1
+      assert.equal(id, BOB)
+      return { id: BOB, followup(message) { followups.push({ id: BOB, message }); return Promise.resolve() } }
+    },
+  })
+  const first = await service.send(ALICE, sendArgs(BOB, 'wake up'))
+  assert.equal(first.ok, true)
+  assert.equal(acquires, 1)
+  assert.equal(followups.length, 1)
+  assert.equal(registered.length, 1)
+  assert.equal(first.message.delivery.messageId, registered[0].messageId)
+  assert.equal((await store.read(state => Object.values(state.messages)[0].delivery.state)), 'sent')
+  await service.send(ALICE, sendArgs(BOB, 'again 1'))
+  await service.send(ALICE, sendArgs(BOB, 'again 2'))
+  assert.equal(acquires, 3, 'each send acquires once when agents.get is not backed by a live registry')
+})
+
+test('1.9.0 wake failure writes nothing and same requestId can retry after wake succeeds', async t => {
+  let wake = false
+  const { service, store, registered } = await setup(t, {
+    live: [ALICE],
+    acquireAgent: async () => { if (!wake) throw new Error('offline'); return { id: BOB, followup() { return Promise.resolve() } } },
+  })
+  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'retry', { requestId: 'wake-retry' })), error => error?.code === 'CHAT_TARGET_WAKE_FAILED')
+  assert.equal(registered.length, 0)
+  assert.equal(Object.keys((await store.read(state => state)).messages).length, 0)
+  wake = true
+  const retried = await service.send(ALICE, sendArgs(BOB, 'retry', { requestId: 'wake-retry' }))
+  assert.equal(retried.ok, true)
+  assert.equal(retried.duplicate, false)
 })
 
 test('chat idempotency: same requestId+payload duplicates, different payload conflicts, retry after archive duplicates', async t => {
@@ -309,4 +350,127 @@ test('chat fails closed when roleSessions.list is missing', async t => {
   await assert.rejects(() => service.threads(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
   await assert.rejects(() => service.summaryFor(ALICE), error => error?.code === 'CHAT_ROLE_STATE_UNAVAILABLE')
   assert.equal(followups.length, 0)
+})
+
+test('1.9.0 followup failure keeps failed delivery and only a new requestId retries', async t => {
+  let failFollowup = true
+  let follows = 0
+  const { service, store } = await setup(t, {
+    live: [ALICE],
+    acquireAgent: async id => ({ id, followup() {
+      follows += 1
+      if (failFollowup) throw new Error('followup rejected')
+      return Promise.resolve()
+    } }),
+  })
+  await assert.rejects(() => service.send(ALICE, sendArgs(BOB, 'hello', { requestId: 'followup-retry' })), error => error?.code === 'CHAT_DELIVERY_FAILED')
+  assert.equal((await store.read(state => Object.values(state.messages)[0].delivery.state)), 'failed')
+  const dup = await service.send(ALICE, sendArgs(BOB, 'hello', { requestId: 'followup-retry' }))
+  assert.equal(dup.duplicate, true)
+  assert.equal(follows, 1, 'same requestId does not retry followup')
+  failFollowup = false
+  const fresh = await service.send(ALICE, sendArgs(BOB, 'hello', { requestId: 'followup-retry-new' }))
+  assert.equal(fresh.duplicate, false)
+  assert.equal(follows, 2)
+})
+
+test('1.9.0 wake await rechecks role and archive state and concurrent sends share one wake', async t => {
+  const roleRecords = []
+  const gate = Promise.withResolvers()
+  let acquires = 0
+  const { service, registered, store } = await setup(t, {
+    live: [ALICE],
+    roleSessions: { list: async () => roleRecords },
+    acquireAgent: async (...args) => {
+      assert.deepEqual(args, [BOB], 'acquireAgent receives only the target session id')
+      acquires += 1
+      await gate.promise
+      return { id: BOB, followup() { return Promise.resolve() } }
+    },
+  })
+  const p1 = service.send(ALICE, sendArgs(BOB, 'first', { requestId: 'race-1' }))
+  const p2 = service.send(ALICE, sendArgs(BOB, 'second', { requestId: 'race-2' }))
+  for (let attempt = 0; attempt < 100 && acquires < 2; attempt += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(acquires, 1, 'concurrent sends share one acquire')
+  gate.resolve()
+  const outcomes = await Promise.allSettled([p1, p2])
+  assert.equal(acquires, 1, "final acquire count stays 1")
+  assert.ok(outcomes.every(row => row.status === 'fulfilled' && row.value.ok), JSON.stringify(outcomes))
+  assert.equal(registered.length, 2)
+  assert.equal(Object.values((await store.read(state => state)).messages).filter(row => row.delivery.state === 'sent').length, 2)
+
+  const roleGate = Promise.withResolvers()
+  let roleEntered = false
+  let roleRecordsAfterWake = []
+  const roleCase = await setup(t, {
+    live: [ALICE],
+    roleSessions: { list: async () => roleRecordsAfterWake },
+    acquireAgent: async () => { roleEntered = true; await roleGate.promise; return { id: BOB, followup() { return Promise.resolve() } } },
+  })
+  const roleSend = roleCase.service.send(ALICE, sendArgs(BOB, 'becomes role during wake'))
+  for (let attempt = 0; attempt < 50 && !roleEntered; attempt += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(roleEntered, true)
+  roleRecordsAfterWake = [{ sessionId: BOB }]
+  roleGate.resolve()
+  await assert.rejects(() => roleSend, error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  assert.equal(roleCase.registered.length, 0)
+  assert.equal(Object.keys((await roleCase.store.read(state => state)).messages).length, 0)
+
+  const archiveGate = Promise.withResolvers()
+  let archiveEntered = false
+  const archivedCase = await setup(t, {
+    live: [ALICE],
+    acquireAgent: async () => { archiveEntered = true; await archiveGate.promise; return { id: BOB, followup() { return Promise.resolve() } } },
+  })
+  const archivedSend = archivedCase.service.send(ALICE, sendArgs(BOB, 'archived during wake'))
+  for (let attempt = 0; attempt < 50 && !archiveEntered; attempt += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(archiveEntered, true)
+  archivedCase.archiveState.ids = [BOB]
+  archiveGate.resolve()
+  await assert.rejects(() => archivedSend, error => error?.code === 'CHAT_TARGET_ARCHIVED')
+  assert.equal(archivedCase.registered.length, 0)
+  assert.equal(Object.keys((await archivedCase.store.read(state => state)).messages).length, 0)
+})
+
+test('1.9.0 role change while waiting for sendTail is rejected before persisting, and next send succeeds', async t => {
+  let roleRecords = []
+  const followupGate = Promise.withResolvers()
+  let followupEntered
+  const entered = new Promise(resolve => { followupEntered = resolve })
+  let acquires = 0
+  let failOnce = true
+  const { service, registered, store } = await setup(t, {
+    live: [ALICE],
+    roleSessions: { list: async () => roleRecords },
+    acquireAgent: async id => {
+      acquires += 1
+      return {
+        id,
+        followup() {
+          followupEntered()
+          return followupGate.promise.then(() => {
+            if (failOnce) {
+              failOnce = false
+              throw new Error('followup rejected')
+            }
+          })
+        },
+      }
+    },
+  })
+  const first = service.send(ALICE, sendArgs(BOB, 'hold the tail'))
+  await entered
+  const second = service.send(ALICE, sendArgs(BOB, 'role while queued'))
+  for (let attempt = 0; attempt < 50 && acquires < 2; attempt += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(acquires, 2, 'second send reached wake before queueing on sendTail')
+  roleRecords = [{ sessionId: BOB }]
+  followupGate.resolve()
+  await assert.rejects(() => first, error => error?.code === 'CHAT_DELIVERY_FAILED')
+  await assert.rejects(() => second, error => error?.code === 'CHAT_ROLE_SESSION_FORBIDDEN')
+  assert.equal(registered.length, 1, 'only the first send registered; the queued role send did not')
+  roleRecords = []
+  const third = await service.send(ALICE, sendArgs(BOB, 'after queue released'))
+  assert.equal(third.ok, true)
+  assert.equal(registered.length, 2, 'sendTail was released after rejection')
+  assert.equal(Object.values((await store.read(state => state)).messages).filter(row => row.delivery.state === 'sent').length, 1)
 })

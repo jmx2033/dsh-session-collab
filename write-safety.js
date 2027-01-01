@@ -2,9 +2,8 @@ import path from 'node:path'
 import os from 'node:os'
 import { realpathSync } from 'node:fs'
 import { normalizeAccessControl } from './collaboration.js'
-import { ACTIVE_TASK_STATES } from './store.js'
+import { isActiveGrantTask, TASK_STATES } from './task-states.js'
 
-const TASK_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'delivery-unknown', 'completed', 'cancelled', 'stopped', 'failed'])
 const READ_TOOLS = new Set(['read', 'read_image'])
 const SEARCH_TOOLS = new Set(['grep', 'glob', 'ops_grep', 'ops_glob'])
 const MUTATION_TOOLS = new Set(['write', 'edit'])
@@ -145,8 +144,8 @@ function taskAccess(task) {
 function taskPolicy(tasks, agentId) {
   if (!Array.isArray(tasks)) return { kind: 'unknown' }
   const matching = tasks.filter(task => task?.targetSessionId === agentId)
-  if (matching.some(task => typeof task.status !== 'string' || !TASK_STATUSES.has(task.status))) return { kind: 'unknown' }
-  const active = matching.filter(task => ACTIVE_TASK_STATES.has(task.status) && !(typeof task.acknowledgedAt === 'string' && task.acknowledgedAt))
+  if (matching.some(task => typeof task.status !== 'string' || !TASK_STATES.has(task.status))) return { kind: 'unknown' }
+  const active = matching.filter(task => isActiveGrantTask(task))
   if (active.length > 1) return { kind: 'unknown' }
   if (active.length === 1) {
     const task = active[0]

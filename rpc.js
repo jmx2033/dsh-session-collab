@@ -1,10 +1,11 @@
 import { readFile } from 'node:fs/promises'
 import { classifyTask, normalizeAccessControl, relationshipKey, taskStats } from './collaboration.js'
 import { getBuiltinCollabRole, listBuiltinCollabRoles, normalizeCollabRoleId, resolveCollabRoleAccess } from './collab-roles.js'
-import { COLLAB_PROACTIVITY_LEVELS, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies, settingsFileGeneration } from './settings.js'
+import { COLLAB_PROACTIVITY_LEVELS, WRITABLE_SETTING_KEYS, normalizeModules, normalizeRoleOverrides, normalizeSessionDefaults, normalizeWorkspacePolicies, settingsFileGeneration } from './settings.js'
 import { TASK_EVENT_API_VERSION } from './session-api.js'
 import { normalizeModelRoute } from './collab-role-config.js'
 import { normalizeCleanupScope } from './archive-cleanup.js'
+import { SNAPSHOT_ACTIVE_STATUSES } from './task-states.js'
 
 function check(condition, message, code = 'invalid-input') {
   if (!condition) throw Object.assign(new Error(message), { rpcCode: code })
@@ -36,12 +37,7 @@ function settingsPatch(patch) {
       check(!Object.hasOwn(patch, legacy), `${legacy} 为只读兼容字段，不再接受更新。`)
     }
   }
-  fields(patch, [
-    'reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'sessionDefaults', 'roleOverrides', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace',
-    'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory',
-    'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'workspacePolicies', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours',
-    'historyRetentionDays', 'schedulingPolicy',
-  ])
+  fields(patch, [...WRITABLE_SETTING_KEYS, 'schedulingPolicy'])
   check(Object.keys(patch).length, '请提供需要更新的设置。')
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'reviewPreset') check(typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 64, '审查预设须为宿主预设 ID。')
@@ -69,6 +65,9 @@ function settingsPatch(patch) {
       }
     }
     else if (key === 'collabProactivity') check(COLLAB_PROACTIVITY_LEVELS.includes(value), 'collabProactivity 须为 manual、low、normal 或 high。')
+    else if (key === 'modules') {
+      try { normalizeModules(value) } catch (error) { check(false, error?.message || 'modules 格式不正确。') }
+    }
     else if (key === 'workspacePolicies') {
       try { normalizeWorkspacePolicies(value) } catch (error) { check(false, error?.message || 'workspacePolicies 格式不正确。') }
     }
@@ -259,7 +258,7 @@ function sessionWorkspaceId(row, directory) {
   return directory.workspaceBySession.get(row?.sessionId) || UNASSIGNED_WORKSPACE_ID
 }
 
-async function sessionCatalog(ctx, signal, reviews) {
+async function sessionCatalog(ctx, signal, reviews, service) {
   const controller = hostService(ctx, 'sessionController')
   check(typeof controller?.list === 'function', '会话目录不可用。')
   const [page, directory, createdIds] = await Promise.all([
@@ -281,7 +280,7 @@ async function sessionCatalog(ctx, signal, reviews) {
     sessionRows.push({ row, id, workspaceId, title, cwd })
   }
   const hasUnassigned = sessionRows.some(row => row.workspaceId === UNASSIGNED_WORKSPACE_ID)
-  const result = { workspaces: [], sessions: [], truncated: directory.truncated }
+  const result = { workspaces: [], sessions: [], truncated: directory.truncated, effectiveModules: service.effectiveModules }
   let remaining = CATALOG_BUDGET - JSON.stringify(result).length - 4
   function append(rows, item) {
     const size = JSON.stringify(item).length + 1
@@ -587,7 +586,6 @@ const SNAPSHOT_AREAS = new Set(['all', 'active', 'history'])
 const SNAPSHOT_PAGE_TASKS = 100
 const SNAPSHOT_BUDGET_CHARS = 400000
 const SNAPSHOT_ACTIVE_RECENT = 20
-const SNAPSHOT_ACTIVE_STATUSES = new Set(['queued', 'dispatching', 'dispatched', 'reviewing', 'modifying', 'stop-requested', 'delivery-unknown'])
 const TASK_EVENT_REPLAY_DEFAULT_LIMIT = 100
 const TASK_EVENT_REPLAY_MAX_LIMIT = 500
 const snapshotStatsCaches = new WeakMap()
@@ -674,7 +672,7 @@ async function incrementalSnapshot(ctx, service, payload, signal, state) {
   const changed = allTasks.filter(task => (task.lastEventSeq ?? 0) > incremental.afterSeq || (task.lastMutationRevision ?? 0) > incremental.mutationRevision)
   if (changed.length > SNAPSHOT_PAGE_TASKS) return null
   const result = {
-    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities,
+    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities, effectiveModules: service.effectiveModules,
     generation, baseSeq, latestSeq, mutationRevision, resetCursor: false, afterSeq: latestSeq,
   }
   if (payload.sessionId !== undefined && typeof service.chats?.summaryFor === 'function') {
@@ -788,7 +786,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
     if (eligible) {
       try {
         const delta = await incrementalSnapshot(ctx, service, payload, signal, {
-          allTasks, settings, stats, capabilities, autonomyBudget, generation, baseSeq, latestSeq, mutationRevision, incremental,
+          allTasks, settings, stats, capabilities, autonomyBudget, generation, baseSeq, latestSeq, mutationRevision, incremental, effectiveModules: service.effectiveModules,
         })
         if (delta) return delta
       } catch (error) {
@@ -799,7 +797,7 @@ async function snapshot(ctx, service, reviews, payload, signal) {
   // 默认全量（含连续 offset 分页与 area opt-in）；增量不满足、被截断或投影异常都回退到这里并 resetCursor:true。
   const candidates = snapshotCandidates(allTasks, settings, area)
   const result = {
-    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities,
+    tasks: [], sessions: [], settings, stats, autonomyBudget, truncated: false, nextOffset: null, capabilities, effectiveModules: service.effectiveModules,
     generation, baseSeq, latestSeq, mutationRevision, resetCursor: true, afterSeq: latestSeq,
     ...(area === 'all' ? {} : { area }),
   }
@@ -1315,7 +1313,7 @@ async function replayTaskPublicEvents(service, payload) {
   }
 }
 
-const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
+const ENDPOINTS = ['snapshot', 'session/catalog', 'settings/get', 'settings/update', 'review/create', 'collab/spawn', 'collab/roles/list', 'collab/roles/save', 'collab/roles/delete', 'task/action', 'task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore', 'task/events/replay', 'task/public-events', 'relationship/action', 'styles', 'peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete']
 const INVALID_RPC_ID = 'invalid-request'
 
 async function peerChatActor(service, payload) {
@@ -1411,11 +1409,21 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
     return current
   }
   async function dispatch(endpoint, payload, signal) {
+    const modules = service.effectiveModules || { peerChat: true, archiveCleanup: true, roleManager: true }
+    if (!modules.peerChat && ['peer_chat_send', 'peer_chat_read', 'peer_chat_thread_delete'].includes(endpoint)) {
+      check(false, '对等对话模块已禁用。', 'module-disabled')
+    }
+    if (!modules.archiveCleanup && ['task/cleanup-stale', 'task/archive-cleanup', 'task/archive-restore'].includes(endpoint)) {
+      check(false, '历史档案清理模块已禁用。', 'module-disabled')
+    }
+    if (!modules.roleManager && ['collab/roles/list', 'collab/roles/save', 'collab/roles/delete'].includes(endpoint)) {
+      check(false, '角色管理模块已禁用。', 'module-disabled')
+    }
     switch (endpoint) {
       case 'snapshot': return snapshot(scoped, service, reviews, payload, signal)
       case 'session/catalog':
         check(payload === null, '读取会话目录无需参数。')
-        return sessionCatalog(scoped, signal, reviews)
+        return sessionCatalog(scoped, signal, reviews, service)
       case 'settings/get':
         check(payload === null, '读取设置无需参数。')
         return reviews.getSettings()
@@ -1435,6 +1443,7 @@ export function registerRpc(ctx, service, reviews, ready = Promise.resolve()) {
       case 'task/archive-cleanup': return archiveCleanup(service, payload)
       case 'task/archive-restore': return archiveRestore(service, payload)
       case 'task/events/replay': return replayTaskPublicEvents(service, payload)
+      case 'task/public-events': return replayTaskPublicEvents(service, payload)
       case 'relationship/action': return relationshipAction(service, reviews, payload, serializeRelationshipWrite)
       case 'peer_chat_send': return peerChatSend(service, payload)
       case 'peer_chat_read': return peerChatRead(service, payload)

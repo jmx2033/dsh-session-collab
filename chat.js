@@ -47,7 +47,7 @@ function primaryHeader(snapshot, id) {
   return header
 }
 
-export function createChatService({ ctx, store, getService, registerChatMessage, roleSessions } = {}) {
+export function createChatService({ ctx, store, getService, registerChatMessage, roleSessions, acquireAgent } = {}) {
   const chatStore = store ?? new ChatStore({ filePath: resolveChatFile({ stateFile: ctx?.config?.stateFile }) })
   const get = key => {
     try {
@@ -125,6 +125,29 @@ export function createChatService({ ctx, store, getService, registerChatMessage,
     return agent
   }
 
+  const waking = new Map()
+  let sendTail = Promise.resolve()
+  async function wakeOrGetAgent(id) {
+    const live = await liveAgent(id)
+    if (live) return live
+    if (typeof acquireAgent !== 'function') {
+      throw chatError('CHAT_TARGET_WAKE_FAILED', 'target session is not live and host wake is unavailable')
+    }
+    const inflight = waking.get(id)
+    if (inflight) return inflight
+    const promise = Promise.resolve().then(() => acquireAgent(id)).then(agent => {
+      if (!agent || typeof agent.followup !== 'function') {
+        throw chatError('CHAT_TARGET_WAKE_FAILED', 'target session could not be woken')
+      }
+      return agent
+    }).catch(error => {
+      if (error?.rpcCode === 'CHAT_TARGET_WAKE_FAILED') throw error
+      throw chatError('CHAT_TARGET_WAKE_FAILED', error instanceof Error ? error.message : String(error))
+    }).finally(() => { waking.delete(id) })
+    waking.set(id, promise)
+    return promise
+  }
+
   function normalizeSendArgs(from, args = {}) {
     const to = typeof args.to === 'string' ? args.to.trim() : ''
     if (!to) throw chatError('CHAT_TARGET_INVALID', 'to must be a session id')
@@ -175,131 +198,141 @@ export function createChatService({ ctx, store, getService, registerChatMessage,
     const fromHeader = await verifyPrimarySession(from, roleIds)
     const toHeader = await readHeader(input.to)
     if (!toHeader) throw chatError('CHAT_TARGET_NOT_FOUND', 'target session does not exist or is not a primary session')
-    const fromCwd = normalizeCwd(fromHeader.cwd)
-    const toCwd = normalizeCwd(toHeader.cwd)
-    if (!fromCwd || !toCwd || fromCwd !== toCwd) throw chatError('CHAT_WORKSPACE_MISMATCH', 'peer chat requires both sessions in the same workspace')
-
-    const agent = await liveAgent(input.to)
-    if (!agent) throw chatError('CHAT_TARGET_NOT_LIVE', 'target session is not live; peer chat never resumes or wakes sessions')
-
-    let appended
+    const agent = await wakeOrGetAgent(input.to)
+    const priorTail = sendTail
+    let releaseTail
+    sendTail = new Promise(resolve => { releaseTail = resolve })
+    let message, thread, userMessageId
     try {
-      appended = await chatStore.mutate(state => {
-        if (input.requestId) {
-          const existing = Object.values(state.messages).find(message => message.from === from && message.requestId === input.requestId)
-          if (existing) {
-            if (existing.requestFingerprint !== fingerprint) throw chatError('CHAT_REQUEST_CONFLICT', 'requestId was already used with different content')
-            return { changed: false, value: { duplicate: true, message: existing, thread: state.threads[existing.threadId] } }
-          }
-        }
-        const now = new Date().toISOString()
-        const nowMs = Date.now()
-        const pair = [from, input.to].sort()
-        let thread
-        let threadId = input.threadId
-        if (input.newThread) {
-          if (threadId !== undefined) throw chatError('CHAT_THREAD_CONFLICT', 'newThread cannot be combined with threadId')
-          if (input.replyTo !== undefined) throw chatError('CHAT_REPLY_NOT_FOUND', 'newThread cannot be combined with replyTo')
-          threadId = `thread-${randomUUID()}`
-        } else if (threadId !== undefined) {
-          const candidate = state.threads[threadId]
-          if (!candidate) throw chatError('CHAT_THREAD_NOT_FOUND', 'thread does not exist')
-          const participants = [candidate.a, candidate.b].sort().join('\u0000')
-          if (participants !== pair.join('\u0000')) throw chatError('CHAT_THREAD_CONFLICT', 'thread participants do not match')
-          if (input.to !== candidate.a && input.to !== candidate.b) throw chatError('CHAT_THREAD_CONFLICT', 'target is not a thread participant')
-          thread = candidate
-        } else {
-          thread = Object.values(state.threads)
-            .filter(candidate => candidate.a === pair[0] && candidate.b === pair[1])
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.lastSeq - a.lastSeq)[0]
-          if (thread) threadId = thread.id
-          else threadId = `thread-${randomUUID()}`
-        }
-        if (!thread && Object.keys(state.threads).length >= CHAT_LIMITS.MAX_THREADS) throw chatError('CHAT_THREAD_LIMIT', 'thread limit reached')
-        const threadMessages = thread
-          ? Object.values(state.messages).filter(message => message.threadId === thread.id).sort((a, b) => a.seq - b.seq)
-          : []
-        if (thread && threadMessages.length >= CHAT_LIMITS.MAX_MESSAGES_PER_THREAD) throw chatError('CHAT_THREAD_CAPACITY', 'thread message limit reached')
-        if (Object.keys(state.messages).length >= CHAT_LIMITS.MAX_TOTAL) throw chatError('CHAT_CAPACITY_LIMIT', 'message capacity limit reached')
-        const recent = Object.values(state.messages).filter(message => message.from === from && nowMs - Date.parse(message.createdAt) < RATE_WINDOW_MS)
-        if (recent.length >= CHAT_LIMITS.RATE_GLOBAL) throw chatError('CHAT_RATE_LIMIT', 'global chat rate limit reached')
-        if (recent.filter(message => message.threadId === threadId).length >= CHAT_LIMITS.RATE_THREAD) throw chatError('CHAT_RATE_LIMIT', 'thread chat rate limit reached')
-        let unreplied = 0
-        for (let index = threadMessages.length - 1; index >= 0; index -= 1) {
-          if (threadMessages[index].from !== from) break
-          unreplied += 1
-          if (unreplied >= CHAT_LIMITS.MAX_UNREPLIED) throw chatError('CHAT_UNREPLIED_LIMIT', 'too many consecutive messages without a reply')
-        }
-        let replyTo
-        if (input.replyTo !== undefined) {
-          replyTo = threadMessages.find(message => message.id === input.replyTo)
-          if (!replyTo) throw chatError('CHAT_REPLY_NOT_FOUND', 'replyTo message does not exist in this thread')
-        }
-        const hop = replyTo ? replyTo.hop + 1 : 0
-        if (hop > CHAT_LIMITS.MAX_HOP) throw chatError('CHAT_HOP_LIMIT', 'reply chain exceeds the hop limit')
-        if (!thread) {
-          thread = { id: threadId, a: pair[0], b: pair[1], createdAt: now, updatedAt: now, lastSeq: 0, readBy: {} }
-          state.threads[threadId] = thread
-        }
-        const message = {
-          id: randomUUID(), threadId: thread.id, seq: thread.lastSeq + 1, from, to: input.to, text: input.text, hop,
-          ...(replyTo ? { replyTo: replyTo.id } : {}),
-          ...(input.requestId ? { requestId: input.requestId, requestFingerprint: fingerprint } : {}),
-          delivery: { state: 'sending', at: now, ownerId: chatStore.ownerId, leaseAt: new Date(nowMs + 15_000).toISOString() },
-          createdAt: now,
-        }
-        state.messages[message.id] = message
-        thread.lastSeq = message.seq
-        thread.updatedAt = now
-        return { changed: true, value: { duplicate: false, message, thread } }
-      })
-    } catch (error) {
-      if (error instanceof ChatStoreError) throw chatError(error.code, error.message)
-      throw error
-    }
-    if (appended.duplicate) {
-      return { ok: true, duplicate: true, message: appended.message, thread: appended.thread }
-    }
-    const message = appended.message
-    const thread = appended.thread
-
-    const failDelivery = async (code, reason) => {
+      await priorTail
+      const roleIdsAfter = await roleSessionIds()
+      if (roleIdsAfter.has(input.to)) throw chatError('CHAT_ROLE_SESSION_FORBIDDEN', 'peer chat cannot target a role session')
+      const archivedAfterWake = archivedIds()
+      if (!archivedAfterWake) throw chatError('CHAT_ARCHIVE_STATE_UNAVAILABLE', 'archived session state is unavailable')
+      if (archivedAfterWake.includes(input.to)) throw chatError('CHAT_TARGET_ARCHIVED', 'target session is archived')
+      let appended
       try {
-        await chatStore.markDelivery(message.id, { state: 'failed', error: reason })
+        appended = await chatStore.mutate(state => {
+          if (input.requestId) {
+            const existing = Object.values(state.messages).find(message => message.from === from && message.requestId === input.requestId)
+            if (existing) {
+              if (existing.requestFingerprint !== fingerprint) throw chatError('CHAT_REQUEST_CONFLICT', 'requestId was already used with different content')
+              return { changed: false, value: { duplicate: true, message: existing, thread: state.threads[existing.threadId] } }
+            }
+          }
+          const now = new Date().toISOString()
+          const nowMs = Date.now()
+          const pair = [from, input.to].sort()
+          let thread
+          let threadId = input.threadId
+          if (input.newThread) {
+            if (threadId !== undefined) throw chatError('CHAT_THREAD_CONFLICT', 'newThread cannot be combined with threadId')
+            if (input.replyTo !== undefined) throw chatError('CHAT_REPLY_NOT_FOUND', 'newThread cannot be combined with replyTo')
+            threadId = `thread-${randomUUID()}`
+          } else if (threadId !== undefined) {
+            const candidate = state.threads[threadId]
+            if (!candidate) throw chatError('CHAT_THREAD_NOT_FOUND', 'thread does not exist')
+            const participants = [candidate.a, candidate.b].sort().join('\u0000')
+            if (participants !== pair.join('\u0000')) throw chatError('CHAT_THREAD_CONFLICT', 'thread participants do not match')
+            if (input.to !== candidate.a && input.to !== candidate.b) throw chatError('CHAT_THREAD_CONFLICT', 'target is not a thread participant')
+            thread = candidate
+          } else {
+            thread = Object.values(state.threads)
+              .filter(candidate => candidate.a === pair[0] && candidate.b === pair[1])
+              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.lastSeq - a.lastSeq)[0]
+            if (thread) threadId = thread.id
+            else threadId = `thread-${randomUUID()}`
+          }
+          if (!thread && Object.keys(state.threads).length >= CHAT_LIMITS.MAX_THREADS) throw chatError('CHAT_THREAD_LIMIT', 'thread limit reached')
+          const threadMessages = thread
+            ? Object.values(state.messages).filter(message => message.threadId === thread.id).sort((a, b) => a.seq - b.seq)
+            : []
+          if (thread && threadMessages.length >= CHAT_LIMITS.MAX_MESSAGES_PER_THREAD) throw chatError('CHAT_THREAD_CAPACITY', 'thread message limit reached')
+          if (Object.keys(state.messages).length >= CHAT_LIMITS.MAX_TOTAL) throw chatError('CHAT_CAPACITY_LIMIT', 'message capacity limit reached')
+          const recent = Object.values(state.messages).filter(message => message.from === from && nowMs - Date.parse(message.createdAt) < RATE_WINDOW_MS)
+          if (recent.length >= CHAT_LIMITS.RATE_GLOBAL) throw chatError('CHAT_RATE_LIMIT', 'global chat rate limit reached')
+          if (recent.filter(message => message.threadId === threadId).length >= CHAT_LIMITS.RATE_THREAD) throw chatError('CHAT_RATE_LIMIT', 'thread chat rate limit reached')
+          let unreplied = 0
+          for (let index = threadMessages.length - 1; index >= 0; index -= 1) {
+            if (threadMessages[index].from !== from) break
+            unreplied += 1
+            if (unreplied >= CHAT_LIMITS.MAX_UNREPLIED) throw chatError('CHAT_UNREPLIED_LIMIT', 'too many consecutive messages without a reply')
+          }
+          let replyTo
+          if (input.replyTo !== undefined) {
+            replyTo = threadMessages.find(message => message.id === input.replyTo)
+            if (!replyTo) throw chatError('CHAT_REPLY_NOT_FOUND', 'replyTo message does not exist in this thread')
+          }
+          const hop = replyTo ? replyTo.hop + 1 : 0
+          if (hop > CHAT_LIMITS.MAX_HOP) throw chatError('CHAT_HOP_LIMIT', 'reply chain exceeds the hop limit')
+          if (!thread) {
+            thread = { id: threadId, a: pair[0], b: pair[1], createdAt: now, updatedAt: now, lastSeq: 0, readBy: {} }
+            state.threads[threadId] = thread
+          }
+          const message = {
+            id: randomUUID(), threadId: thread.id, seq: thread.lastSeq + 1, from, to: input.to, text: input.text, hop,
+            ...(replyTo ? { replyTo: replyTo.id } : {}),
+            ...(input.requestId ? { requestId: input.requestId, requestFingerprint: fingerprint } : {}),
+            delivery: { state: 'sending', at: now, ownerId: chatStore.ownerId, leaseAt: new Date(nowMs + 15_000).toISOString() },
+            createdAt: now,
+          }
+          state.messages[message.id] = message
+          thread.lastSeq = message.seq
+          thread.updatedAt = now
+          return { changed: true, value: { duplicate: false, message, thread } }
+        })
       } catch (error) {
-        if (error instanceof ChatStoreError) throw chatError('CHAT_DELIVERY_UNCONFIRMED', error.message)
+        if (error instanceof ChatStoreError) throw chatError(error.code, error.message)
         throw error
       }
-      throw chatError(code, reason)
-    }
+      if (appended.duplicate) {
+        return { ok: true, duplicate: true, message: appended.message, thread: appended.thread }
+      }
+      message = appended.message
+      thread = appended.thread
 
-    const archivedAfter = archivedIds()
-    if (!archivedAfter) return failDelivery('CHAT_ARCHIVE_STATE_UNAVAILABLE', 'archived session state is unavailable before delivery')
-    if (archivedAfter.includes(input.to)) return failDelivery('CHAT_TARGET_ARCHIVED', 'target session became archived before delivery')
-    const stillLive = await liveAgent(input.to)
-    if (!stillLive) return failDelivery('CHAT_TARGET_NOT_LIVE', 'target session is no longer live')
+      const failDelivery = async (code, reason) => {
+        try {
+          await chatStore.markDelivery(message.id, { state: 'failed', error: reason })
+        } catch (error) {
+          if (error instanceof ChatStoreError) throw chatError('CHAT_DELIVERY_UNCONFIRMED', error.message)
+          throw error
+        }
+        throw chatError(code, reason)
+      }
 
-    const userMessage = {
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text: chatMessageText(from, input.text) }],
-      source: { kind: 'agent-message', form: 'relay', senderSessionId: from },
-    }
-    registerChatMessage?.(userMessage.id, { sessionId: input.to, threadId: thread.id, chatMessageId: message.id })
-    try {
-      await stillLive.followup(userMessage)
-    } catch (error) {
-      await failDelivery('CHAT_DELIVERY_FAILED', error instanceof Error ? error.message : String(error))
-    }
-    try {
-      await chatStore.markDelivery(message.id, { state: 'sent', messageId: userMessage.id })
-    } catch (error) {
-      throw chatError('CHAT_DELIVERY_UNCONFIRMED', 'message was delivered but delivery state could not be confirmed')
+      const deliver = async () => {
+        const archivedAfter = archivedIds()
+        if (!archivedAfter) return failDelivery('CHAT_ARCHIVE_STATE_UNAVAILABLE', 'archived session state is unavailable before delivery')
+        if (archivedAfter.includes(input.to)) return failDelivery('CHAT_TARGET_ARCHIVED', 'target session became archived before delivery')
+        const stillLive = await liveAgent(input.to) || agent
+        const userMessage = {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: chatMessageText(from, input.text) }],
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: from },
+        }
+        registerChatMessage?.(userMessage.id, { sessionId: input.to, threadId: thread.id, chatMessageId: message.id })
+        try {
+          await stillLive.followup(userMessage)
+        } catch (error) {
+          await failDelivery('CHAT_DELIVERY_FAILED', error instanceof Error ? error.message : String(error))
+        }
+        try {
+          await chatStore.markDelivery(message.id, { state: 'sent', messageId: userMessage.id })
+        } catch (error) {
+          throw chatError('CHAT_DELIVERY_UNCONFIRMED', 'message was delivered but delivery state could not be confirmed')
+        }
+        return userMessage.id
+      }
+      userMessageId = await deliver()
+      } finally {
+      releaseTail()
     }
     const peer = thread.a === from ? thread.b : thread.a
     return {
       ok: true, duplicate: false,
-      message: { ...message, delivery: { ...message.delivery, state: 'sent', messageId: userMessage.id } },
+      message: { ...message, delivery: { ...message.delivery, state: 'sent', messageId: userMessageId } },
       thread: { id: thread.id, a: thread.a, b: thread.b, lastSeq: thread.lastSeq, updatedAt: thread.updatedAt, peer },
     }
   }

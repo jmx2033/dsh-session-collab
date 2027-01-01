@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_REVIEW_SETTINGS, loadReviewState, loadSettings, normalizeSettings, normalizeWorkspacePolicies, resolveSessionRuntime, resolveWorkspacePolicy, saveSettings, settingsFileGeneration, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
+import { DEFAULT_REVIEW_SETTINGS, WRITABLE_SETTING_KEYS, loadReviewState, loadSettings, normalizeModules, normalizeSettings, normalizeWorkspacePolicies, resolveSessionRuntime, resolveWorkspacePolicy, saveSettings, settingsFileGeneration, updateReviewState, listCreatedReviewSessionIds } from '../settings.js'
 
 function countingIo({ readOnly = false } = {}) {
   const counts = { read: 0, write: 0 }
@@ -428,4 +428,26 @@ test('1.8.3 custom fileOps keep the original read/write counts and never use the
   assert.equal(io.counts.read, afterFirst + 1, 'custom fileOps always re-read disk')
   await saveSettings(config, { pollIntervalMs: 3500 })
   assert.equal(JSON.parse(await readFile(file, 'utf8')).settingsFileGeneration, 1)
+})
+
+test('1.9.0 writable setting keys and modules validation are single-sourced', () => {
+  assert.equal(WRITABLE_SETTING_KEYS.has('maxConcurrent'), false)
+  assert.equal(WRITABLE_SETTING_KEYS.has('pinnedCollaborations'), false)
+  assert.equal(WRITABLE_SETTING_KEYS.has('schedulingPolicy'), false)
+  for (const key of ['reviewFullAccess', 'reviewSubagents', 'spawnPermissionPreset']) assert.equal(WRITABLE_SETTING_KEYS.has(key), false)
+  assert.deepEqual(DEFAULT_REVIEW_SETTINGS.modules, { peerChat: true, archiveCleanup: true, roleManager: true })
+  assert.deepEqual(normalizeModules({ peerChat: false }), { peerChat: false, archiveCleanup: true, roleManager: true })
+  assert.throws(() => normalizeModules({ unknown: true }), /unknown module/)
+  assert.throws(() => normalizeModules({ peerChat: 'no' }), /must be a boolean/)
+  assert.deepEqual(normalizeSettings({ modules: { roleManager: false } }).modules, { peerChat: true, archiveCleanup: true, roleManager: false })
+})
+
+test('1.9.0 partial modules patches preserve untouched modules', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-collab-settings-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = { reviewStateFile: path.join(root, 'reviews.json') }
+  const first = await saveSettings(config, { modules: { archiveCleanup: false } })
+  assert.deepEqual(first.modules, { peerChat: true, archiveCleanup: false, roleManager: true })
+  const second = await saveSettings(config, { modules: { peerChat: false } })
+  assert.deepEqual(second.modules, { peerChat: false, archiveCleanup: false, roleManager: true })
 })

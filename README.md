@@ -10,13 +10,14 @@
 
 ## 当前发布
 
-- 当前：**v1.8.4**（自检修复版：写守卫/stopped 状态统一、提示词协议收敛、异常任务「标记已处理」、清理容量与 Peer Chat 长线程修复、工作流主流程链）；基线 v1.8.3（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级）、v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
-- 验证：带宿主 env `npm test` 602/602（0 fail / 0 skip）；隔离 UI 验收 252/252（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
+- 当前：**v1.9.0**（架构收敛第 1 期：状态单一事实源 `task-states.js`、设置分层校验与 `modules` 开关、`effectiveModules` 重载装配、`task/public-events` 别名）；基线 v1.8.4（自检修复版）、v1.8.3（增量快照 opt-in、受控 `task/events/replay`、自适应轮询、TaskRail 50 条分页、工作流图 SVG 流程升级）、v1.8.2（历史档案清理）、v1.8.1（统一会话运行时 A+C/4 分组设置页/Peer Chat role-session 兼容）。
+- 验证：带宿主 env `npm test` 617/617（0 fail / 0 skip）；隔离 UI 验收 254/254（React 19.3.1）；host-rpc 验收通过；`snapshot-benchmark` 1200 任务全部门槛通过（见「增量快照与工作流图（1.8.3）」与「本地验证」）。
+- **两套 replay 游标**：HTTP RPC `task/public-events`（旧别名 `task/events/replay`）按单个任务的公开事件数组下标分页，`latestSeq`/`nextCursor` 是数组下标，不是全局 seq；经纬等外部编排仍使用 `sessionCollab.sessionApi.taskEvents.replay` 的全局连续 seq，两者不可混用。
 - 详细变更只保留在 [CHANGELOG.md](./CHANGELOG.md)，本页不再堆叠历史版本说明。
 
 ## Peer Chat 与工作流图（1.8.0）
 
-- **Peer Chat**：同砚面板新增「对话」视图，是同级对话消息通道（无上下级/审查关系、不占任务账本、不产生 `task.*` 事件）。使用独立 `chats.json`；1:1 线程、显式回复、同 workspace、仅 live 目标、归档目标拒绝、不自动恢复/不自动创建会话；带 hop/限流/未回复/容量上限、幂等指纹、目录锁与 lease 恢复。
+- **Peer Chat**：同砚面板新增「对话」视图，是同级对话消息通道（无上下级/审查关系、不占任务账本、不产生 `task.*` 事件）。使用独立 `chats.json`；1:1 线程、显式回复；同 DSH 实例的主会话可跨 cwd 互通，目标离线时通过宿主唤醒后投递，cwd 不继承为目标执行目录，peer chat 不是任务授权、不用于跨目录委托修改；归档/role session/subagent 拒绝；带 hop/限流/未回复/容量上限、幂等指纹、目录锁与 lease 恢复。唤醒成功后若 `followup` 抛错，消息保留为 `failed` 且不自动重发；同 `requestId` 重试返回原失败消息，人工重发需用新 `requestId`（因 followup 可能在入队后抛错，可能重复投递）。
 - **模型工具**：`peer_chat_send`、`peer_chat_read`、`peer_chat_threads`；线程删除仅通过 RPC + UI 人工确认，不向模型暴露删除工具。
 - **实时工作流示意图**：任务详情/Inspector 顶部显示来源会话 → 关系束 → 目标会话 + 最近组，复用现有 snapshot 数据，不新增轮询/RPC；节点上限 11，当前组/当前任务始终保留；区分生命周期状态、最近上报 phase、回传/通知状态与 autonomyBudget。
 

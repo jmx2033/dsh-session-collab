@@ -1075,6 +1075,10 @@ export function createReviewService(ctx, config = {}, service, archiver) {
         }
         return continueSpawn(record, { task, acceptance, requestId, roleTag }, exec)
       }
+      const collabRoleId = typeof args?.collabRoleId === 'string' ? args.collabRoleId.trim() : ''
+      if (collabRoleId.startsWith('custom.') && service?.effectiveModules?.roleManager === false) {
+        throw Object.assign(new Error('角色管理模块已禁用。'), { rpcCode: 'ROLE_MANAGER_DISABLED' })
+      }
 
       let role
       let access

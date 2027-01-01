@@ -738,3 +738,10 @@ testHost('reference root junction escaping outside is rejected by realpath conta
   const escapedSearch = await worker.prepare('ops_grep', { pattern: 'secret', path: path.join(referenceRoot, 'link') })
   assert.equal(escapedSearch.kind, 'post-result')
 })
+
+testHost('1.9.0 unknown task status still fails closed', async t => {
+  const worker = await setup(t, [activeTask(path.resolve('.write-safety-fixture'), { status: 'future-status' })])
+  const read = await worker.prepare('read', { file_path: 'src/file.js' })
+  assert.equal(read.kind, 'post-result')
+  assert.match(read.result.error.message, /task state is unknown/)
+})

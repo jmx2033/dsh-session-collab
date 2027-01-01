@@ -212,7 +212,7 @@ export function resolveStateFile(config = {}, env = process.env) {
 }
 
 export function createCollaborationService(ctx, config = {}) {
-  const store = new TaskStore(resolveStateFile(config))
+  const store = new TaskStore(resolveStateFile(config), { skipTrashInit: config?.reviewSettings?.modules?.archiveCleanup === false })
   const ownedAgents = new Map()
   let injectedQuery
   let disposed = false
@@ -1101,7 +1101,7 @@ export function createCollaborationService(ctx, config = {}) {
         await refreshReadOnlyRoots()
         const state = await store.init()
         if (disposed) return state
-        scheduleTrashGc()
+        if (config?.reviewSettings?.modules?.archiveCleanup !== false) scheduleTrashGc()
         for (const task of state.tasks) {
           for (const id of [task.deliveryMessageId, task.restartContinuationPendingMessageId,
             ...(Array.isArray(task.review?.fallbackRouteAttempts) ? task.review.fallbackRouteAttempts.map(attempt => attempt?.messageId) : [])]) {
@@ -2503,6 +2503,7 @@ export function createCollaborationService(ctx, config = {}) {
     purgeExpiredTrash,
     tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover, acknowledge },
     chats: undefined,
+    acquireAgent,
     registerTaskMessage,
     registerNonTaskMessage,
     registerChatMessage,

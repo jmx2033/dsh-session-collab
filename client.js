@@ -62,7 +62,8 @@ window.__ModuleLoader__.load({
       { id: "review-model", title: "审查与模型", hint: "审查预设、模型、路由池、参考根与工作区", defaultOpen: false },
       { id: "history-runtime", title: "历史与运行", hint: "刷新、归档与历史展示", defaultOpen: false },
     ]
-    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, sessionDefaults: { permissionPreset: "danger-full-access", subagents: true }, roleOverrides: {}, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {}, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0 })
+    const DEFAULTS = Object.freeze({ reviewProvider: '', reviewModel: '', routePool: [], readOnlyReferenceRoots: [], defaultWorkspace: 'D:\\code_review', smartWorkspace: true, maxConcurrent: 0, archiveConcurrency: 1, pollIntervalMs: 5000, reviewPreset: PRESET, sessionDefaults: { permissionPreset: "danger-full-access", subagents: true }, roleOverrides: {}, reviewFullAccess: true, reviewSubagents: true, spawnPermissionPreset: 'danger-full-access', roleDefaultAccessModes: {}, roleModelRoutes: {}, defaultView: 'relationships', showStats: true, moveCompletedToHistory: true, moveCancelledToHistory: true, autoArchiveEnabled: true, hideArchivedCollabSessions: true, collabProactivity: 'normal', maxAutoCollabPerTask: 0, workspacePolicies: {}, temporaryArchiveMinutes: 30, reusedArchiveHours: 24, pinnedCollaborations: [], historyRetentionDays: 0, modules: { peerChat: true, archiveCleanup: true, roleManager: true } })
+    const WRITABLE_SETTING_KEYS = Object.freeze(new Set(['reviewProvider', 'reviewModel', 'routePool', 'reviewPreset', 'sessionDefaults', 'roleOverrides', 'roleDefaultAccessModes', 'roleModelRoutes', 'readOnlyReferenceRoots', 'defaultWorkspace', 'smartWorkspace', 'pollIntervalMs', 'defaultView', 'showStats', 'moveCompletedToHistory', 'moveCancelledToHistory', 'autoArchiveEnabled', 'hideArchivedCollabSessions', 'collabProactivity', 'maxAutoCollabPerTask', 'workspacePolicies', 'archiveConcurrency', 'temporaryArchiveMinutes', 'reusedArchiveHours', 'historyRetentionDays', 'schedulingPolicy', 'modules']))
     const STATES = {
       queued: ['排队中', 'muted'], dispatching: ['正在交接', 'active'], dispatched: ['已交接', 'active'],
       reviewing: ['正在审查', 'active'], modifying: ['正在修改', 'active'],
@@ -492,6 +493,12 @@ window.__ModuleLoader__.load({
       normalized.roleOverrides = rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)
         ? Object.fromEntries(Object.entries(rawOverrides).map(([roleId, override]) => [roleId, override && typeof override === 'object' && !Array.isArray(override) ? { ...override } : override]))
         : {}
+      const rawModules = normalized.modules
+      normalized.modules = {
+        peerChat: rawModules && typeof rawModules === 'object' && rawModules.peerChat === false ? false : true,
+        archiveCleanup: rawModules && typeof rawModules === 'object' && rawModules.archiveCleanup === false ? false : true,
+        roleManager: rawModules && typeof rawModules === 'object' && rawModules.roleManager === false ? false : true,
+      }
       return normalized
     }
     function routePoolPatch(value) {
@@ -641,7 +648,13 @@ window.__ModuleLoader__.load({
       const routePool = routePoolPatch(settings.routePool)
       const readOnlyReferenceRoots = readOnlyReferenceRootsPatch(settings.readOnlyReferenceRoots)
       const workspacePolicies = workspacePoliciesPatch(settings.workspacePolicies)
-      return { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, workspacePolicies, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), sessionDefaults, roleOverrides, roleDefaultAccessModes, roleModelRoutes, defaultView: settings.defaultView, ...booleans, ...numbers }
+      const modules = {}
+      for (const key of ['peerChat', 'archiveCleanup', 'roleManager']) {
+        if (typeof settings.modules?.[key] !== 'boolean') throw new Error('模块开关须为布尔值。')
+        modules[key] = settings.modules[key]
+      }
+      const patch = { reviewProvider: String(settings.reviewProvider || ''), reviewModel: String(settings.reviewModel || ''), routePool, readOnlyReferenceRoots, collabProactivity, maxAutoCollabPerTask, workspacePolicies, defaultWorkspace, smartWorkspace: Boolean(settings.smartWorkspace), archiveConcurrency, pollIntervalMs, reviewPreset: settings.reviewPreset.trim(), sessionDefaults, roleOverrides, roleDefaultAccessModes, roleModelRoutes, defaultView: settings.defaultView, modules, ...booleans, ...numbers }
+      return Object.fromEntries(Object.entries(patch).filter(([key]) => WRITABLE_SETTING_KEYS.has(key)))
     }
     function relationshipKey(task) {
       return task.relationshipKey || JSON.stringify([task.requesterId, task.targetSessionId || task.id])
@@ -775,7 +788,7 @@ window.__ModuleLoader__.load({
           if (endpoint === 'peer_chat_send' && (value?.ok !== true || !value.message || !value.thread)) throw new Error('对等对话发送回执不完整，请刷新核对。')
           if (endpoint === 'peer_chat_read' && (value?.ok !== true || !value.thread || !Array.isArray(value.messages))) throw new Error('对等对话读取回执不完整，请重试。')
           if (endpoint === 'peer_chat_thread_delete' && (value?.ok !== true || value.deleted !== true)) throw new Error('对等对话线程删除回执不完整，请刷新核对。')
-        } else if (endpoint === 'task/events/replay') {
+        } else if (endpoint === 'task/public-events' || endpoint === 'task/events/replay') {
           if (!value || !Array.isArray(value.events) || value.taskId !== payload.taskId || !Number.isSafeInteger(value.nextCursor) || !Number.isSafeInteger(value.latestSeq)
             || typeof value.hasMore !== 'boolean' || !value.generation || typeof value.generation !== 'object') throw new Error('事件回放回执不完整，请重试。')
         } else if (endpoint !== 'snapshot') {
@@ -797,7 +810,7 @@ window.__ModuleLoader__.load({
         cleanupStaleFailures: input => request('task/cleanup-stale', input),
         archiveCleanup: input => request('task/archive-cleanup', input),
         archiveRestore: input => request('task/archive-restore', input),
-        replayTaskEvents: input => request('task/events/replay', input),
+        replayTaskEvents: input => request('task/public-events', input),
         relationshipAction: input => request('relationship/action', input),
         peerChatSend: input => request('peer_chat_send', input),
         peerChatRead: input => request('peer_chat_read', input),
@@ -2080,7 +2093,8 @@ window.__ModuleLoader__.load({
         }
       }
       const canCreate = observedSessionId && !error && data?.capabilities?.createReview === true
-      if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
+      const effectiveModules = data?.effectiveModules || { peerChat: true, archiveCleanup: true, roleManager: true }
+      if (editingSettings) return h(SettingsView, { api, sessionId: observedSessionId, effectiveModules, onBack: () => { setEditingSettings(false); refresh() }, onSaved: value => setSavedSettings(normalizeSettings(value)) })
       return h(Shell, null,
         h(Header, { subtitle: observedSessionId ? '当前观察 · ' + sessionName(sessions, observedSessionId) : '跨会话协作' },
           h('div', { className: 'ty-statusbar', 'aria-label': '当前会话运行时摘要' },
@@ -2095,7 +2109,7 @@ window.__ModuleLoader__.load({
           h(Button, { icon: 'plus', disabled: !canCreate, onClick: () => { setNotice(null); setCreateSeed(null); setCreatingCollab(false); setCreating(true) } }, '发起审查')),
         settings.showStats && data && h('dl', { className: 'ty-stats', 'aria-label': '全局协作统计' }, [['running', '进行中'], ['queued', '排队'], ['attention', '异常待处理'], ['completedToday', '今日完成']].map(([key, label]) => h('div', { key, 'data-stat': key }, h('dt', null, label), h('dd', null, stats[key])))),
         h('div', { className: 'ty-viewbar' },
-          h('div', { className: 'ty-panes', role: 'tablist', 'aria-label': '同砚视图' }, [['collab', '协作'], ['chat', '对话']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', className: 'ty-button', 'aria-selected': pane === id, 'data-pane': id, onClick: () => setPane(id) }, label))),
+          h('div', { className: 'ty-panes', role: 'tablist', 'aria-label': '同砚视图' }, [['collab', '协作'], ...(effectiveModules.peerChat ? [['chat', '对话']] : [])].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', className: 'ty-button', 'aria-selected': pane === id, 'data-pane': id, onClick: () => setPane(id) }, label))),
           pane === 'collab' && h('nav', { className: 'ty-areas', 'aria-label': '协作档案' }, [['current', '当前协作', relationshipsOf(current).length], ['history', '历史档案', history.length], ['pinned', '固定协作', pinned.length]].map(([id, label, count]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': area === id, onClick: () => { setArea(id); reset() } }, label, h('span', { className: 'ty-count' }, count)))),
           pane === 'collab' && h('div', { className: 'ty-perspectives', role: 'group', 'aria-label': '协作视角' }, [['relationships', '按协作关系'], ['tasks', '逐任务']].map(([id, label]) => h('button', { key: id, type: 'button', className: 'ty-button', 'aria-pressed': viewMode === id, onClick: () => { setViewOverride(id); setMobileSelected(false) } }, label)))),
         area === 'history' && h('div', { className: 'ty-history-note' },
@@ -2104,8 +2118,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ty-history-actions' },
             settings.historyRetentionDays > 0 && h(Button, { 'aria-pressed': includeOlder, onClick: () => setIncludeOlder(value => !value) }, includeOlder ? '恢复默认范围' : '查看更早'),
             h(Button, { 'data-cleanup-stale': 'true', disabled: cleanupBusy || !data?.capabilities?.taskActions || cleanupPreview?.candidateCount === 0, onClick: cleanupStaleFailures }, cleanupBusy ? '正在清理…' : cleanupPreview ? '确认清理预览记录' : '清理旧异常记录'),
-            h(Button, { 'data-archive-cleanup': 'true', 'aria-expanded': archive.open ? 'true' : 'false', disabled: !data?.capabilities?.taskActions, onClick: toggleArchiveCleanup }, archive.open ? '收起历史档案清理' : '清理历史档案')),
-          archive.open && h('section', { className: 'ty-archive-cleanup', 'data-archive-cleanup-panel': 'true', 'aria-label': '清理历史档案' },
+            effectiveModules.archiveCleanup && h(Button, { 'data-archive-cleanup': 'true', 'aria-expanded': archive.open ? 'true' : 'false', disabled: !data?.capabilities?.taskActions, onClick: toggleArchiveCleanup }, archive.open ? '收起历史档案清理' : '清理历史档案')),
+          effectiveModules.archiveCleanup && archive.open && h('section', { className: 'ty-archive-cleanup', 'data-archive-cleanup-panel': 'true', 'aria-label': '清理历史档案' },
             h('h3', null, '清理历史档案'),
             h('p', { className: 'ty-note' }, '只删除任务记录（tasks 行）；历史事件日志与全局序号保持连续，不删除会话上下文或报告文件。删除前先写脱敏审计备份，删除后可在下方回收站恢复。'),
             h('fieldset', { className: 'ty-archive-scope' }, h('legend', null, '清理范围（由服务端校验）'),
@@ -2141,7 +2155,7 @@ window.__ModuleLoader__.load({
         area === 'pinned' && h('p', { className: 'ty-pinned-note' }, '长期固定的协作不会自动归档。选择一组协作可查看报告或再委派。'),
         error && h('div', { className: 'ty-notice', 'data-tone': 'error', role: 'alert' }, error, data && (partial ? ' 当前仅加载了部分记录，可重试加载完整列表。' : ' 当前显示上次成功读取的记录。'), h(Button, { onClick: refresh }, '重试')),
         notice && h('div', { className: 'ty-notice', role: notice.error ? 'alert' : 'status', 'data-tone': notice.error ? 'error' : undefined }, notice.text),
-        pane === 'chat' ? h(PeerChatView, { api, sessionId: observedSessionId, sessions, chats: data?.chats, onRefresh: refresh }) :
+        pane === 'chat' && effectiveModules.peerChat ? h(PeerChatView, { api, sessionId: observedSessionId, sessions, chats: data?.chats, onRefresh: refresh }) :
         loading ? h(Empty, { title: '正在读取协作关系', text: '正在查询任务和参与会话。', loading: true }) :
           !data && error ? h(Empty, { title: '暂时没有读到协作记录', text: '连接恢复后可在这里重新读取。' }) :
           h('div', { className: 'ty-layout', 'data-selected': mobileSelected && task ? 'true' : 'false', 'data-empty-filter': !tasks.length && allTasks.length ? 'true' : 'false', 'data-view': viewMode, 'data-area': area },
@@ -2155,7 +2169,7 @@ window.__ModuleLoader__.load({
         creatingCollab && h(CreateCollaboration, { api, sessionId: observedSessionId, initialTask: createSeed, onClose: closeCollab, onCreated: received }),
         action && h(ActionDialog, { api, task: action.task, sessionId: observedSessionId, action: action.kind, onClose: closeAction, onDone: received }))
     }
-    function SettingsView({ api, sessionId, onBack, onSaved }) {
+    function SettingsView({ api, sessionId, onBack, onSaved, effectiveModules }) {
       const [draft, setDraft] = useState(null)
       const [providers, setProviders] = useState([])
       const [error, setError] = useState('')
@@ -2367,7 +2381,7 @@ window.__ModuleLoader__.load({
           h('h4', null, '角色覆盖（只写差异）'),
           h('p', { className: 'ty-note' }, '仅内置角色（审查/开发/调研/验证/文档）；每行只覆盖权限预设与子代理，留空即继承新会话默认值。任务默认读写授权仍由角色管理里的 roleDefaultAccessModes 单独管理；模型路由仍由 roleModelRoutes 管理。'),
           roleOverrideRows,
-          h('div', { className: 'ty-role-override-actions' }, h(Button, { disabled: busy, onClick: () => setManagingRoles(true) }, '打开角色管理（任务默认授权与模型路由）'))),
+          (effectiveModules?.roleManager !== false) && h('div', { className: 'ty-role-override-actions' }, h(Button, { disabled: busy, onClick: () => setManagingRoles(true) }, '打开角色管理（任务默认授权与模型路由）'))),
         legacyRuntime,
       ]
       return h(Shell, { className: 'ty-settings' }, h(Header, { subtitle: '协作设置 · 同砚 v' + (draft?.version || '…') + ' · 为下一次审查备好案头' }, onBack && h(Button, { icon: 'back', onClick: onBack }, '返回协作')),
@@ -2515,12 +2529,19 @@ window.__ModuleLoader__.load({
                 h('h4', null, '旧兼容只读区'),
                 h('p', { className: 'ty-note' }, 'maxConcurrent 与 reusedArchiveHours 只读保留（见上方只读输入框）；旧权限字段 reviewFullAccess / reviewSubagents / spawnPermissionPreset 只读保留在「会话与角色」分组，不再作为新会话的生效来源。')),
             ]),
+          h('section', { className: 'ty-settings-section', 'data-module-switches': 'true' }, h('h3', null, '可禁用模块（重载后生效）'),
+            [['peerChat', 'Peer Chat 对等对话'], ['archiveCleanup', '历史档案清理与回收站'], ['roleManager', '角色管理与自定义角色']].map(([key, label]) =>
+              h('label', { key, className: 'ty-checkbox' }, h('input', {
+                type: 'checkbox', name: `modules.${key}`, checked: draft.modules?.[key] !== false, disabled: busy,
+                onChange: event => update('modules', { ...draft.modules, [key]: event.target.checked }),
+              }), label)),
+            h('p', { className: 'ty-note' }, '保存后需重载插件或重启 DSH 才生效；当前生效值见服务端 effectiveModules，保存未重载期间界面保持旧态。')),
             h('div', { className: 'ty-savebar' },
               h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存设置'),
               saved && !dirty && h('span', { role: 'status', 'data-saved': true }, '设置已保存。'),
               dirty && !busy && h('span', { role: 'status', className: 'ty-unsaved', 'data-unsaved': true }, '有未保存的修改。'),
               h('span', { className: 'ty-savebar-hint' }, '修改设置只影响未来新会话；已创建会话按固化运行时运行。')))),
-        managingRoles && h(RoleManager, { api, onClose: () => setManagingRoles(false), draft, onPatch: patch => { setDraft(old => ({ ...old, ...patch })); setSaved(false); setDirty(true); setError('') } }))
+        managingRoles && effectiveModules?.roleManager !== false && h(RoleManager, { api, onClose: () => setManagingRoles(false), draft, onPatch: patch => { setDraft(old => ({ ...old, ...patch })); setSaved(false); setDirty(true); setError('') } }))
     }
     return {
       name: 'session-collab', inject: ['slots', 'connection', 'uiWorkspace'],
