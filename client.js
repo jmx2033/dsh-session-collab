@@ -399,32 +399,33 @@ window.__ModuleLoader__.load({
                       h(Button, { key: 'remove', className: 'ty-button-quiet ty-button-danger', disabled: busy, onClick: () => { removeRole(role) } }, '软删除'),
                     ]),
                 ),
+                  editingRouteId === role.id ? h('form', { className: 'ty-form ty-role-route-editor', onSubmit: saveBuiltinRoute },
+              h('h4', null, `内置角色模型路由：${editingRouteId}`),
+              h('label', null, 'provider', h('select', { id: 'ty-builtin-route-provider', value: routeForm.modelProvider, disabled: busy, onChange: event => setRouteForm(old => ({ ...old, modelProvider: event.target.value, modelModel: '' })) },
+                h('option', { value: '' }, '继承同砚默认审查模型'),
+                providers.some(row => row.id === routeForm.modelProvider) || !routeForm.modelProvider ? null : h('option', { value: routeForm.modelProvider }, `${routeForm.modelProvider}（当前配置）`),
+                providers.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
+              h('label', null, 'model', h('select', { id: 'ty-builtin-route-model', value: routeForm.modelModel, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelModel', event.target.value) },
+                h('option', { value: '' }, '请选择模型'),
+                (providers.find(row => row.id === routeForm.modelProvider)?.models || []).map(row => {
+                  const id = typeof row === 'string' ? row : row.id
+                  return h('option', { key: id, value: id }, typeof row === 'string' ? row : row.name || id)
+                }),
+                routeForm.modelModel && !(providers.find(row => row.id === routeForm.modelProvider)?.models || []).some(row => (typeof row === 'string' ? row : row.id) === routeForm.modelModel)
+                  ? h('option', { value: routeForm.modelModel }, `${routeForm.modelModel}（当前配置）`) : null)),
+              h('label', null, 'reasoningEffort', h('select', { id: 'ty-builtin-route-effort', value: routeForm.modelEffort, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelEffort', event.target.value) },
+                h('option', { value: '' }, '自动选择最高可用等级'),
+                ['max', 'xhigh', 'high', 'medium', 'low', 'off'].map(value => h('option', { key: value, value }, value)))),
+              h('label', null, 'routePool 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-pool', value: routeForm.routePool, disabled: busy, onChange: event => updateRoute('routePool', event.target.value) })),
+              h('label', null, 'fallback 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-fallback', value: routeForm.fallback, disabled: busy, onChange: event => updateRoute('fallback', event.target.value) })),
+              h('p', { className: 'ty-note' }, '每个内置角色可独立选择不同供应商/模型与推理深度；全部留空并保存则继承同砚默认审查模型（未配置时用宿主默认）。'),
+              h('div', { className: 'ty-savebar' },
+                h(Button, { disabled: busy, onClick: () => { setEditingRouteId(''); setRouteForm(emptyRouteForm()); setError('') } }, '取消'),
+                h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存模型路由')))
+                  : null
               )
             }),
           ),
-          editingRouteId && h('form', { className: 'ty-form ty-role-route-editor', onSubmit: saveBuiltinRoute },
-            h('h4', null, `内置角色模型路由：${editingRouteId}`),
-            h('label', null, 'provider', h('select', { id: 'ty-builtin-route-provider', value: routeForm.modelProvider, disabled: busy, onChange: event => setRouteForm(old => ({ ...old, modelProvider: event.target.value, modelModel: '' })) },
-              h('option', { value: '' }, '继承同砚默认审查模型'),
-              providers.some(row => row.id === routeForm.modelProvider) || !routeForm.modelProvider ? null : h('option', { value: routeForm.modelProvider }, `${routeForm.modelProvider}（当前配置）`),
-              providers.map(row => h('option', { key: row.id, value: row.id }, row.name && row.name !== row.id ? `${row.name}（${row.id}）` : row.id)))),
-            h('label', null, 'model', h('select', { id: 'ty-builtin-route-model', value: routeForm.modelModel, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelModel', event.target.value) },
-              h('option', { value: '' }, '请选择模型'),
-              (providers.find(row => row.id === routeForm.modelProvider)?.models || []).map(row => {
-                const id = typeof row === 'string' ? row : row.id
-                return h('option', { key: id, value: id }, typeof row === 'string' ? row : row.name || id)
-              }),
-              routeForm.modelModel && !(providers.find(row => row.id === routeForm.modelProvider)?.models || []).some(row => (typeof row === 'string' ? row : row.id) === routeForm.modelModel)
-                ? h('option', { value: routeForm.modelModel }, `${routeForm.modelModel}（当前配置）`) : null)),
-            h('label', null, 'reasoningEffort', h('select', { id: 'ty-builtin-route-effort', value: routeForm.modelEffort, disabled: busy || !routeForm.modelProvider, onChange: event => updateRoute('modelEffort', event.target.value) },
-              h('option', { value: '' }, '自动选择最高可用等级'),
-              ['max', 'xhigh', 'high', 'medium', 'low', 'off'].map(value => h('option', { key: value, value }, value)))),
-            h('label', null, 'routePool 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-pool', value: routeForm.routePool, disabled: busy, onChange: event => updateRoute('routePool', event.target.value) })),
-            h('label', null, 'fallback 候选（每行 provider/model[/effort]）', h('textarea', { id: 'ty-builtin-route-fallback', value: routeForm.fallback, disabled: busy, onChange: event => updateRoute('fallback', event.target.value) })),
-            h('p', { className: 'ty-note' }, '每个内置角色可独立选择不同供应商/模型与推理深度；全部留空并保存则继承同砚默认审查模型（未配置时用宿主默认）。'),
-            h('div', { className: 'ty-savebar' },
-              h(Button, { disabled: busy, onClick: () => { setEditingRouteId(''); setRouteForm(emptyRouteForm()); setError('') } }, '取消'),
-              h(Button, { type: 'submit', className: 'ty-button-primary', disabled: busy }, busy ? '正在保存…' : '保存模型路由'))),
         h('form', { className: 'ty-form', onSubmit: save },
           h('h4', null, editingId ? `编辑 ${editingId}` : '新增/更新自定义角色'),
           h('label', null, '角色 ID', h('input', { id: 'ty-role-id', value: form.id, disabled: busy || Boolean(editingId), onChange: event => update('id', event.target.value), placeholder: 'custom.architect' })),

@@ -2454,18 +2454,23 @@ test('B1 chat-only claimed turn never auto-completes or closes a dispatched task
   assert.equal(task.status, 'dispatched', 'chat-only turn must not auto-capture or mark delivery unknown')
 })
 
-test('B1 finish and progress are rejected inside a chat-only turn', async t => {
+test('1.13.0 explicit progress and finish succeed after a model switch creates a chat-only turn', async t => {
   const { service, repo, requesterExec, emit, messages } = await setup(t)
   const receipt = await service.tools.delegate(delegateArgs(repo, 'task owns another turn'), requesterExec)
   assert.ok(messages.get('session-worker')[0])
   const session = { header: { id: 'session-worker' } }
+  // 手动切模型/路由后的「继续」产生 chat-only 新轮次（无 task turn 归属）。
   emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'chat-turn-1' }, turn: 1 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: 'chat-turn-1' } } })
-  await assert.rejects(() => service.tools.progress({ taskId: receipt.taskId, phase: 'check', summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
-    error => error?.code === 'CHAT_TURN_NOT_TASK')
-  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
-    error => error?.code === 'CHAT_TURN_NOT_TASK')
-  assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
+  const progressed = await service.tools.progress({ taskId: receipt.taskId, phase: 'check', summary: 'after manual model switch' }, { agent: { id: 'session-worker' } })
+  assert.equal(progressed.recorded, true)
+  const finished = await service.tools.finish({ taskId: receipt.taskId, summary: 'finished after manual model switch' }, { agent: { id: 'session-worker' } })
+  assert.equal(finished.status, 'completed')
+  assert.equal((await service.getTask(receipt.taskId)).result.summary, 'finished after manual model switch')
+  const task = await service.getTask(receipt.taskId)
+  assert.equal(task.status, 'completed')
+  assert.ok(task.events.some(event => event.type === 'check' && event.text === 'after manual model switch'))
+  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'completed already' }, { agent: { id: 'session-worker' } }))
 })
 
 test('B1 task turn ownership is per claimed message, not a stale user/message pointer', async t => {
@@ -2479,7 +2484,7 @@ test('B1 task turn ownership is per claimed message, not a stale user/message po
   emit('agent/inbox/claimed', { agent: { id: 'session-worker-a' }, message: deliveredA, turn: 1 })
   emit('session/event', sessionA, { type: 'user/message', data: { message: { id: deliveredA.id } } })
   await assert.rejects(() => service.tools.finish({ taskId: receiptB.taskId, summary: 'wrong task' }, { agent: { id: 'session-worker-a' } }),
-    error => error?.code === 'TASK_TURN_MISMATCH')
+    error => /only the assigned collaborator session/.test(error?.message || ''))
   emit('session/event', sessionA, {
     type: 'assistant/message',
     data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A final' }] } },
@@ -2566,17 +2571,28 @@ test('B1 unturned user/message never fabricates or overrides the claimed turn ow
   const receipt = await service.tools.delegate(delegateArgs(repo, 'claimed turn owns finish'), requesterExec)
   const delivered = messages.get('session-worker')[0]
   const session = { header: { id: 'session-worker' } }
+  // stale user/message 指针与 chat-only claimed turn 都不能自动完成已派发任务。
   emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: { id: 'human-chat-1' }, turn: 2 })
   emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
-  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'wrong turn' }, { agent: { id: 'session-worker' } }),
-    error => error?.code === 'CHAT_TURN_NOT_TASK')
+  emit('session/event', session, { type: 'assistant/message', data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'chat only' }] } } })
+  emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal((await service.getTask(receipt.taskId)).status, 'dispatched')
-  emit('agent/inbox/claimed', { agent: { id: 'session-worker' }, message: delivered, turn: 3 })
-  emit('session/event', session, { type: 'user/message', data: { turn: 1, message: { id: delivered.id } } })
-  emit('session/event', session, { type: 'user/message', data: { message: { id: delivered.id } } })
+
+  // 显式 finish 由 assigned target 执行仍成功；acknowledged delivery-unknown 的显式 finish 按既约被拒。
   const finished = await service.tools.finish({ taskId: receipt.taskId, summary: 'claimed turn 3 finished' }, { agent: { id: 'session-worker' } })
   assert.equal(finished.status, 'completed')
+  await assert.rejects(() => service.tools.finish({ taskId: receipt.taskId, summary: 'already completed' }, { agent: { id: 'session-worker' } }))
+
+  // cancelled 的 late-result 分支仍保留（不伪造完成）。
+  const cancelled = await service.store.create({ requesterId: 'session-requester', targetSessionId: 'session-cancel-worker', repoPath: repo, task: 'cancelled late', acceptance: 'x', requestId: 'cancel-late-130' })
+  await service.store.transition(cancelled.task.id, ['queued'], { status: 'cancelled' })
+  const late = await service.tools.finish({ taskId: cancelled.task.id, summary: 'late conclusion' }, { agent: { id: 'session-cancel-worker' } })
+  assert.equal(late.status, 'cancelled')
+  assert.equal(late.recordedAs, 'late-result')
+  assert.equal((await service.getTask(cancelled.task.id)).result.summary, 'late conclusion')
 })
+
 
 test('peer_chat tools and RPC share the role session exclusion wired in index.js', async t => {
   const f = await setup(t)

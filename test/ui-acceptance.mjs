@@ -889,7 +889,7 @@ try {
    await check('role manager default access edit stays in settings draft until save', `fixture.settings.roleDefaultAccessModes?.review!=='write'&&!fixture.calls.some(c=>c.endpoint==='settings/update'&&c.payload.patch.roleDefaultAccessModes?.review==='write')&&!!document.querySelector('[data-unsaved]')`)
    await evaluate(`document.querySelector('[data-role-model="review"]').click()`)
    await wait(`!!document.querySelector('#ty-builtin-route-provider')`)
-   await check('clicking model route opens the route editor beneath the role cards', `!!document.querySelector('.ty-role-route-editor')?.querySelector('#ty-builtin-route-provider')&&document.querySelectorAll('.ty-role-card').length>=5`)
+  await check('clicking model route opens the route editor immediately beneath its own role card', `(()=>{const btn=document.querySelector('[data-role-model="review"]');const card=btn?.closest('.ty-role-card');const form=document.querySelector('.ty-role-route-editor');return !!card&&!!form&&form.querySelector('#ty-builtin-route-provider')&&card.parentElement===form.parentElement&&(form.compareDocumentPosition(card)&Node.DOCUMENT_POSITION_PRECEDING)!==0&&form.previousElementSibling===card&&document.querySelectorAll('.ty-role-card').length>=5})()`)
    await evaluate(`(()=>{const s=document.querySelector('#ty-builtin-route-provider');s.value='sample-local';s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
    await pause(25)
    await evaluate(`(()=>{const s=document.querySelector('#ty-builtin-route-model');s.value='sample-review';s.dispatchEvent(new Event('change',{bubbles:true}));const e=document.querySelector('#ty-builtin-route-effort');e.value='xhigh';e.dispatchEvent(new Event('change',{bubbles:true}))})()`)

@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.12.2] - 2026-12-31
+
+- **显式回传不再被手动切模型/路由后的新 turn 锁死**：`runtime.js` 的 `progress`/`finish` 移除 `assertTaskTurn` 硬拒绝（`CHAT_TURN_NOT_TASK`/`TASK_TURN_MISMATCH`/`TASK_TURN_REQUIRED`），显式身份由 `actor === task.targetSessionId` + `store.transition(ACTIVE_TASK_STATES)` + 写守卫授权投影保证；删去仅供该守卫使用的 `latestTurnBySession` 与 `finish` 的 `allowLegacyUnobserved` 包装。自动捕获/B1 chat-only 轮不自动完成、cancelled/failed/stopped 的 late-result 附注分支等非显式路径不变。
+- **角色模型路由表单内联到对应角色卡片下**：`client.js` RoleManager 中点击某内置角色的「模型路由」后，编辑表单紧接该角色卡片下方展开（不再堆在全部角色列表末尾），`client.css` 间距同步收紧；UI 验收断言表单位置为其角色卡片紧邻后继兄弟。
+- **回归**：runtime 改写 B1 chat-only 显式回传与 per-message 归属用例，新增「手动切模型产生 chat-only 轮后 progress/finish 成功」「cancelled late-result 附注保留」；UI 断言模型路由表单直接位于对应角色卡片下。
+- 验证（实测）：带宿主 env `npm test` **640/640**（0 fail / 0 skip）；隔离 UI 验收 **254/254**（React 19.3.1）；host-rpc 验收通过。真实宿主 smoke 仍待人工执行。
+
 ## [1.12.1] - 2026-12-31
 
 - **修复 v1.12.0 事件日志迁移对历史跳号的误拒**：真实旧档 `tasks.json` 内嵌 `taskEvents` 历史上被裁剪过，seq 存在跳号（实测 14271 条事件、251 处跳号，末尾 seq === eventSequence === 14804）。v1.12.0 的迁移校验要求内嵌日志逐条 `seq === previous + 1`，导致 `TaskStore.init()` 抛 `session-collab task event log is corrupt`、`collab_status` 等全部同砚工具不可用（未写任何文件）。修复：内嵌日志与 `task-events.jsonl` 解析都只要求 seq **严格递增**（允许历史跳号）；已提交事件 = 前缀中 `seq <= eventSequence` 的部分且必须以 `seq === eventSequence` 收尾（`eventSequence > 0` 时），缺失末尾/重复/乱序/损坏仍 fail-closed；新追加事件始终从 `eventSequence+1` 连续递增。新增回归：带跳号内嵌日志迁移、带跳号事件文件重开、新提交续号、缺末尾事件 fail-closed。

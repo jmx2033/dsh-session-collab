@@ -405,7 +405,7 @@
 .ty-role-access > span { flex: 0 0 auto; }
 .ty-form .ty-role-access select { flex: 1 1 auto; width: auto; min-width: 0; }
 .ty-role-route { flex: 0 0 auto; }
-.ty-role-route-editor { gap: 12px; margin-top: 16px; padding: 14px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-jade); border-radius: var(--ty-radius); background: var(--ty-surface); }
+.ty-role-route-editor { gap: 12px; margin: 8px 0 12px; padding: 14px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-jade); border-radius: var(--ty-radius); background: var(--ty-surface); }
 .ty-role-route-editor > h4 { color: var(--ty-jade); font-size: 13px; letter-spacing: .02em; overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {

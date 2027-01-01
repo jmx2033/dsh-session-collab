@@ -244,7 +244,6 @@ export function createCollaborationService(ctx, config = {}) {
   const messageOwners = new Map()
   const turnOwners = new Map()
   const turnTaskIds = new Map()
-  const latestTurnBySession = new Map()
   const highestTurnBySession = new Map()
   const claimedSessions = new Set()
   const lastChatMessageBySession = new Map()
@@ -297,18 +296,6 @@ export function createCollaborationService(ctx, config = {}) {
     if (taskIds.size) turnTaskIds.set(key, taskIds)
     const highest = highestTurnBySession.get(sessionId)
     if (highest === undefined || turn > highest) highestTurnBySession.set(sessionId, turn)
-    // A late user/message or claimed event from an older turn must never move the pointer back.
-    if (turn === highestTurnBySession.get(sessionId)) latestTurnBySession.set(sessionId, { turn, kinds, taskIds })
-  }
-
-  function assertTaskTurn(actor, taskId, { expectedKinds, expectedTaskIds, allowLegacyUnobserved = false } = {}) {
-    if (allowLegacyUnobserved && !latestTurnBySession.has(actor)) return
-    const current = latestTurnBySession.get(actor)
-    const kinds = expectedKinds || current?.kinds
-    const taskIds = expectedTaskIds || current?.taskIds
-    if (!expectedKinds && !current) throw Object.assign(new Error('task turn is required'), { code: 'TASK_TURN_REQUIRED' })
-    if (!kinds?.has('task')) throw Object.assign(new Error('current turn is not a task turn'), { code: 'CHAT_TURN_NOT_TASK' })
-    if (!taskIds?.has(taskId)) throw Object.assign(new Error('task does not belong to the current turn'), { code: 'TASK_TURN_MISMATCH' })
   }
 
   async function autoCaptureFinish(sessionId, taskId, args) {
@@ -744,7 +731,7 @@ export function createCollaborationService(ctx, config = {}) {
           if (Number.isInteger(data.turn)) {
             const existing = turnOwners.get(turnKey(sessionId, data.turn))
             if (!existing || !existing.has('task')) recordClaimedTurn(sessionId, incoming, data.turn)
-          } else if (!claimedSessions.has(sessionId) && !latestTurnBySession.has(sessionId)) {
+          } else if (!claimedSessions.has(sessionId)) {
             // Legacy hosts that never emit agent/inbox/claimed keep the old fallback only until a claimed turn exists.
             recordClaimedTurn(sessionId, incoming, 1)
           }
@@ -768,7 +755,6 @@ export function createCollaborationService(ctx, config = {}) {
         if (!kinds || kinds.size === 0 || (kinds.size === 1 && kinds.has('chat'))) {
           turnOwners.delete(key)
           turnTaskIds.delete(key)
-          if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
           lastAssistantByTurn.delete(key)
           return
         }
@@ -786,12 +772,10 @@ export function createCollaborationService(ctx, config = {}) {
           } finally {
             turnOwners.delete(key)
             turnTaskIds.delete(key)
-            if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
           }
         }
         turnOwners.delete(key)
         turnTaskIds.delete(key)
-        if (latestTurnBySession.get(sessionId)?.turn === data.turn) latestTurnBySession.delete(sessionId)
         lastAssistantByTurn.delete(key)
       }, 'turn-end handling')
     }
@@ -1836,7 +1820,6 @@ export function createCollaborationService(ctx, config = {}) {
     const changedFiles = (args?.changedFiles ?? []).slice(0, 100).map((v, i) => text(v, 'changedFiles['+i+']', { max: 1000 }))
     const checks = (args?.checks ?? []).slice(0, 30).map((v, i) => text(v, 'checks['+i+']', { max: 2000 }))
     await initialize()
-    assertTaskTurn(actor, taskId, { allowLegacyUnobserved: true })
     const changed = await store.transition(taskId, [...ACTIVE_TASK_STATES], task => {
       if (task.targetSessionId !== actor) throw new Error('only the assigned collaborator can record progress')
       const event = { id: randomUUID(), at: new Date().toISOString(), type: phase, title: titles[phase], text: summary, sessionId: actor, changedFiles, checks }
@@ -1846,11 +1829,9 @@ export function createCollaborationService(ctx, config = {}) {
     return { taskId, phase, recorded: true }
   }
 
-  async function finish(args, exec, options = {}) {
+  async function finish(args, exec) {
     const actor = callerId(exec)
     const taskId = text(args?.taskId, 'taskId', { max: 256 })
-    if (options?.internal) return autoCaptureFinish(actor, taskId, args)
-    assertTaskTurn(actor, taskId, { allowLegacyUnobserved: true })
     const summary = text(args?.summary, 'summary')
     const changedFiles = Array.isArray(args?.changedFiles)
       ? args.changedFiles.slice(0, 100).map((item, index) => text(item, `changedFiles[${index}]`, { max: 1000 }))
@@ -2360,7 +2341,6 @@ export function createCollaborationService(ctx, config = {}) {
       messageOwners.clear()
       turnOwners.clear()
       turnTaskIds.clear()
-      latestTurnBySession.clear()
       highestTurnBySession.clear()
       claimedSessions.clear()
       lastChatMessageBySession.clear()
@@ -2502,7 +2482,7 @@ export function createCollaborationService(ctx, config = {}) {
     restoreArchiveTasks,
     listTrash,
     purgeExpiredTrash,
-    tools: { delegate, status, progress, finish: (args, exec) => finish(args, exec, { allowLegacyUnobserved: true }), cancel, stop, recover, acknowledge },
+    tools: { delegate, status, progress, finish, cancel, stop, recover, acknowledge },
     chats: undefined,
     acquireAgent,
     registerTaskMessage,
