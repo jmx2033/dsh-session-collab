@@ -42,7 +42,8 @@
     "locale",
     "cordis.patch.yml",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "DEVELOPMENT_NOTES.md"
   ],
   "engines": {
     "node": ">=20"
